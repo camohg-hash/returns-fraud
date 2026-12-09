@@ -1,0 +1,484 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Reusable Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'camohg@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidRole(role) {
+      return role is string && role in ['merchant_user', 'store_manager', 'fraud_analyst', 'support_agent'];
+    }
+
+    function isExemptOperationalRole(role) {
+      return role is string && role in ['store_manager', 'fraud_analyst', 'support_agent'];
+    }
+
+    function isValidAccountStatus(status) {
+      return status is string && status in ['active', 'suspended'];
+    }
+
+    // Pillar 5 (Total Array Guarding): Strictly enforce read-only onboarding scopes
+    function isValidReadOnlyOnboardingScopes(scopes) {
+      return scopes is list &&
+        scopes.size() >= 1 &&
+        scopes.size() <= 5 &&
+        scopes[0] is string &&
+        scopes.hasOnly([
+          'only_request',
+          'read_orders',
+          'read_customers',
+          'read_returns',
+          'read_users'
+        ]);
+    }
+
+    function isValidOperationalScopes(scopes) {
+      return scopes is list &&
+        scopes.size() >= 1 &&
+        scopes.size() <= 8 &&
+        scopes[0] is string &&
+        scopes.hasOnly([
+          'only_request',
+          'read_orders',
+          'read_customers',
+          'read_returns',
+          'read_users',
+          'write_returns',
+          'write_policy',
+          'manage_users'
+        ]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (synchronized verbatim with firebase-blueprint.json)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'userId',
+          'displayName',
+          'role',
+          'storeId',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'userId',
+          'displayName',
+          'role',
+          'scopes',
+          'storeId',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.userId is string &&
+        data.userId.size() >= 3 &&
+        data.userId.size() <= 32 &&
+        data.userId.matches('^[a-zA-Z0-9._-]+$') &&
+        data.displayName is string &&
+        data.displayName.size() >= 2 &&
+        data.displayName.size() <= 60 &&
+        isValidRole(data.role) &&
+        (!('scopes' in data) || (
+          isExemptOperationalRole(data.role)
+            ? isValidOperationalScopes(data.scopes)
+            : isValidReadOnlyOnboardingScopes(data.scopes)
+        )) &&
+        data.storeId is string &&
+        data.storeId.size() <= 32 &&
+        data.storeId.matches('^[a-zA-Z0-9_\\-]*$') &&
+        isValidAccountStatus(data.status) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateAccount(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'authProvider',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'authProvider',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.email is string &&
+        data.email.size() >= 5 &&
+        data.email.size() <= 160 &&
+        data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$') &&
+        data.authProvider is string &&
+        data.authProvider in ['password', 'google'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMerchantOnboarding(data) {
+      return data.keys().hasAll([
+          'onboardingId',
+          'merchantName',
+          'storeDomain',
+          'platform',
+          'scopes',
+          'createdByUid',
+          'createdByUserId',
+          'status',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'onboardingId',
+          'merchantName',
+          'storeDomain',
+          'platform',
+          'scopes',
+          'createdByUid',
+          'createdByUserId',
+          'status',
+          'createdAt'
+        ]) &&
+        isValidId(data.onboardingId) &&
+        data.onboardingId.size() >= 3 &&
+        data.merchantName is string &&
+        data.merchantName.size() >= 2 &&
+        data.merchantName.size() <= 80 &&
+        data.storeDomain is string &&
+        data.storeDomain.size() >= 3 &&
+        data.storeDomain.size() <= 120 &&
+        data.storeDomain.matches('^[a-zA-Z0-9.-]+$') &&
+        data.platform is string &&
+        data.platform in ['shopify', 'loop', 'narvar', 'pos_store', 'custom'] &&
+        isValidReadOnlyOnboardingScopes(data.scopes) &&
+        isValidId(data.createdByUid) &&
+        data.createdByUserId is string &&
+        data.createdByUserId.size() >= 3 &&
+        data.createdByUserId.size() <= 32 &&
+        data.createdByUserId.matches('^[a-zA-Z0-9._-]+$') &&
+        data.status == 'active' &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        isValidId(data.grantedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRbacAuditEvent(data) {
+      return data.keys().hasAll([
+          'eventId',
+          'actorUid',
+          'actorUserId',
+          'actorRole',
+          'action',
+          'targetId',
+          'summary',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'eventId',
+          'actorUid',
+          'actorUserId',
+          'actorRole',
+          'action',
+          'targetId',
+          'summary',
+          'createdAt'
+        ]) &&
+        isValidId(data.eventId) &&
+        data.eventId.size() >= 3 &&
+        isValidId(data.actorUid) &&
+        data.actorUserId is string &&
+        data.actorUserId.size() >= 3 &&
+        data.actorUserId.size() <= 32 &&
+        data.actorUserId.matches('^[a-zA-Z0-9._-]+$') &&
+        isValidRole(data.actorRole) &&
+        data.action is string &&
+        data.action in [
+          'account_created',
+          'sign_in',
+          'role_updated',
+          'merchant_onboarded',
+          'scope_denied',
+          'queue_override',
+          'flag_updated',
+          'policy_updated'
+        ] &&
+        data.targetId is string &&
+        data.targetId.size() >= 1 &&
+        data.targetId.size() <= 128 &&
+        data.targetId.matches('^[a-zA-Z0-9._\\-]+$') &&
+        data.summary is string &&
+        data.summary.size() >= 1 &&
+        data.summary.size() <= 240 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidReturnNote(data) {
+      return data.keys().hasAll([
+          'noteId',
+          'requestId',
+          'authorUid',
+          'authorUserId',
+          'authorName',
+          'authorRole',
+          'category',
+          'content',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'noteId',
+          'requestId',
+          'authorUid',
+          'authorUserId',
+          'authorName',
+          'authorRole',
+          'category',
+          'content',
+          'createdAt'
+        ]) &&
+        isValidId(data.noteId) &&
+        data.noteId.size() >= 3 &&
+        data.requestId is string &&
+        data.requestId.size() >= 1 &&
+        data.requestId.size() <= 128 &&
+        data.requestId.matches('^[a-zA-Z0-9._\\-]+$') &&
+        isValidId(data.authorUid) &&
+        data.authorUserId is string &&
+        data.authorUserId.size() >= 3 &&
+        data.authorUserId.size() <= 32 &&
+        data.authorUserId.matches('^[a-zA-Z0-9._-]+$') &&
+        data.authorName is string &&
+        data.authorName.size() >= 2 &&
+        data.authorName.size() <= 60 &&
+        isExemptOperationalRole(data.authorRole) &&
+        data.category is string &&
+        data.category in ['general', 'override_approve', 'override_deny', 'escalation'] &&
+        data.content is string &&
+        data.content.size() >= 2 &&
+        data.content.size() <= 600 &&
+        data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /users/{userId} (Non-PII RBAC Profiles)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        'scopes' in incoming() &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().role == 'merchant_user' &&
+            isValidReadOnlyOnboardingScopes(incoming().scopes) &&
+            incoming().status == 'active'
+          )
+        );
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'scopes', 'storeId', 'status', 'updatedAt']) &&
+        isAdmin();
+
+      allow delete: if isAdmin() && isValidId(userId);
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /users/{userId}/private/{docId} (Isolated PII)
+      // -----------------------------------------------------------------------
+      match /private/{docId} {
+        allow get: if isSignedIn() &&
+          isValidId(userId) &&
+          docId == 'account' &&
+          (isOwner(userId) || isAdmin()) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'account' &&
+          isValidPrivateAccount(incoming()) &&
+          incoming().uid == userId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isOwner(userId) || isAdmin()) &&
+          existsAfter(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'account' &&
+          isValidPrivateAccount(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'authProvider', 'updatedAt']) &&
+          isAdmin() &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isAdmin() && isValidId(userId) && docId == 'account';
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /merchantOnboardings/{onboardingId} (Strict Read-Only Scopes)
+    // -------------------------------------------------------------------------
+    match /merchantOnboardings/{onboardingId} {
+      allow get: if isSignedIn() &&
+        isValidId(onboardingId) &&
+        (existing().createdByUid == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn() &&
+        (resource.data.createdByUid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser() &&
+        isValidId(onboardingId) &&
+        isValidMerchantOnboarding(incoming()) &&
+        incoming().onboardingId == onboardingId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.userId == incoming().createdByUserId;
+
+      allow update: if isAdmin() &&
+        isValidId(onboardingId) &&
+        isValidMerchantOnboarding(incoming()) &&
+        incoming().onboardingId == existing().onboardingId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdByUserId == existing().createdByUserId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['merchantName', 'storeDomain', 'platform', 'scopes']);
+
+      allow delete: if isAdmin() && isValidId(onboardingId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /admins/{adminUid} (Trusted Admin Membership)
+    // -------------------------------------------------------------------------
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isBootstrappedAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == adminUid &&
+        incoming().grantedBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(adminUid);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /rbacAudit/{eventId} (Append-Only RBAC Audit Trail)
+    // -------------------------------------------------------------------------
+    match /rbacAudit/{eventId} {
+      allow get: if isSignedIn() && isValidId(eventId) && (existing().actorUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.actorUid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser() &&
+        isValidId(eventId) &&
+        isValidRbacAuditEvent(incoming()) &&
+        incoming().eventId == eventId &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == incoming().actorRole &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.userId == incoming().actorUserId;
+
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /returnNotes/{noteId} (Append-Only Analyst Review Notes)
+    // -------------------------------------------------------------------------
+    match /returnNotes/{noteId} {
+      allow get: if isSignedIn() &&
+        isValidId(noteId) &&
+        (existing().authorUid == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn() &&
+        (resource.data.authorUid == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser() &&
+        isValidId(noteId) &&
+        isValidReturnNote(incoming()) &&
+        incoming().noteId == noteId &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == incoming().authorRole &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.userId == incoming().authorUserId;
+
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(noteId);
+    }
+  }
+}

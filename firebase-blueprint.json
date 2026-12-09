@@ -1,0 +1,388 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII operational RBAC profile for a Returns Fraud Agent workspace operator or read-only merchant onboarding user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9._-]+$",
+          "description": "Unique workspace operator User ID used for sign-in."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60,
+          "description": "Operator full name displayed in the workspace header and audit trail."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["merchant_user", "store_manager", "fraud_analyst", "support_agent"],
+          "description": "Assigned RBAC role governing permitted workspace views and actions."
+        },
+        "scopes": {
+          "type": "array",
+          "description": "Bounded list of data access scopes; non-exempt merchant/onboarding accounts are locked to only_request, read_orders, read_customers, read_returns, read_users."
+        },
+        "storeId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Optional retail store identifier scoped for Store Managers or merchants."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended"],
+          "description": "Account lifecycle status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last profile or role update."
+        }
+      },
+      "required": [
+        "uid",
+        "userId",
+        "displayName",
+        "role",
+        "scopes",
+        "storeId",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateAccount": {
+      "title": "UserPrivateAccount",
+      "description": "Isolated PII document storing contact email for a workspace operator, restricted strictly to the owner or an admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 160,
+          "description": "Operator email address (PII, isolated from public profile)."
+        },
+        "authProvider": {
+          "type": "string",
+          "enum": ["password", "google"],
+          "description": "Primary authentication provider used to create the account."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when private account record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when private account record was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "authProvider",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MerchantOnboarding": {
+      "title": "MerchantOnboarding",
+      "description": "Merchant onboarding connection strictly restricted to read-only scopes: only_request, read_orders, read_customers, read_returns, and read_users.",
+      "type": "object",
+      "properties": {
+        "onboardingId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique onboarding record ID."
+        },
+        "merchantName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Merchant brand or store name."
+        },
+        "storeDomain": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9.-]+$",
+          "description": "Storefront domain or POS store identifier."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["shopify", "loop", "narvar", "pos_store", "custom"],
+          "description": "Source commerce or returns platform."
+        },
+        "scopes": {
+          "type": "array",
+          "description": "Strictly enforced read-only onboarding scopes (only_request, read_orders, read_customers, read_returns, read_users)."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the creator."
+        },
+        "createdByUserId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9._-]+$",
+          "description": "User ID of the creator."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active"],
+          "description": "Onboarding status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when merchant onboarding was completed."
+        }
+      },
+      "required": [
+        "onboardingId",
+        "merchantName",
+        "storeDomain",
+        "platform",
+        "scopes",
+        "createdByUid",
+        "createdByUserId",
+        "status",
+        "createdAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted admin membership marker used by Firestore security rules for elevated RBAC administration.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin Firebase Auth UID."
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the administrator who granted privileges."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin membership was granted."
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    },
+    "RbacAuditEvent": {
+      "title": "RbacAuditEvent",
+      "description": "Immutable append-only audit entry recording RBAC account events, sign-ins, merchant onboarding, scope enforcement, and operator decisions.",
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique audit event identifier."
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the operator performing the action."
+        },
+        "actorUserId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9._-]+$",
+          "description": "User ID of the operator performing the action."
+        },
+        "actorRole": {
+          "type": "string",
+          "enum": ["merchant_user", "store_manager", "fraud_analyst", "support_agent"],
+          "description": "RBAC role of the operator at the time of the action."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "account_created",
+            "sign_in",
+            "role_updated",
+            "merchant_onboarded",
+            "scope_denied",
+            "queue_override",
+            "flag_updated",
+            "policy_updated"
+          ],
+          "description": "Audited action type."
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._\\-]+$",
+          "description": "Identifier of the affected return request, merchant, user, or policy."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Brief plain-text audit summary."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the audit event occurred."
+        }
+      },
+      "required": [
+        "eventId",
+        "actorUid",
+        "actorUserId",
+        "actorRole",
+        "action",
+        "targetId",
+        "summary",
+        "createdAt"
+      ]
+    },
+    "ReturnNote": {
+      "title": "ReturnNote",
+      "description": "Collaborative analyst review note documenting reasoning for return inspections and manual decision overrides.",
+      "type": "object",
+      "properties": {
+        "noteId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier for the analyst note."
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._\\-]+$",
+          "description": "Associated ReturnRequest identifier."
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the note author."
+        },
+        "authorUserId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9._-]+$",
+          "description": "Workspace User ID of the note author."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60,
+          "description": "Display name of the note author."
+        },
+        "authorRole": {
+          "type": "string",
+          "enum": ["store_manager", "fraud_analyst", "support_agent"],
+          "description": "Operational role of the analyst authoring the note."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["general", "override_approve", "override_deny", "escalation"],
+          "description": "Classification tag indicating whether the note documents a general review, decision override, or escalation."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 600,
+          "description": "Plain-text analyst note content."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the note was added."
+        }
+      },
+      "required": [
+        "noteId",
+        "requestId",
+        "authorUid",
+        "authorUserId",
+        "authorName",
+        "authorRole",
+        "category",
+        "content",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Non-PII RBAC operator and merchant onboarding user profiles keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateAccount" },
+      "description": "Isolated PII subcollection (document ID 'account') storing operator email and auth provider."
+    },
+    "/merchantOnboardings/{onboardingId}": {
+      "schema": { "$ref": "#/entities/MerchantOnboarding" },
+      "description": "Onboarded merchant connectors locked strictly to read-only onboarding scopes."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin role registry restricting elevated RBAC management."
+    },
+    "/rbacAudit/{eventId}": {
+      "schema": { "$ref": "#/entities/RbacAuditEvent" },
+      "description": "Append-only RBAC and merchant onboarding audit log."
+    },
+    "/returnNotes/{noteId}": {
+      "schema": { "$ref": "#/entities/ReturnNote" },
+      "description": "Append-only collaborative analyst notes linked to return requests and decision overrides."
+    }
+  }
+}

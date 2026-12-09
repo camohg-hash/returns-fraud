@@ -1,0 +1,1923 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ComponentType } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import {
+  BarChart3,
+  ClipboardList,
+  FlaskConical,
+  Image as ImageIcon,
+  Keyboard,
+  ListChecks,
+  Lock,
+  LogOut,
+  Mail,
+  Menu,
+  QrCode,
+  Radio,
+  ShieldAlert,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import { ReturnsFraudAgent } from './engine/agent';
+import {
+  DEFAULT_RULE_CONFIG,
+  type AuditLogEntry,
+  type Decision,
+  type ReturnNoteCategory,
+  type ReturnRequest,
+  type ReturnRequestNote,
+  type RuleConfig,
+} from './engine/models';
+import { EXTENDED_SAMPLE_RETURNS, PROMPT_SAMPLE_RETURNS } from './engine/sampleData';
+import {
+  canAccessWorkspaceView,
+  getAllowedWorkspaceViews,
+  hasPermission,
+  isAdminOnlyView,
+  isPlatformAdmin,
+  type AuthenticatedUser,
+  type WorkspaceViewId,
+} from './engine/rbac';
+import {
+  getViewShortcutBinding,
+  isEditableDomTarget,
+  matchGlobalShortcut,
+} from './engine/keyboardShortcuts';
+import {
+  buildDefaultClientMerchants,
+  cloneRuleConfig,
+  resolveRequestMerchantId,
+  type FleetScaleSummary,
+  type MerchantTenant,
+} from './engine/tenants';
+import {
+  VerificationRequiredError,
+  auth,
+  createFirestoreReturnNote,
+  listFirestoreReturnNotes,
+  loadOrProvisionFirebaseUserProfile,
+  resolveGoogleRedirectResult,
+  signOutFirebase,
+  verifyGoogleSessionWithBackend,
+} from './firebase';
+import {
+  AuthGateView,
+  buildVerificationMailtoHref,
+  type EmailVerificationRedirectState,
+  type PendingQrAuthRequest,
+} from './components/AuthGateView';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { QueueView } from './components/QueueView';
+import { RiskOverviewView } from './components/RiskOverviewView';
+import { AuditLogsView } from './components/AuditLogsView';
+import { EventHubView } from './components/EventHubView';
+import { AbuseRefundView } from './components/AbuseRefundView';
+import { EvaluatorView } from './components/EvaluatorView';
+import { ImageStudioView } from './components/ImageStudioView';
+import { RoleBadge } from './components/AccessControlView';
+import { AdminPanelView } from './components/AdminPanelView';
+import { ShortcutHelpModal } from './components/ShortcutHelpModal';
+import { TuduLogo } from './components/TuduLogo';
+import { MfaGateView } from './components/MfaGateView';
+import {
+  setActiveAnalyticsActor,
+  useInteractionAnalytics,
+} from './hooks/useInteractionAnalytics';
+
+interface NavItem {
+  id: WorkspaceViewId;
+  label: string;
+  section: 'Operations' | 'Workspace' | 'Administration';
+  icon: ComponentType<{ size?: number; className?: string }>;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { id: 'queue', label: 'Review Queue', section: 'Operations', icon: ListChecks },
+  { id: 'risk_overview', label: 'Risk Overview', section: 'Operations', icon: BarChart3 },
+  { id: 'abuse_refund', label: 'Abuse & Refund Intel', section: 'Operations', icon: ShieldAlert },
+  { id: 'events_hub', label: 'Event Hub', section: 'Operations', icon: Radio },
+  { id: 'evaluator', label: 'Live Simulator', section: 'Workspace', icon: FlaskConical },
+  { id: 'audit_logs', label: 'Audit Logs', section: 'Workspace', icon: ClipboardList },
+  { id: 'images', label: 'Evidence Studio', section: 'Workspace', icon: ImageIcon },
+  { id: 'admin_panel', label: 'Admin Panel', section: 'Administration', icon: ShieldCheck },
+];
+
+const NAV_SECTIONS: Array<NavItem['section']> = ['Operations', 'Workspace', 'Administration'];
+
+function computeFleetSummary(tenants: MerchantTenant[]): FleetScaleSummary {
+  let activeMerchants = 0;
+  let suspendedMerchants = 0;
+  let combinedRpmCapacity = 0;
+  let combinedBurstCapacity = 0;
+  let totalRequestsInWindow = 0;
+  let totalThrottledRequests = 0;
+  let totalEvaluatedReturns = 0;
+  let totalFlaggedExposureUsd = 0;
+
+  for (const t of tenants) {
+    if (t.status === 'active') {
+      activeMerchants += 1;
+      combinedRpmCapacity += t.quota.requestsPerMinute;
+      combinedBurstCapacity += t.quota.burstCapacity;
+    } else {
+      suspendedMerchants += 1;
+    }
+    totalRequestsInWindow += t.metrics.requestsInWindow;
+    totalThrottledRequests += t.metrics.throttledRequests;
+    totalEvaluatedReturns += t.metrics.evaluatedReturns;
+    totalFlaggedExposureUsd += t.metrics.flaggedExposureUsd;
+  }
+
+  return {
+    totalMerchants: tenants.length,
+    activeMerchants,
+    suspendedMerchants,
+    combinedRpmCapacity,
+    combinedBurstCapacity,
+    totalRequestsInWindow,
+    totalThrottledRequests,
+    totalEvaluatedReturns,
+    totalFlaggedExposureUsd: Math.round(totalFlaggedExposureUsd * 100) / 100,
+  };
+}
+
+function buildInitialAuditEntries(
+  rows: Array<{ request: ReturnRequest; decision: Decision }>,
+  config: RuleConfig
+): AuditLogEntry[] {
+  const baseTime = Date.now() - rows.length * 60_000;
+  return rows.map((row, idx) => ({
+    decision_id: `ws_init_${row.request.request_id}_${idx + 1}`,
+    request_id: row.request.request_id,
+    origin: 'workspace',
+    source: 'workspace_queue',
+    endpoint: 'workspace://evaluate',
+    scored_at: new Date(baseTime + idx * 60_000).toISOString(),
+    latency_ms: 4 + (idx % 7),
+    idempotency_key: null,
+    routing_action:
+      row.decision.action === 'deny'
+        ? 'auto_deny_return'
+        : row.decision.action === 'manual_review'
+          ? 'route_fraud_review_queue'
+          : 'auto_approve_refund',
+    policy_thresholds: {
+      manual_review: config.manualReviewThreshold,
+      deny: config.denyThreshold,
+    },
+    decision: row.decision,
+    request: row.request,
+  }));
+}
+
+const SESSION_INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+const ACTIVITY_RESET_THROTTLE_MS = 1000;
+const USER_ACTIVITY_EVENTS: ReadonlyArray<keyof WindowEventMap> = [
+  'mousemove',
+  'mousedown',
+  'keydown',
+  'touchstart',
+  'scroll',
+  'wheel',
+  'pointerdown',
+];
+
+interface WorkspaceAppProps {
+  authUser: AuthenticatedUser;
+  authToken: string | null;
+  signingOut: boolean;
+  onUserUpdated: (updated: AuthenticatedUser) => void;
+  onSessionUpgraded: (updated: AuthenticatedUser, upgradedToken: string) => void;
+  onOpenQrCodeApproval: () => void;
+  onSignOut: () => Promise<void>;
+}
+
+function WorkspaceApp({
+  authUser,
+  authToken,
+  signingOut,
+  onUserUpdated,
+  onSessionUpgraded,
+  onOpenQrCodeApproval,
+  onSignOut,
+}: WorkspaceAppProps) {
+  const [activeView, setActiveView] = useState<WorkspaceViewId>('queue');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [shortcutToast, setShortcutToast] = useState<string | null>(null);
+
+  const {
+    trackNavigation,
+    trackConfigChange,
+    trackQueueAction,
+    trackTenantScope,
+  } = useInteractionAnalytics(authUser);
+
+  useEffect(() => {
+    setActiveAnalyticsActor(authUser);
+  }, [authUser]);
+
+  const [config, setConfig] = useState<RuleConfig>(() => cloneRuleConfig(DEFAULT_RULE_CONFIG));
+  const [requests, setRequests] = useState<ReturnRequest[]>(() => [...EXTENDED_SAMPLE_RETURNS]);
+  const [isPromptOnly, setIsPromptOnly] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    () => EXTENDED_SAMPLE_RETURNS[0]?.request_id ?? null
+  );
+  const [evaluatorRequest, setEvaluatorRequest] = useState<ReturnRequest>(
+    () => EXTENDED_SAMPLE_RETURNS[0]
+  );
+
+  const [manualOverrides, setManualOverrides] = useState<Record<string, 'approve' | 'deny'>>({});
+  const [flagOverrides, setFlagOverrides] = useState<Record<string, boolean>>({});
+  const [notes, setNotes] = useState<ReturnRequestNote[]>([]);
+
+  const [tenants, setTenants] = useState<MerchantTenant[]>(() => buildDefaultClientMerchants());
+  const [fleet, setFleet] = useState<FleetScaleSummary>(() =>
+    computeFleetSummary(buildDefaultClientMerchants())
+  );
+  const [activeMerchantId, setActiveMerchantId] = useState<string>('all');
+
+  const [workspaceLogs, setWorkspaceLogs] = useState<AuditLogEntry[]>(() => {
+    const initialConfig = cloneRuleConfig(DEFAULT_RULE_CONFIG);
+    const agent = new ReturnsFraudAgent(initialConfig);
+    const initialRows = EXTENDED_SAMPLE_RETURNS.map((request) => ({
+      request,
+      decision: agent.process(request),
+    }));
+    return buildInitialAuditEntries(initialRows, initialConfig);
+  });
+
+  const onSignOutRef = useRef(onSignOut);
+  useEffect(() => {
+    onSignOutRef.current = onSignOut;
+  }, [onSignOut]);
+
+  // Session inactivity timer: automatically triggers onSignOut after 30 minutes of inactivity
+  useEffect(() => {
+    let inactivityTimerId: number | null = null;
+    let lastActivityAt = Date.now();
+    let lastScheduledAt = 0;
+    let timedOut = false;
+
+    const triggerTimeoutSignOut = () => {
+      if (timedOut) return;
+      timedOut = true;
+      if (inactivityTimerId !== null) {
+        window.clearTimeout(inactivityTimerId);
+        inactivityTimerId = null;
+      }
+      void onSignOutRef.current();
+    };
+
+    const scheduleTimer = (delayMs: number) => {
+      if (inactivityTimerId !== null) {
+        window.clearTimeout(inactivityTimerId);
+      }
+      inactivityTimerId = window.setTimeout(() => {
+        const elapsed = Date.now() - lastActivityAt;
+        if (elapsed >= SESSION_INACTIVITY_TIMEOUT_MS) {
+          triggerTimeoutSignOut();
+        } else {
+          scheduleTimer(SESSION_INACTIVITY_TIMEOUT_MS - elapsed);
+        }
+      }, Math.max(0, delayMs));
+    };
+
+    const handleUserActivity = () => {
+      if (timedOut) return;
+      const now = Date.now();
+      lastActivityAt = now;
+      if (now - lastScheduledAt >= ACTIVITY_RESET_THROTTLE_MS) {
+        lastScheduledAt = now;
+        scheduleTimer(SESSION_INACTIVITY_TIMEOUT_MS);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (timedOut || document.visibilityState !== 'visible') return;
+      const elapsed = Date.now() - lastActivityAt;
+      if (elapsed >= SESSION_INACTIVITY_TIMEOUT_MS) {
+        triggerTimeoutSignOut();
+      } else {
+        scheduleTimer(SESSION_INACTIVITY_TIMEOUT_MS - elapsed);
+      }
+    };
+
+    lastScheduledAt = Date.now();
+    scheduleTimer(SESSION_INACTIVITY_TIMEOUT_MS);
+
+    for (const eventName of USER_ACTIVITY_EVENTS) {
+      window.addEventListener(eventName, handleUserActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      if (inactivityTimerId !== null) {
+        window.clearTimeout(inactivityTimerId);
+      }
+      for (const eventName of USER_ACTIVITY_EVENTS) {
+        window.removeEventListener(eventName, handleUserActivity);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  const toastTimerRef = useRef<number | null>(null);
+  const showFeedback = useCallback((message: string) => {
+    setShortcutToast(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setShortcutToast(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const isAdmin = isPlatformAdmin(authUser);
+
+  // Ensure activeView is always permitted for the user's current authority
+  useEffect(() => {
+    if (!canAccessWorkspaceView(authUser, activeView)) {
+      const allowed = getAllowedWorkspaceViews(authUser);
+      setActiveView(allowed[0] ?? 'queue');
+    }
+  }, [authUser, activeView]);
+
+  // Sync tenants from backend
+  const refreshTenantsFromServer = useCallback(async () => {
+    try {
+      const headers: Record<string, string> = {};
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      const res = await fetch('/api/tenants', { headers });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        tenants?: MerchantTenant[];
+        fleet?: FleetScaleSummary;
+      };
+      if (data.ok && Array.isArray(data.tenants) && data.tenants.length > 0) {
+        setTenants(data.tenants);
+        setFleet(data.fleet ?? computeFleetSummary(data.tenants));
+      }
+    } catch {
+      // Keep client-side fallback tenants
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    void refreshTenantsFromServer();
+  }, [refreshTenantsFromServer]);
+
+  // Load collaborative notes from backend and Firestore
+  useEffect(() => {
+    let cancelled = false;
+    const loadNotes = async () => {
+      const merged = new Map<string, ReturnRequestNote>();
+      try {
+        const res = await fetch('/api/notes');
+        if (res.ok) {
+          const data = (await res.json()) as { ok?: boolean; notes?: ReturnRequestNote[] };
+          if (data.ok && Array.isArray(data.notes)) {
+            for (const note of data.notes) {
+              merged.set(note.noteId, note);
+            }
+          }
+        }
+      } catch {
+        // Ignore network errors
+      }
+      if (authUser.authSource !== 'server_password') {
+        try {
+          const fsNotes = await listFirestoreReturnNotes(authUser);
+          for (const note of fsNotes) {
+            merged.set(note.noteId, note);
+          }
+        } catch {
+          // Ignore Firestore permission errors on read-only accounts
+        }
+      }
+      if (!cancelled) {
+        setNotes(
+          Array.from(merged.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        );
+      }
+    };
+    void loadNotes();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser]);
+
+  const activeMerchant = useMemo(
+    () =>
+      activeMerchantId === 'all'
+        ? null
+        : tenants.find((t) => t.merchantId === activeMerchantId) ?? null,
+    [activeMerchantId, tenants]
+  );
+
+  const effectiveConfig = useMemo(
+    () => (activeMerchant ? activeMerchant.policy : config),
+    [activeMerchant, config]
+  );
+
+  const isDefaultConfig = useMemo(
+    () => JSON.stringify(effectiveConfig) === JSON.stringify(DEFAULT_RULE_CONFIG),
+    [effectiveConfig]
+  );
+
+  const handleChangeConfig = useCallback(
+    (next: RuleConfig) => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can modify policies.');
+        return;
+      }
+      const prevCfg = activeMerchant ? activeMerchant.policy : config;
+      const changedFields: string[] = [];
+      if (prevCfg.manualReviewThreshold !== next.manualReviewThreshold) {
+        changedFields.push(
+          `reviewThreshold ${prevCfg.manualReviewThreshold}→${next.manualReviewThreshold}`
+        );
+      }
+      if (prevCfg.denyThreshold !== next.denyThreshold) {
+        changedFields.push(`denyThreshold ${prevCfg.denyThreshold}→${next.denyThreshold}`);
+      }
+      if (prevCfg.highValueThreshold !== next.highValueThreshold) {
+        changedFields.push(
+          `highValue $${prevCfg.highValueThreshold}→$${next.highValueThreshold}`
+        );
+      }
+      if (prevCfg.serialSwapMinPrice !== next.serialSwapMinPrice) {
+        changedFields.push(
+          `serialSwapMin $${prevCfg.serialSwapMinPrice}→$${next.serialSwapMinPrice}`
+        );
+      }
+      if (JSON.stringify(prevCfg.weights) !== JSON.stringify(next.weights)) {
+        changedFields.push('signal weights updated');
+      }
+      if (
+        JSON.stringify(prevCfg.automatedMitigations) !==
+        JSON.stringify(next.automatedMitigations)
+      ) {
+        changedFields.push(
+          `mitigations (${next.automatedMitigations.filter((m) => m.enabled).length} active)`
+        );
+      }
+      if (
+        JSON.stringify(prevCfg.returnAbuseAutomation) !==
+        JSON.stringify(next.returnAbuseAutomation)
+      ) {
+        changedFields.push(
+          `abuseAutomation=${next.returnAbuseAutomation.enabled ? 'ON' : 'OFF'}`
+        );
+      }
+
+      if (activeMerchant) {
+        setTenants((prev) =>
+          prev.map((t) =>
+            t.merchantId === activeMerchant.merchantId
+              ? { ...t, policy: cloneRuleConfig(next), updatedAt: new Date().toISOString() }
+              : t
+          )
+        );
+      } else {
+        setConfig(next);
+      }
+
+      if (changedFields.length > 0) {
+        trackConfigChange({
+          setting: 'scoring_policy_updated',
+          summary: `Updated policy: ${changedFields.join(', ')}`,
+          view: activeView,
+          scope: activeMerchant ? activeMerchant.name : 'Global Policy',
+        });
+      }
+    },
+    [activeMerchant, activeView, config, isAdmin, showFeedback, trackConfigChange]
+  );
+
+  const handleResetConfig = useCallback(() => {
+    if (!isAdmin) {
+      showFeedback('Read-only mode: Only the Platform Administrator can reset policies.');
+      return;
+    }
+    handleChangeConfig(cloneRuleConfig(DEFAULT_RULE_CONFIG));
+    trackConfigChange({
+      setting: 'scoring_policy_reset',
+      summary: 'Reset scoring policy to default thresholds and weights',
+      view: activeView,
+      scope: activeMerchant ? activeMerchant.name : 'Global Policy',
+    });
+  }, [activeMerchant, activeView, handleChangeConfig, isAdmin, showFeedback, trackConfigChange]);
+
+  const allEvaluatedRows = useMemo(() => {
+    const agentByMerchant = new Map<string, ReturnsFraudAgent>();
+    for (const tenant of tenants) {
+      agentByMerchant.set(tenant.merchantId, new ReturnsFraudAgent(tenant.policy));
+    }
+    const defaultAgent = new ReturnsFraudAgent(config);
+    return requests.map((request) => {
+      const mId = resolveRequestMerchantId(request);
+      const agent =
+        activeMerchantId === 'all'
+          ? defaultAgent
+          : agentByMerchant.get(mId) ?? defaultAgent;
+      return {
+        request,
+        decision: agent.process(request),
+      };
+    });
+  }, [requests, tenants, config, activeMerchantId]);
+
+  const scopedRows = useMemo(() => {
+    if (activeMerchantId === 'all') return allEvaluatedRows;
+    return allEvaluatedRows.filter(
+      (row) => resolveRequestMerchantId(row.request) === activeMerchantId
+    );
+  }, [allEvaluatedRows, activeMerchantId]);
+
+  const appendAuditEntry = useCallback(
+    (request: ReturnRequest, decision: Decision, source: string, routingOverride?: string) => {
+      const entry: AuditLogEntry = {
+        decision_id: `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        request_id: request.request_id,
+        origin: 'workspace',
+        source,
+        endpoint: `workspace://${source}`,
+        scored_at: new Date().toISOString(),
+        latency_ms: 3,
+        idempotency_key: null,
+        routing_action:
+          routingOverride ??
+          (decision.action === 'deny'
+            ? 'auto_deny_return'
+            : decision.action === 'manual_review'
+              ? 'route_fraud_review_queue'
+              : 'auto_approve_refund'),
+        policy_thresholds: {
+          manual_review: effectiveConfig.manualReviewThreshold,
+          deny: effectiveConfig.denyThreshold,
+        },
+        decision,
+        request,
+      };
+      setWorkspaceLogs((prev) => [entry, ...prev].slice(0, 300));
+    },
+    [effectiveConfig.denyThreshold, effectiveConfig.manualReviewThreshold]
+  );
+
+  const handleBulkDecision = useCallback(
+    (requestIds: string[], action: 'approve' | 'deny') => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can override decisions.');
+        return;
+      }
+      if (requestIds.length === 0) return;
+      setManualOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of requestIds) {
+          next[id] = action;
+        }
+        return next;
+      });
+      for (const id of requestIds) {
+        const match = allEvaluatedRows.find((r) => r.request.request_id === id);
+        if (match) {
+          appendAuditEntry(
+            match.request,
+            { ...match.decision, action },
+            `manual_override_${action}`,
+            `analyst_override_${action}`
+          );
+        }
+      }
+      trackQueueAction({
+        action: `bulk_override_${action}`,
+        label: `Manually marked ${requestIds.length} return${requestIds.length === 1 ? '' : 's'} as ${action}`,
+        count: requestIds.length,
+      });
+    },
+    [allEvaluatedRows, appendAuditEntry, isAdmin, showFeedback, trackQueueAction]
+  );
+
+  const handleBulkFlag = useCallback(
+    (requestIds: string[], flagged: boolean) => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can flag returns.');
+        return;
+      }
+      if (requestIds.length === 0) return;
+      setFlagOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of requestIds) {
+          next[id] = flagged;
+        }
+        return next;
+      });
+      trackQueueAction({
+        action: flagged ? 'flag_returns' : 'clear_flags',
+        label: `${flagged ? 'Flagged' : 'Cleared flags on'} ${requestIds.length} return${requestIds.length === 1 ? '' : 's'}`,
+        count: requestIds.length,
+      });
+    },
+    [isAdmin, showFeedback, trackQueueAction]
+  );
+
+  const handleFlagAllSuspicious = useCallback(() => {
+    if (!isAdmin) {
+      showFeedback('Read-only mode: Only the Platform Administrator can flag returns.');
+      return 0;
+    }
+    const toFlag: string[] = [];
+    for (const row of scopedRows) {
+      if (row.decision.flagged && flagOverrides[row.request.request_id] !== true) {
+        toFlag.push(row.request.request_id);
+      }
+    }
+    if (toFlag.length > 0) {
+      setFlagOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of toFlag) {
+          next[id] = true;
+        }
+        return next;
+      });
+    }
+    return toFlag.length;
+  }, [flagOverrides, isAdmin, scopedRows, showFeedback]);
+
+  const handleClearOverrides = useCallback(
+    (requestIds: string[]) => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can clear overrides.');
+        return;
+      }
+      if (requestIds.length === 0) return;
+      setManualOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of requestIds) {
+          delete next[id];
+        }
+        return next;
+      });
+      setFlagOverrides((prev) => {
+        const next = { ...prev };
+        for (const id of requestIds) {
+          delete next[id];
+        }
+        return next;
+      });
+    },
+    [isAdmin, showFeedback]
+  );
+
+  const handleIngestIncomingRequests = useCallback(
+    (incoming: ReturnRequest[], sourceLabel = 'live_ingest') => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can ingest returns.');
+        return [];
+      }
+      if (incoming.length === 0) return [];
+      const agent = new ReturnsFraudAgent(effectiveConfig);
+      const added: ReturnRequest[] = [];
+      setRequests((prev) => {
+        const byId = new Map(prev.map((r) => [r.request_id, r]));
+        for (const req of incoming) {
+          byId.set(req.request_id, req);
+          added.push(req);
+        }
+        return [...incoming, ...prev.filter((p) => !incoming.some((i) => i.request_id === p.request_id))];
+      });
+      for (const req of incoming) {
+        appendAuditEntry(req, agent.process(req), sourceLabel);
+      }
+      setSelectedId(incoming[0].request_id);
+      return added;
+    },
+    [appendAuditEntry, effectiveConfig, isAdmin, showFeedback]
+  );
+
+  const handlePushToQueue = useCallback(
+    (request: ReturnRequest) => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can modify the queue.');
+        return;
+      }
+      handleIngestIncomingRequests([request], 'simulator_push');
+      if (canAccessWorkspaceView(authUser, 'queue')) {
+        setActiveView('queue');
+      }
+    },
+    [authUser, handleIngestIncomingRequests, isAdmin, showFeedback]
+  );
+
+  const handleRemoveRequest = useCallback(
+    (id: string) => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can remove returns.');
+        return;
+      }
+      setRequests((prev) => prev.filter((r) => r.request_id !== id));
+      setSelectedId((prev) => (prev === id ? null : prev));
+    },
+    [isAdmin, showFeedback]
+  );
+
+  const handleSimulateRequest = useCallback(
+    (req: ReturnRequest) => {
+      setEvaluatorRequest(req);
+      if (canAccessWorkspaceView(authUser, 'evaluator')) {
+        setActiveView('evaluator');
+      }
+    },
+    [authUser]
+  );
+
+  const handleInspectInQueue = useCallback(
+    (requestIdOrRequest: string | ReturnRequest) => {
+      const requestId =
+        typeof requestIdOrRequest === 'string'
+          ? requestIdOrRequest
+          : requestIdOrRequest.request_id;
+      if (typeof requestIdOrRequest !== 'string' && isAdmin) {
+        setRequests((prev) =>
+          prev.some((r) => r.request_id === requestId) ? prev : [requestIdOrRequest, ...prev]
+        );
+      }
+      setSelectedId(requestId);
+      if (canAccessWorkspaceView(authUser, 'queue')) {
+        setActiveView('queue');
+      }
+    },
+    [authUser, isAdmin]
+  );
+
+  const handleLoadPromptSamplesOnly = useCallback(() => {
+    if (!isAdmin) {
+      showFeedback('Read-only mode: Only the Platform Administrator can change queue datasets.');
+      return;
+    }
+    setRequests([...PROMPT_SAMPLE_RETURNS]);
+    setIsPromptOnly(true);
+    setSelectedId(PROMPT_SAMPLE_RETURNS[0]?.request_id ?? null);
+  }, [isAdmin, showFeedback]);
+
+  const handleResetExtendedSamples = useCallback(() => {
+    if (!isAdmin) {
+      showFeedback('Read-only mode: Only the Platform Administrator can reset queue datasets.');
+      return;
+    }
+    setRequests([...EXTENDED_SAMPLE_RETURNS]);
+    setIsPromptOnly(false);
+    setManualOverrides({});
+    setFlagOverrides({});
+    setSelectedId(EXTENDED_SAMPLE_RETURNS[0]?.request_id ?? null);
+  }, [isAdmin, showFeedback]);
+
+  const handleImportBatchToQueue = useCallback(
+    (imported: ReturnRequest[], replace: boolean) => {
+      if (!isAdmin) {
+        showFeedback('Read-only mode: Only the Platform Administrator can import batch data.');
+        return;
+      }
+      const agent = new ReturnsFraudAgent(effectiveConfig);
+      if (replace) {
+        setRequests(imported);
+        setIsPromptOnly(false);
+      } else {
+        setRequests((prev) => [
+          ...imported,
+          ...prev.filter((p) => !imported.some((i) => i.request_id === p.request_id)),
+        ]);
+      }
+      for (const req of imported.slice(0, 25)) {
+        appendAuditEntry(req, agent.process(req), 'batch_cli_import');
+      }
+      if (imported[0]) {
+        setSelectedId(imported[0].request_id);
+      }
+      if (canAccessWorkspaceView(authUser, 'queue')) {
+        setActiveView('queue');
+      }
+    },
+    [appendAuditEntry, authUser, effectiveConfig, isAdmin, showFeedback]
+  );
+
+  const handleAddNote = useCallback(
+    async (params: {
+      requestId: string;
+      content: string;
+      category: ReturnNoteCategory;
+    }): Promise<{ ok: true; note: ReturnRequestNote } | { ok: false; error: string }> => {
+      if (!isAdmin) {
+        return {
+          ok: false,
+          error: 'Read-only mode: Only the Platform Administrator can add notes.',
+        };
+      }
+
+      if (authUser.authSource !== 'server_password') {
+        try {
+          const created = await createFirestoreReturnNote({
+            actor: authUser,
+            requestId: params.requestId,
+            content: params.content,
+            category: params.category,
+          });
+          setNotes((prev) => [created, ...prev]);
+          return { ok: true, note: created };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to save note to Firestore.',
+          };
+        }
+      }
+
+      try {
+        const res = await fetch('/api/notes', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ReturnsFraudConsole',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: JSON.stringify(params),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          note?: ReturnRequestNote;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !data.note) {
+          return { ok: false, error: data.error ?? 'Failed to add note.' };
+        }
+        setNotes((prev) => [data.note!, ...prev]);
+        return { ok: true, note: data.note };
+      } catch {
+        return { ok: false, error: 'Network error while saving note.' };
+      }
+    },
+    [authToken, authUser, isAdmin]
+  );
+
+  const navigateToView = useCallback(
+    (
+      view: WorkspaceViewId,
+      feedbackLabel?: string,
+      via: 'sidebar' | 'shortcut' | 'redirect' = 'sidebar'
+    ) => {
+      const targetView: WorkspaceViewId = isAdminOnlyView(view) ? 'admin_panel' : view;
+      if (!canAccessWorkspaceView(authUser, targetView)) {
+        showFeedback('Restricted: Only the Platform Administrator can access the Admin Panel.');
+        return;
+      }
+      const navItem = NAV_ITEMS.find((n) => n.id === targetView);
+      if (targetView !== activeView) {
+        trackNavigation({
+          fromView: activeView,
+          toView: targetView,
+          via,
+          toLabel: navItem?.label,
+        });
+      }
+      setActiveView(targetView);
+      setMobileNavOpen(false);
+      if (feedbackLabel) {
+        showFeedback(feedbackLabel);
+      }
+    },
+    [activeView, authUser, showFeedback, trackNavigation]
+  );
+
+  // Global keyboard shortcuts (Ctrl+1..9, Alt+1..9, ?, Ctrl+/, Esc)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = matchGlobalShortcut(
+        {
+          key: event.key,
+          code: event.code,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          altKey: event.altKey,
+          shiftKey: event.shiftKey,
+          repeat: event.repeat,
+          isComposing: event.isComposing,
+        },
+        {
+          activeView,
+          isEditableTarget: isEditableDomTarget(event.target),
+          isHelpModalOpen: helpOpen,
+        }
+      );
+
+      if (!action) return;
+
+      if (action.type === 'toggle_help') {
+        event.preventDefault();
+        setHelpOpen((prev) => !prev);
+      } else if (action.type === 'close_help') {
+        event.preventDefault();
+        setHelpOpen(false);
+      } else if (action.type === 'switch_view') {
+        event.preventDefault();
+        const navItem = NAV_ITEMS.find((n) => n.id === action.view);
+        navigateToView(
+          action.view,
+          navItem ? `${action.shortcutLabel} → ${navItem.label}` : undefined,
+          'shortcut'
+        );
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeView, helpOpen, navigateToView]);
+
+  const visibleNavItems = useMemo(
+    () => NAV_ITEMS.filter((item) => canAccessWorkspaceView(authUser, item.id)),
+    [authUser]
+  );
+
+  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeView) ?? NAV_ITEMS[0];
+
+  const queuePermissions = useMemo(
+    () => ({
+      canOverrideDecisions: isAdmin,
+      canFlag: isAdmin,
+      canRemove: isAdmin,
+      canAddNote: isAdmin,
+      canExportCsv: hasPermission(authUser.role, 'queue:export_csv'),
+      canSimulateIncoming: isAdmin,
+    }),
+    [authUser.role, isAdmin]
+  );
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full bg-neutral-950 border-r border-neutral-800">
+      <div className="px-4 py-4 border-b border-neutral-800 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <TuduLogo size="sm" showWordmark={false} />
+          <div className="min-w-0">
+            <div className="text-xs font-semibold tracking-tight text-white truncate">
+              Tudu
+            </div>
+            <div className="text-[10px] font-mono text-neutral-500 truncate">
+              RETURNS FRAUD AGENT
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(false)}
+          aria-label="Close navigation"
+          className="lg:hidden p-1 text-neutral-400 hover:text-white cursor-pointer"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      {/* Merchant scope selector */}
+      <div className="px-3 py-3 border-b border-neutral-800">
+        <label
+          htmlFor="merchant-scope-select"
+          className="block text-[10px] font-mono uppercase tracking-wider text-neutral-500 mb-1.5"
+        >
+          Merchant Scope
+        </label>
+        <select
+          id="merchant-scope-select"
+          value={activeMerchantId}
+          onChange={(e) => {
+            const nextId = e.target.value;
+            setActiveMerchantId(nextId);
+            const matched = tenants.find((t) => t.merchantId === nextId);
+            trackTenantScope({
+              merchantId: nextId,
+              merchantLabel: matched ? matched.name : 'All Merchants',
+              view: activeView,
+            });
+          }}
+          className="w-full h-8 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none"
+        >
+          <option value="all">All Merchants ({tenants.length})</option>
+          {tenants.map((t) => (
+            <option key={t.merchantId} value={t.merchantId}>
+              {t.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Navigation sections */}
+      <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-4" aria-label="Workspace">
+        {NAV_SECTIONS.map((section) => {
+          const items = visibleNavItems.filter((i) => i.section === section);
+          if (items.length === 0) return null;
+          return (
+            <div key={section}>
+              <div className="px-2 mb-1.5 text-[10px] font-mono uppercase tracking-wider text-neutral-500">
+                {section}
+              </div>
+              <div className="space-y-0.5">
+                {items.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeView === item.id;
+                  const binding = getViewShortcutBinding(item.id);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => navigateToView(item.id)}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs rounded-md transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-white text-black font-semibold'
+                          : 'text-neutral-400 hover:text-white hover:bg-neutral-900'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Icon size={14} className="shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {binding && (
+                        <kbd
+                          className={`text-[10px] font-mono px-1 rounded-sm shrink-0 ${
+                            isActive
+                              ? 'bg-black/10 text-black/70'
+                              : 'text-neutral-600'
+                          }`}
+                        >
+                          {binding.compactKeys}
+                        </kbd>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </nav>
+
+      {/* Signed-in operator footer & Sign Out */}
+      <div className="p-3 border-t border-neutral-800 space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-white truncate">
+              {authUser.displayName}
+            </div>
+            <div className="text-[11px] font-mono text-neutral-500 truncate">
+              {isAdmin ? authUser.userId : (authUser.email ?? authUser.userId)}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <RoleBadge role={authUser.role} />
+            {isAdmin && (
+              <span className="text-[10px] font-mono uppercase tracking-wider text-pink-400 truncate">
+                Admin
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenQrCodeApproval}
+              title="Approve QR sign-in code"
+              aria-label="Approve QR sign-in code"
+              className="p-1.5 text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
+            >
+              <QrCode size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              title="Keyboard shortcuts (?)"
+              aria-label="Open keyboard shortcuts"
+              className="p-1.5 text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
+            >
+              <Keyboard size={13} />
+            </button>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void onSignOut()}
+          disabled={signingOut}
+          className="w-full h-8 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+        >
+          <LogOut size={13} aria-hidden="true" />
+          <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-black text-neutral-100 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-60 shrink-0 sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer Sidebar */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/75"
+            onClick={() => setMobileNavOpen(false)}
+            aria-hidden="true"
+          />
+          <aside className="relative z-10 w-64 max-w-[82vw] h-full">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 h-12 px-4 lg:px-6 bg-black/90 backdrop-blur-sm border-b border-neutral-800 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation"
+              className="lg:hidden p-1.5 text-neutral-400 hover:text-white border border-neutral-800 rounded-md cursor-pointer"
+            >
+              <Menu size={16} />
+            </button>
+            <TuduLogo size="sm" showWordmark={false} className="lg:hidden" />
+            <h1 className="text-sm font-semibold text-white truncate">
+              {activeNavMeta.label}
+            </h1>
+            {activeMerchant && (
+              <span className="hidden sm:inline-flex items-center px-2 py-0.5 text-[11px] font-mono text-neutral-300 bg-neutral-950 border border-neutral-800 rounded-md truncate">
+                {activeMerchant.name}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isAdmin ? (
+              activeView !== 'admin_panel' && (
+                <button
+                  type="button"
+                  onClick={() => navigateToView('admin_panel')}
+                  className="hidden sm:inline-flex items-center gap-1.5 h-7 px-2.5 text-xs font-medium text-white bg-neutral-950 border border-neutral-700 rounded-md hover:border-pink-500/70 hover:text-white cursor-pointer transition-colors"
+                >
+                  <ShieldCheck size={12} className="text-pink-500" aria-hidden="true" />
+                  <span>Admin Panel</span>
+                </button>
+              )
+            ) : (
+              <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono text-neutral-400 pr-1">
+                <Lock size={11} className="text-neutral-500" aria-hidden="true" />
+                <span>Read-Only · Admin Only for Changes</span>
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              className="hidden sm:inline-flex items-center gap-1.5 h-7 px-2 text-[11px] font-mono text-neutral-400 hover:text-white bg-neutral-950 border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
+            >
+              <Keyboard size={12} />
+              <span>Shortcuts</span>
+              <kbd className="text-[10px] text-neutral-500">?</kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => void onSignOut()}
+              disabled={signingOut}
+              className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium text-neutral-200 bg-neutral-950 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+            >
+              <LogOut size={12} aria-hidden="true" />
+              <span className="hidden sm:inline">{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {activeView === 'queue' && (
+            <QueueView
+              rows={scopedRows}
+              config={effectiveConfig}
+              selectedId={selectedId}
+              manualOverrides={manualOverrides}
+              flagOverrides={flagOverrides}
+              onSelectId={setSelectedId}
+              onBulkDecision={handleBulkDecision}
+              onBulkFlag={handleBulkFlag}
+              onFlagAllSuspicious={handleFlagAllSuspicious}
+              onClearOverrides={handleClearOverrides}
+              onSimulateRequest={handleSimulateRequest}
+              onRemoveRequest={handleRemoveRequest}
+              onIngestIncomingRequests={handleIngestIncomingRequests}
+              onLoadPromptSamplesOnly={handleLoadPromptSamplesOnly}
+              onResetExtendedSamples={handleResetExtendedSamples}
+              onOpenEvaluator={() => navigateToView('evaluator')}
+              isPromptOnly={isPromptOnly}
+              authToken={authToken}
+              notes={notes}
+              onAddNote={handleAddNote}
+              shortcutsDisabled={helpOpen}
+              onShortcutFeedback={showFeedback}
+              permissions={queuePermissions}
+            />
+          )}
+
+          {activeView === 'risk_overview' && (
+            <RiskOverviewView
+              rows={scopedRows}
+              config={effectiveConfig}
+              userRole={authUser.role}
+              scopeLabel={activeMerchant ? activeMerchant.name : 'All Merchants'}
+              onInspectInQueue={handleInspectInQueue}
+              onBackToQueue={() => navigateToView('queue')}
+            />
+          )}
+
+          {activeView === 'audit_logs' && (
+            <AuditLogsView
+              workspaceLogs={workspaceLogs}
+              config={effectiveConfig}
+              canExportCsv={hasPermission(authUser.role, 'audit_logs:export_csv')}
+              canClearLogs={isAdmin}
+              onSimulateRequest={handleSimulateRequest}
+              onInspectInQueue={handleInspectInQueue}
+              onOpenEvaluator={() => navigateToView('evaluator')}
+              onClearWorkspaceLogs={() => {
+                if (!isAdmin) {
+                  showFeedback('Read-only mode: Only the Platform Administrator can clear audit logs.');
+                  return;
+                }
+                setWorkspaceLogs([]);
+              }}
+            />
+          )}
+
+          {activeView === 'events_hub' && (
+            <EventHubView
+              config={effectiveConfig}
+              processedRows={scopedRows}
+              onPushToQueue={handlePushToQueue}
+              onInspectInQueue={handleInspectInQueue}
+            />
+          )}
+
+          {activeView === 'abuse_refund' && (
+            <AbuseRefundView
+              rows={scopedRows}
+              config={effectiveConfig}
+              onChangeConfig={handleChangeConfig}
+              onInspectInQueue={handleInspectInQueue}
+              onSimulateRequest={handleSimulateRequest}
+              onInjectScenario={handlePushToQueue}
+            />
+          )}
+
+          {activeView === 'evaluator' && (
+            <EvaluatorView
+              initialRequest={evaluatorRequest}
+              config={effectiveConfig}
+              onAddToQueue={handlePushToQueue}
+            />
+          )}
+
+          {activeView === 'images' && (
+            <ImageStudioView authToken={authToken} readOnly={!isAdmin} />
+          )}
+
+          {activeView === 'admin_panel' && (
+            <AdminPanelView
+              currentUser={authUser}
+              authToken={authToken}
+              config={effectiveConfig}
+              isDefaultConfig={isDefaultConfig}
+              scopedRows={scopedRows}
+              allRows={allEvaluatedRows}
+              tenants={tenants}
+              fleet={fleet}
+              activeMerchantId={activeMerchantId}
+              onUserUpdated={onUserUpdated}
+              onSessionUpgraded={onSessionUpgraded}
+              onSignOut={() => void onSignOut()}
+              onChangeConfig={handleChangeConfig}
+              onResetConfig={handleResetConfig}
+              onSelectActiveMerchant={(merchantId) => {
+                setActiveMerchantId(merchantId);
+                showFeedback(
+                  merchantId === 'all' ? 'Scoped to All Merchants' : `Scoped to ${merchantId}`
+                );
+              }}
+              onTenantsUpdated={(nextTenants, nextFleet) => {
+                if (!isAdmin) return;
+                setTenants(nextTenants);
+                setFleet(nextFleet ?? computeFleetSummary(nextTenants));
+              }}
+              onRefreshTenantsFromServer={refreshTenantsFromServer}
+              onPushToQueue={handlePushToQueue}
+              onInspectInQueue={handleInspectInQueue}
+              onImportBatchToQueue={handleImportBatchToQueue}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Shortcut Help Modal */}
+      <ShortcutHelpModal
+        open={helpOpen}
+        currentUser={authUser}
+        activeView={activeView}
+        onClose={() => setHelpOpen(false)}
+        onNavigateView={(view) => {
+          setHelpOpen(false);
+          navigateToView(view);
+        }}
+      />
+
+      {/* Transient shortcut feedback toast */}
+      {shortcutToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 px-3 py-1.5 text-xs font-mono text-white bg-neutral-950 border border-neutral-700 rounded-md shadow-lg"
+        >
+          {shortcutToast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const PENDING_QR_STORAGE_KEY = 'tudu_pending_qr_auth';
+
+function readPendingQrRequestFromUrl(): PendingQrAuthRequest | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const sessionId = (params.get('qr_auth') ?? '').trim();
+    const confirmCode = (params.get('qr_code') ?? '').trim().toUpperCase();
+    if (/^[a-zA-Z0-9_-]{12,64}$/.test(sessionId) && /^[A-Z0-9]{6}$/.test(confirmCode)) {
+      const parsed = { sessionId, confirmCode };
+      try {
+        window.sessionStorage.setItem(PENDING_QR_STORAGE_KEY, JSON.stringify(parsed));
+      } catch {
+        // Ignore storage errors
+      }
+      return parsed;
+    }
+    const stored = window.sessionStorage.getItem(PENDING_QR_STORAGE_KEY);
+    if (stored) {
+      const parsed = JSON.parse(stored) as { sessionId?: unknown; confirmCode?: unknown };
+      if (
+        typeof parsed.sessionId === 'string' &&
+        typeof parsed.confirmCode === 'string' &&
+        /^[a-zA-Z0-9_-]{12,64}$/.test(parsed.sessionId) &&
+        /^[A-Z0-9]{6}$/.test(parsed.confirmCode)
+      ) {
+        return { sessionId: parsed.sessionId, confirmCode: parsed.confirmCode };
+      }
+    }
+  } catch {
+    // Ignore malformed query string or storage errors
+  }
+  return null;
+}
+
+function clearQrParamsFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(PENDING_QR_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('qr_auth') || url.searchParams.has('qr_code')) {
+      url.searchParams.delete('qr_auth');
+      url.searchParams.delete('qr_code');
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  } catch {
+    // Ignore history API errors
+  }
+}
+
+function AuthGatedApp() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const [pendingQrRequest, setPendingQrRequest] = useState<PendingQrAuthRequest | null>(() =>
+    readPendingQrRequestFromUrl()
+  );
+  const [qrDecisionSubmitting, setQrDecisionSubmitting] = useState(false);
+  const [qrDecisionStatus, setQrDecisionStatus] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [manualQrModalOpen, setManualQrModalOpen] = useState(false);
+  const [manualQrCode, setManualQrCode] = useState('');
+  const [manualQrSubmitting, setManualQrSubmitting] = useState(false);
+  const [manualQrStatus, setManualQrStatus] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const [initialVerificationRedirect, setInitialVerificationRedirect] =
+    useState<EmailVerificationRedirectState | null>(null);
+
+  const qrSessionActiveRef = useRef(false);
+
+  useEffect(() => {
+    void resolveGoogleRedirectResult();
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      if (!fbUser) {
+        setAuthUser((prev) =>
+          prev && (prev.authSource === 'server_password' || qrSessionActiveRef.current)
+            ? prev
+            : null
+        );
+        setAuthReady(true);
+        return;
+      }
+      const isGoogleProvider = fbUser.providerData.some(
+        (p) => p.providerId === 'google.com'
+      );
+      if (!isGoogleProvider) {
+        setAuthReady(true);
+        return;
+      }
+      void loadOrProvisionFirebaseUserProfile(fbUser, {
+        authProvider: 'google',
+      })
+        .then((profile) => verifyGoogleSessionWithBackend(fbUser, profile))
+        .then(({ user: verifiedUser, token: backendToken }) => {
+          setInitialVerificationRedirect(null);
+          setAuthUser((prev) =>
+            prev && (prev.authSource === 'server_password' || qrSessionActiveRef.current)
+              ? prev
+              : verifiedUser
+          );
+          setAuthToken((prev) => prev ?? backendToken);
+        })
+        .catch((err) => {
+          // Fail closed: revoke unverified client Firebase session
+          void signOutFirebase().catch(() => {});
+          if (err instanceof VerificationRequiredError) {
+            setInitialVerificationRedirect({
+              accountIdentifier: err.accountIdentifier,
+              displayName: err.displayName,
+              method: 'google',
+              message: err.message,
+            });
+          }
+          setAuthUser((prev) =>
+            prev && (prev.authSource === 'server_password' || qrSessionActiveRef.current)
+              ? prev
+              : null
+          );
+          if (!qrSessionActiveRef.current) {
+            setAuthToken(null);
+          }
+        })
+        .finally(() => {
+          setAuthReady(true);
+        });
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const handleAuthenticated = useCallback(
+    (user: AuthenticatedUser, token: string | null, options?: { viaQr?: boolean }) => {
+      if (user.backendVerified !== true || !token) {
+        return;
+      }
+      qrSessionActiveRef.current = Boolean(options?.viaQr);
+      setAuthUser(user);
+      setAuthToken(token);
+    },
+    []
+  );
+
+  const handleSignOut = useCallback(async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    const tokenToRevoke = authToken;
+    const isFirebase = authUser?.authSource !== 'server_password';
+    qrSessionActiveRef.current = false;
+    setAuthUser(null);
+    setAuthToken(null);
+    try {
+      if (tokenToRevoke) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenToRevoke}`,
+            'X-Requested-With': 'ReturnsFraudConsole',
+          },
+        }).catch(() => {});
+      }
+      if (isFirebase && auth.currentUser) {
+        await signOutFirebase().catch(() => {});
+      }
+    } finally {
+      setSigningOut(false);
+    }
+  }, [authToken, authUser, signingOut]);
+
+  const handleDismissQrRequest = useCallback(() => {
+    setPendingQrRequest(null);
+    setQrDecisionStatus(null);
+    clearQrParamsFromUrl();
+  }, []);
+
+  const handleQrApprovalDecision = useCallback(
+    async (decision: 'approve' | 'reject') => {
+      if (!pendingQrRequest || !authToken || qrDecisionSubmitting) return;
+      setQrDecisionSubmitting(true);
+      setQrDecisionStatus(null);
+      try {
+        const endpoint =
+          decision === 'approve' ? '/api/auth/qr/approve' : '/api/auth/qr/reject';
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+            'X-Requested-With': 'ReturnsFraudConsole',
+          },
+          body: JSON.stringify(
+            decision === 'approve'
+              ? {
+                  sessionId: pendingQrRequest.sessionId,
+                  confirmCode: pendingQrRequest.confirmCode,
+                }
+              : { sessionId: pendingQrRequest.sessionId }
+          ),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          setQrDecisionStatus({
+            type: 'error',
+            message: data.error ?? 'Unable to process QR sign-in request.',
+          });
+          return;
+        }
+        clearQrParamsFromUrl();
+        setQrDecisionStatus({
+          type: 'success',
+          message:
+            decision === 'approve'
+              ? 'Sign-in approved. Your other browser will unlock automatically.'
+              : 'Sign-in request declined.',
+        });
+        window.setTimeout(() => {
+          setPendingQrRequest(null);
+          setQrDecisionStatus(null);
+        }, 1800);
+      } catch {
+        setQrDecisionStatus({
+          type: 'error',
+          message: 'Network error while sending QR approval.',
+        });
+      } finally {
+        setQrDecisionSubmitting(false);
+      }
+    },
+    [authToken, pendingQrRequest, qrDecisionSubmitting]
+  );
+
+  const handleManualQrApprove = useCallback(async () => {
+    if (!authToken || manualQrSubmitting) return;
+    const cleanCode = manualQrCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{6}$/.test(cleanCode)) {
+      setManualQrStatus({
+        type: 'error',
+        message: 'Enter the 6-character code displayed below the QR code.',
+      });
+      return;
+    }
+    setManualQrSubmitting(true);
+    setManualQrStatus(null);
+    try {
+      const res = await fetch('/api/auth/qr/approve', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+          'X-Requested-With': 'ReturnsFraudConsole',
+        },
+        body: JSON.stringify({ confirmCode: cleanCode }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setManualQrStatus({
+          type: 'error',
+          message: data.error ?? 'Unable to approve that QR code.',
+        });
+        return;
+      }
+      setManualQrStatus({
+        type: 'success',
+        message: 'Sign-in approved. The other browser will unlock automatically.',
+      });
+      setManualQrCode('');
+      window.setTimeout(() => {
+        setManualQrModalOpen(false);
+        setManualQrStatus(null);
+      }, 1800);
+    } catch {
+      setManualQrStatus({
+        type: 'error',
+        message: 'Network error while approving QR code.',
+      });
+    } finally {
+      setManualQrSubmitting(false);
+    }
+  }, [authToken, manualQrCode, manualQrSubmitting]);
+
+  if (!authReady) {
+    return <main className="min-h-screen bg-black" />;
+  }
+
+  if (!authUser || authUser.backendVerified !== true || !authToken) {
+    return (
+      <AuthGateView
+        onAuthenticated={handleAuthenticated}
+        pendingQrRequest={pendingQrRequest}
+        initialVerificationRedirect={initialVerificationRedirect}
+      />
+    );
+  }
+
+  // Enforce MFA enrollment & verification gate whenever MFA is required for the session
+  if (authUser.mfaRequired && authUser.mfaVerified !== true) {
+    return (
+      <MfaGateView
+        user={authUser}
+        token={authToken}
+        signingOut={signingOut}
+        pendingQrRequest={pendingQrRequest}
+        onMfaCompleted={(verifiedUser, upgradedToken) => {
+          setAuthUser(verifiedUser);
+          setAuthToken(upgradedToken);
+        }}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  const manualQrApprovalOverlay = manualQrModalOpen && (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="manual-qr-approve-title"
+    >
+      <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <QrCode size={16} className="text-pink-500 shrink-0" aria-hidden="true" />
+            <h2 id="manual-qr-approve-title" className="text-sm font-semibold text-white">
+              Approve QR Sign-In Code
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setManualQrModalOpen(false);
+              setManualQrStatus(null);
+            }}
+            aria-label="Close QR approval dialog"
+            className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <p className="text-xs text-neutral-400 leading-relaxed">
+          Enter the 6-character Verification Code shown beneath the QR code on the browser you want
+          to unlock.
+        </p>
+
+        <input
+          type="text"
+          value={manualQrCode}
+          maxLength={6}
+          onChange={(e) =>
+            setManualQrCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))
+          }
+          placeholder="A1B2C3"
+          aria-label="6-character QR verification code"
+          className="w-full h-11 px-3 text-center font-mono text-lg tracking-[0.24em] uppercase bg-black border border-neutral-800 rounded-md text-white placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none tabular-nums"
+        />
+
+        {manualQrStatus && (
+          <p
+            role={manualQrStatus.type === 'error' ? 'alert' : 'status'}
+            className={`text-xs ${
+              manualQrStatus.type === 'error' ? 'text-red-400' : 'text-emerald-400'
+            }`}
+          >
+            {manualQrStatus.message}
+          </p>
+        )}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={manualQrSubmitting}
+            onClick={() => {
+              setManualQrModalOpen(false);
+              setManualQrStatus(null);
+            }}
+            className="h-9 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={manualQrSubmitting || manualQrCode.length !== 6}
+            onClick={() => void handleManualQrApprove()}
+            className="h-9 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 cursor-pointer transition-colors"
+          >
+            {manualQrSubmitting ? 'Approving...' : 'Approve Sign-In'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  const qrApprovalOverlay = pendingQrRequest && (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="qr-approve-title"
+    >
+      <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck size={16} className="text-pink-500 shrink-0" aria-hidden="true" />
+            <h2 id="qr-approve-title" className="text-sm font-semibold text-white">
+              Approve QR Sign-In
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={handleDismissQrRequest}
+            aria-label="Close QR approval dialog"
+            className="p-1 text-neutral-400 hover:text-white cursor-pointer"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <p className="text-xs text-neutral-400 leading-relaxed">
+          Confirm that the verification code below matches the screen you scanned before approving
+          access as{' '}
+          <span className="font-mono text-neutral-200">
+            {authUser.isAdmin ? (authUser.displayName || authUser.userId) : (authUser.email ?? authUser.userId)}
+          </span>
+          .
+        </p>
+
+        <div className="py-3 px-4 bg-black border border-neutral-800 rounded-md text-center">
+          <div className="text-[10px] font-mono uppercase tracking-wider text-neutral-500">
+            Verification Code
+          </div>
+          <div className="mt-1 font-mono text-xl font-semibold tracking-[0.22em] text-white tabular-nums">
+            {pendingQrRequest.confirmCode}
+          </div>
+        </div>
+
+        {qrDecisionStatus && (
+          <p
+            role={qrDecisionStatus.type === 'error' ? 'alert' : 'status'}
+            className={`text-xs ${
+              qrDecisionStatus.type === 'error' ? 'text-red-400' : 'text-emerald-400'
+            }`}
+          >
+            {qrDecisionStatus.message}
+          </p>
+        )}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={qrDecisionSubmitting}
+            onClick={() => void handleQrApprovalDecision('reject')}
+            className="h-9 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            disabled={qrDecisionSubmitting}
+            onClick={() => void handleQrApprovalDecision('approve')}
+            className="h-9 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 cursor-pointer transition-colors"
+          >
+            {qrDecisionSubmitting ? 'Approving...' : 'Approve Sign-In'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  // Signing in with Google + passing backend & MFA verification grants full access to the platform
+  if (authUser.authSource === 'firebase_google' && authUser.backendVerified === true) {
+    return (
+      <>
+        <WorkspaceApp
+          authUser={authUser}
+          authToken={authToken}
+          signingOut={signingOut}
+          onUserUpdated={setAuthUser}
+          onSessionUpgraded={(updatedUser, upgradedToken) => {
+            setAuthUser(updatedUser);
+            setAuthToken(upgradedToken);
+          }}
+          onOpenQrCodeApproval={() => {
+            setManualQrStatus(null);
+            setManualQrCode('');
+            setManualQrModalOpen(true);
+          }}
+          onSignOut={handleSignOut}
+        />
+        {qrApprovalOverlay}
+        {manualQrApprovalOverlay}
+      </>
+    );
+  }
+
+  // Non-Google merchant/user sessions redirect to camohg@gmail.com for verification
+  const merchantMailtoHref = buildVerificationMailtoHref({
+    accountIdentifier: authUser.email ?? authUser.userId,
+    displayName: authUser.displayName,
+    method: 'signin',
+  });
+  return (
+    <main className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
+      <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6 space-y-4">
+        <div className="flex justify-center">
+          <TuduLogo size="md" />
+        </div>
+        <div className="text-center space-y-1">
+          <h1 className="font-display text-sm font-semibold text-white">
+            Verification Required
+          </h1>
+          <p className="text-xs text-neutral-400 leading-relaxed">
+            Merchant and user accounts must complete administrator verification before accessing the
+            workspace.
+          </p>
+        </div>
+        <a
+          href={merchantMailtoHref}
+          className="w-full h-10 inline-flex items-center justify-center gap-2 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors"
+        >
+          <Mail size={14} aria-hidden="true" />
+          <span>Request Verification via Email</span>
+        </a>
+        <button
+          type="button"
+          onClick={() => void handleSignOut()}
+          disabled={signingOut}
+          className="w-full h-9 inline-flex items-center justify-center gap-2 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+        >
+          <LogOut size={13} aria-hidden="true" />
+          <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
+        </button>
+      </div>
+      {qrApprovalOverlay}
+    </main>
+  );
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <AuthGatedApp />
+    </ErrorBoundary>
+  );
+}
+
+export default App;

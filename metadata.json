@@ -1,0 +1,6 @@
+{
+  "name": "Returns Fraud Agent",
+  "description": "Rules-based return fraud scoring engine, live request evaluator, batch processor, and automated test suite.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

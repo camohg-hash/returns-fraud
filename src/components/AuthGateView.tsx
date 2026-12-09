@@ -1,0 +1,965 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  Mail,
+  QrCode,
+  RefreshCw,
+  Smartphone,
+} from 'lucide-react';
+import {
+  DISPLAY_NAME_MAX_LEN,
+  ONBOARDING_READ_ONLY_SCOPES,
+  PASSWORD_MIN_LEN,
+  USER_ID_MAX_LEN,
+  validateRegistrationFields,
+} from '../engine/rbac';
+import type { AuthenticatedUser } from '../engine/rbac';
+import {
+  VerificationRequiredError,
+  auth,
+  signInWithGoogleFirebase,
+  signOutFirebase,
+  verifyGoogleSessionWithBackend,
+} from '../firebase';
+import { QrCodeDisplay } from './QrCodeDisplay';
+import { TuduLogo } from './TuduLogo';
+
+export const MERCHANT_VERIFICATION_EMAIL = 'camohg@gmail.com';
+
+export interface PendingQrAuthRequest {
+  sessionId: string;
+  confirmCode: string;
+}
+
+export interface EmailVerificationRedirectState {
+  accountIdentifier: string;
+  displayName?: string;
+  method: 'signin' | 'signup' | 'google';
+  message: string;
+}
+
+function sanitizeMailtoField(value: string | undefined, maxLen = 80): string {
+  return (value ?? '')
+    .replace(/[\r\n\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function buildVerificationMailtoHref(params: {
+  accountIdentifier?: string;
+  displayName?: string;
+  method?: 'signin' | 'signup' | 'google';
+}): string {
+  const safeId = sanitizeMailtoField(params.accountIdentifier, 80);
+  const safeName = sanitizeMailtoField(params.displayName, 60);
+  const methodLabel =
+    params.method === 'google'
+      ? 'Google Sign-In'
+      : params.method === 'signup'
+        ? 'Account Creation'
+        : 'Merchant / User Login';
+
+  const subject = safeId
+    ? `Tudu Account Verification Request — ${safeId}`
+    : 'Tudu Merchant / User Account Verification Request';
+
+  const bodyLines = [
+    'Hello,',
+    '',
+    'I am requesting verification for my Tudu merchant/user account:',
+    safeId ? `Account / Email: ${safeId}` : 'Account / Email: [Enter your User ID or email]',
+    ...(safeName ? [`Name: ${safeName}`] : []),
+    `Login Method: ${methodLabel}`,
+    '',
+    'Please verify my account access. Thank you.',
+  ];
+
+  return `mailto:${MERCHANT_VERIFICATION_EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyLines.join('\n'))}`;
+}
+
+function triggerVerificationEmailRedirect(mailtoHref: string): void {
+  if (typeof document === 'undefined') return;
+  if (!mailtoHref.startsWith(`mailto:${MERCHANT_VERIFICATION_EMAIL}?`)) return;
+  try {
+    const link = document.createElement('a');
+    link.href = mailtoHref;
+    link.rel = 'noopener noreferrer';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch {
+    // Fallback link button remains visible on screen
+  }
+}
+
+interface AuthGateViewProps {
+  onAuthenticated: (
+    user: AuthenticatedUser,
+    token: string | null,
+    options?: { viaQr?: boolean }
+  ) => void;
+  pendingQrRequest?: PendingQrAuthRequest | null;
+  initialVerificationRedirect?: EmailVerificationRedirectState | null;
+}
+
+type AuthMode = 'signin' | 'qr' | 'signup';
+
+interface ActiveQrSession {
+  sessionId: string;
+  pollSecret: string;
+  confirmCode: string;
+  expiresAtMs: number;
+  scanUrl: string;
+}
+
+async function requestBackendChallenge(
+  action: 'register' | 'login',
+  userId: string
+): Promise<{ ok: true; challengeToken: string } | { ok: false; error: string }> {
+  const res = await fetch('/api/auth/challenge', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ReturnsFraudConsole',
+    },
+    body: JSON.stringify({ action, userId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    challenge_token?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.ok || !data.challenge_token) {
+    return { ok: false, error: data.error ?? 'Backend verification check failed.' };
+  }
+  return { ok: true, challengeToken: data.challenge_token };
+}
+
+function formatCountdown(remainingSeconds: number): string {
+  const clamped = Math.max(0, remainingSeconds);
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function AuthGateView({
+  onAuthenticated,
+  pendingQrRequest,
+  initialVerificationRedirect = null,
+}: AuthGateViewProps) {
+  const [mode, setMode] = useState<AuthMode>('signin');
+  const [userId, setUserId] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [adminVerificationCode, setAdminVerificationCode] = useState('');
+  const [showAdminCodeOnSignIn, setShowAdminCodeOnSignIn] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [verificationRedirect, setVerificationRedirect] =
+    useState<EmailVerificationRedirectState | null>(initialVerificationRedirect);
+
+  const redirectToVerificationEmail = useCallback(
+    (next: EmailVerificationRedirectState) => {
+      setVerificationRedirect(next);
+      setError(null);
+      setNotice(null);
+      const href = buildVerificationMailtoHref({
+        accountIdentifier: next.accountIdentifier,
+        displayName: next.displayName,
+        method: next.method,
+      });
+      triggerVerificationEmailRedirect(href);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (initialVerificationRedirect) {
+      setVerificationRedirect(initialVerificationRedirect);
+    }
+  }, [initialVerificationRedirect]);
+
+  // QR Code Authentication State
+  const [qrSession, setQrSession] = useState<ActiveQrSession | null>(null);
+  const [qrStatus, setQrStatus] = useState<
+    'idle' | 'loading' | 'pending' | 'expired' | 'rejected' | 'error'
+  >('idle');
+  const [qrSecondsLeft, setQrSecondsLeft] = useState(0);
+  const [copiedQrLink, setCopiedQrLink] = useState(false);
+  const qrRequestSeqRef = useRef(0);
+  const qrInFlightRef = useRef(false);
+
+  const createFreshQrSession = useCallback(async () => {
+    if (qrInFlightRef.current) return;
+    qrInFlightRef.current = true;
+    const reqSeq = qrRequestSeqRef.current + 1;
+    qrRequestSeqRef.current = reqSeq;
+
+    setQrStatus('loading');
+    setError(null);
+    setNotice(null);
+    setCopiedQrLink(false);
+
+    try {
+      const res = await fetch('/api/auth/qr/session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ReturnsFraudConsole',
+        },
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        session_id?: string;
+        poll_secret?: string;
+        confirm_code?: string;
+        expires_at?: string;
+        ttl_seconds?: number;
+        error?: string;
+      };
+      if (qrRequestSeqRef.current !== reqSeq) return;
+
+      if (
+        !res.ok ||
+        !data.ok ||
+        !data.session_id ||
+        !data.poll_secret ||
+        !data.confirm_code ||
+        !data.expires_at
+      ) {
+        setError(data.error ?? 'Unable to generate QR sign-in code.');
+        setQrSession(null);
+        setQrStatus('error');
+        return;
+      }
+
+      const origin =
+        typeof window !== 'undefined' && window.location.origin
+          ? window.location.origin
+          : '';
+      const scanUrl = `${origin}/?qr_auth=${encodeURIComponent(data.session_id)}&qr_code=${encodeURIComponent(data.confirm_code)}`;
+      const expiresAtMs = new Date(data.expires_at).getTime();
+
+      setQrSession({
+        sessionId: data.session_id,
+        pollSecret: data.poll_secret,
+        confirmCode: data.confirm_code,
+        expiresAtMs,
+        scanUrl,
+      });
+      setQrSecondsLeft(Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000)));
+      setQrStatus('pending');
+    } catch {
+      if (qrRequestSeqRef.current !== reqSeq) return;
+      setError('Unable to reach authentication server.');
+      setQrSession(null);
+      setQrStatus('error');
+    } finally {
+      if (qrRequestSeqRef.current === reqSeq) {
+        qrInFlightRef.current = false;
+      }
+    }
+  }, []);
+
+  // Request a fresh QR session when entering the QR Code tab if idle or expired/expiring
+  useEffect(() => {
+    if (mode !== 'qr') return;
+    const isStale =
+      !qrSession || Date.now() >= qrSession.expiresAtMs - 10_000;
+    if (qrStatus === 'idle' || (qrStatus === 'pending' && isStale)) {
+      void createFreshQrSession();
+    }
+  }, [mode, qrStatus, qrSession, createFreshQrSession]);
+
+  // Live countdown tick for active QR session
+  useEffect(() => {
+    if (mode !== 'qr' || qrStatus !== 'pending' || !qrSession) return;
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((qrSession.expiresAtMs - Date.now()) / 1000));
+      setQrSecondsLeft(remaining);
+      if (remaining <= 0) {
+        setQrStatus('expired');
+      }
+    };
+    updateRemaining();
+    const interval = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(interval);
+  }, [mode, qrStatus, qrSession]);
+
+  // Poll server for QR sign-in approval using desktop-only pollSecret
+  useEffect(() => {
+    if (mode !== 'qr' || qrStatus !== 'pending' || !qrSession) return;
+    let cancelled = false;
+    const activeSessionId = qrSession.sessionId;
+    const activePollSecret = qrSession.pollSecret;
+
+    const pollOnce = async () => {
+      try {
+        const res = await fetch(
+          `/api/auth/qr/session/${encodeURIComponent(activeSessionId)}`,
+          {
+            method: 'GET',
+            headers: {
+              'X-QR-Poll-Secret': activePollSecret,
+            },
+          }
+        );
+        if (cancelled) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          status?: 'pending' | 'approved' | 'rejected' | 'expired';
+          user?: AuthenticatedUser;
+          token?: string;
+          backend_verified?: boolean;
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          return;
+        }
+        if (data.status === 'approved' && data.user && data.token && data.backend_verified) {
+          onAuthenticated(data.user, data.token, { viaQr: true });
+        } else if (data.status === 'rejected') {
+          setQrStatus('rejected');
+          setError('Sign-in request was declined on the approving device.');
+        } else if (data.status === 'expired') {
+          setQrStatus('expired');
+        }
+      } catch {
+        // Ignore transient poll errors; next tick retries
+      }
+    };
+
+    const interval = window.setInterval(() => {
+      void pollOnce();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [mode, qrStatus, qrSession, onAuthenticated]);
+
+  const handleCopyQrLink = useCallback(async () => {
+    if (!qrSession?.scanUrl) return;
+    try {
+      await navigator.clipboard.writeText(qrSession.scanUrl);
+      setCopiedQrLink(true);
+      window.setTimeout(() => setCopiedQrLink(false), 2000);
+    } catch {
+      // Clipboard unavailable
+    }
+  }, [qrSession]);
+
+  const switchMode = (next: AuthMode) => {
+    setMode(next);
+    setError(null);
+    setNotice(null);
+    setPassword('');
+    setConfirmPassword('');
+    setAdminVerificationCode('');
+    setShowAdminCodeOnSignIn(false);
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setError(null);
+    setNotice(null);
+
+    if (mode === 'signup') {
+      const requestedScopes = [...ONBOARDING_READ_ONLY_SCOPES];
+      const check = validateRegistrationFields({
+        userId,
+        displayName,
+        role: 'merchant_user',
+        storeId: '',
+        password,
+        requestedScopes,
+      });
+      if (!check.ok) {
+        setError(check.error);
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+
+      setSubmitting(true);
+      try {
+        const challenge = await requestBackendChallenge('register', check.normalizedUserId);
+        if (!challenge.ok) {
+          setError(challenge.error);
+          return;
+        }
+
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ReturnsFraudConsole',
+          },
+          body: JSON.stringify({
+            userId: check.normalizedUserId,
+            displayName: check.cleanDisplayName,
+            role: check.role,
+            storeId: check.cleanStoreId,
+            password,
+            requestedScopes,
+            verificationChallenge: challenge.challengeToken,
+            adminVerificationCode: adminVerificationCode.trim() || undefined,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          token?: string | null;
+          user?: AuthenticatedUser;
+          verification_required?: boolean;
+          backend_verified?: boolean;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !data.user) {
+          setError(data.error ?? 'Unable to create account.');
+          return;
+        }
+
+        if (data.verification_required || !data.backend_verified || !data.token) {
+          setPassword('');
+          setConfirmPassword('');
+          setAdminVerificationCode('');
+          redirectToVerificationEmail({
+            accountIdentifier: check.normalizedUserId,
+            displayName: check.cleanDisplayName,
+            method: 'signup',
+            message:
+              'Your account has been created and requires administrator verification before sign-in.',
+          });
+          return;
+        }
+
+        onAuthenticated(data.user, data.token);
+      } catch {
+        setError('Unable to create account.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    const trimmedId = userId.trim();
+    if (!trimmedId || !password) {
+      setError('Invalid credentials.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const challenge = await requestBackendChallenge('login', trimmedId);
+      if (!challenge.ok) {
+        setError(challenge.error);
+        return;
+      }
+
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ReturnsFraudConsole',
+        },
+        body: JSON.stringify({
+          userId: trimmedId,
+          password,
+          verificationChallenge: challenge.challengeToken,
+          adminVerificationCode: adminVerificationCode.trim() || undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        token?: string;
+        user?: AuthenticatedUser;
+        verification_required?: boolean;
+        backend_verified?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.user || !data.token || !data.backend_verified) {
+        if (data.verification_required) {
+          setPassword('');
+          redirectToVerificationEmail({
+            accountIdentifier: trimmedId,
+            method: 'signin',
+            message: 'Merchant and user login requires administrator verification.',
+          });
+          return;
+        }
+        setError(data.error ?? 'Invalid credentials.');
+        return;
+      }
+      onAuthenticated(data.user, data.token);
+    } catch {
+      setError('Unable to sign in.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    if (googleLoading) return;
+    setError(null);
+    setNotice(null);
+    setGoogleLoading(true);
+    try {
+      const fbProfile = await signInWithGoogleFirebase();
+      if (!fbProfile) {
+        // Redirecting to Google Sign-In on mobile browser
+        return;
+      }
+      const currentFbUser = auth.currentUser;
+      if (!currentFbUser) {
+        throw new Error('Unable to verify Google session.');
+      }
+      const verified = await verifyGoogleSessionWithBackend(currentFbUser, fbProfile);
+      onAuthenticated(verified.user, verified.token);
+    } catch (err) {
+      // Fail closed if backend verification fails
+      if (auth.currentUser) {
+        await signOutFirebase().catch(() => {});
+      }
+      if (err instanceof VerificationRequiredError) {
+        redirectToVerificationEmail({
+          accountIdentifier: err.accountIdentifier,
+          displayName: err.displayName,
+          method: 'google',
+          message: err.message,
+        });
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'Unable to sign in.';
+      setError(
+        message.includes('popup-closed-by-user') ? 'Sign-in cancelled.' : message
+      );
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
+
+  if (verificationRedirect) {
+    const mailtoHref = buildVerificationMailtoHref({
+      accountIdentifier: verificationRedirect.accountIdentifier,
+      displayName: verificationRedirect.displayName,
+      method: verificationRedirect.method,
+    });
+    return (
+      <main className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
+        <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6 space-y-4">
+          <div className="flex justify-center mb-2">
+            <TuduLogo size="md" />
+          </div>
+
+          <div className="space-y-1.5 text-center">
+            <div className="inline-flex items-center justify-center w-9 h-9 rounded-md bg-black border border-neutral-800 mx-auto">
+              <Mail size={16} className="text-pink-500" aria-hidden="true" />
+            </div>
+            <h1 className="font-display text-sm font-semibold text-white">
+              Account Verification Required
+            </h1>
+            <p className="text-xs text-neutral-400 leading-relaxed">
+              {verificationRedirect.message}
+            </p>
+          </div>
+
+          <div className="px-3 py-2.5 bg-black border border-neutral-800 rounded-md space-y-1 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-500">
+                Account
+              </span>
+              <span className="font-mono text-neutral-200 truncate">
+                {verificationRedirect.accountIdentifier}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-500">
+                Verify Via
+              </span>
+              <span className="font-mono text-pink-400">
+                Platform Administrator
+              </span>
+            </div>
+          </div>
+
+          <a
+            href={mailtoHref}
+            className="w-full h-10 inline-flex items-center justify-center gap-2 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors"
+          >
+            <Mail size={14} aria-hidden="true" />
+            <span>Request Verification via Email</span>
+          </a>
+
+          <button
+            type="button"
+            onClick={() => {
+              setVerificationRedirect(null);
+              setMode('signin');
+              setShowAdminCodeOnSignIn(true);
+            }}
+            className="w-full h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer transition-colors"
+          >
+            <ArrowLeft size={12} aria-hidden="true" />
+            <span>Back to Sign In</span>
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
+      <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6">
+        <div className="flex justify-center mb-5">
+          <TuduLogo size="md" />
+        </div>
+
+        {pendingQrRequest && (
+          <div className="mb-4 px-3 py-2.5 bg-black border border-neutral-700 rounded-md flex items-start gap-2.5">
+            <Smartphone size={15} className="text-pink-500 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 text-xs">
+              <div className="font-medium text-white">
+                Approve QR Sign-In ·{' '}
+                <span className="font-mono tracking-wider text-pink-400">
+                  {pendingQrRequest.confirmCode}
+                </span>
+              </div>
+              <p className="text-neutral-400 mt-0.5 leading-snug">
+                Sign in below to confirm and unlock the requesting browser.
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div
+          className="grid grid-cols-3 gap-1 p-1 bg-black border border-neutral-800 rounded-md"
+          role="tablist"
+          aria-label="Authentication mode"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'signin'}
+            onClick={() => switchMode('signin')}
+            className={`py-1.5 text-xs font-semibold rounded-sm transition-colors cursor-pointer ${
+              mode === 'signin'
+                ? 'bg-white text-black'
+                : 'text-neutral-400 hover:text-white'
+            }`}
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'qr'}
+            onClick={() => switchMode('qr')}
+            className={`py-1.5 inline-flex items-center justify-center gap-1 text-xs font-semibold rounded-sm transition-colors cursor-pointer ${
+              mode === 'qr'
+                ? 'bg-white text-black'
+                : 'text-neutral-400 hover:text-white'
+            }`}
+          >
+            <QrCode size={12} aria-hidden="true" />
+            <span>QR Code</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'signup'}
+            onClick={() => switchMode('signup')}
+            className={`py-1.5 text-xs font-semibold rounded-sm transition-colors cursor-pointer ${
+              mode === 'signup'
+                ? 'bg-white text-black'
+                : 'text-neutral-400 hover:text-white'
+            }`}
+          >
+            Create
+          </button>
+        </div>
+
+        {notice && (
+          <p role="status" className="mt-3 text-xs text-emerald-400">
+            {notice}
+          </p>
+        )}
+
+        {error && (
+          <p role="alert" className="mt-3 text-xs text-red-400">
+            {error}
+          </p>
+        )}
+
+        {mode === 'qr' ? (
+          <div className="mt-4 space-y-4">
+            <div className="flex flex-col items-center justify-center py-3 px-4 bg-black border border-neutral-800 rounded-md">
+              {qrStatus === 'loading' || qrStatus === 'idle' ? (
+                <div className="w-[196px] h-[196px] flex items-center justify-center text-xs font-mono text-neutral-500">
+                  Generating QR...
+                </div>
+              ) : qrStatus === 'pending' && qrSession ? (
+                <QrCodeDisplay
+                  value={qrSession.scanUrl}
+                  size={196}
+                  label="Scan with your phone to sign in to Tudu"
+                  fallbackMessage="Unable to render QR code. Click Refresh QR below."
+                />
+              ) : (
+                <div className="w-[196px] h-[196px] flex flex-col items-center justify-center gap-3 text-center px-2">
+                  <p className="text-xs text-neutral-400">
+                    {qrStatus === 'rejected'
+                      ? 'Sign-in request declined.'
+                      : qrStatus === 'error'
+                        ? 'Could not generate QR code.'
+                        : 'QR code expired.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void createFreshQrSession()}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 cursor-pointer transition-colors"
+                  >
+                    <RefreshCw size={12} aria-hidden="true" />
+                    <span>Generate New QR</span>
+                  </button>
+                </div>
+              )}
+
+              {qrSession && qrStatus === 'pending' && (
+                <div className="mt-3 w-full pt-3 border-t border-neutral-800 flex items-center justify-between text-xs">
+                  <div>
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 block">
+                      Verification Code
+                    </span>
+                    <span className="font-mono text-sm font-semibold tracking-[0.18em] text-white tabular-nums">
+                      {qrSession.confirmCode}
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 block">
+                      Expires In
+                    </span>
+                    <span className="font-mono text-xs text-neutral-300 tabular-nums">
+                      {formatCountdown(qrSecondsLeft)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <ol className="text-xs text-neutral-400 space-y-1.5 leading-relaxed list-decimal list-inside">
+              <li>Scan this QR code with your phone camera.</li>
+              <li>
+                Sign in on your phone and confirm code{' '}
+                <span className="font-mono text-neutral-200">
+                  {qrSession?.confirmCode ?? '------'}
+                </span>{' '}
+                to unlock this browser automatically.
+              </li>
+            </ol>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void createFreshQrSession()}
+                disabled={qrStatus === 'loading'}
+                className="h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                <RefreshCw
+                  size={12}
+                  className={qrStatus === 'loading' ? 'animate-spin' : ''}
+                  aria-hidden="true"
+                />
+                <span>Refresh QR</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyQrLink()}
+                disabled={!qrSession || qrStatus !== 'pending'}
+                className="h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                {copiedQrLink ? (
+                  <Check size={12} className="text-emerald-400" aria-hidden="true" />
+                ) : (
+                  <Copy size={12} aria-hidden="true" />
+                )}
+                <span>{copiedQrLink ? 'Copied' : 'Copy Link'}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+            <div>
+              <label
+                htmlFor="auth-user-id"
+                className="block text-xs font-medium text-neutral-400 mb-1"
+              >
+                User ID
+              </label>
+              <input
+                id="auth-user-id"
+                type="text"
+                autoComplete="username"
+                required
+                maxLength={USER_ID_MAX_LEN}
+                value={userId}
+                onChange={(e) => setUserId(e.target.value)}
+                className="w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors"
+              />
+            </div>
+
+            {mode === 'signup' && (
+              <div>
+                <label
+                  htmlFor="auth-display-name"
+                  className="block text-xs font-medium text-neutral-400 mb-1"
+                >
+                  Name
+                </label>
+                <input
+                  id="auth-display-name"
+                  type="text"
+                  autoComplete="name"
+                  required
+                  maxLength={DISPLAY_NAME_MAX_LEN}
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors"
+                />
+              </div>
+            )}
+
+            <div>
+              <label
+                htmlFor="auth-password"
+                className="block text-xs font-medium text-neutral-400 mb-1"
+              >
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="auth-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+                  required
+                  minLength={PASSWORD_MIN_LEN}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full h-10 pl-3 pr-10 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-neutral-500 hover:text-white cursor-pointer"
+                >
+                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+            </div>
+
+            {mode === 'signup' && (
+              <div>
+                <label
+                  htmlFor="auth-confirm-password"
+                  className="block text-xs font-medium text-neutral-400 mb-1"
+                >
+                  Confirm Password
+                </label>
+                <input
+                  id="auth-confirm-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  required
+                  minLength={PASSWORD_MIN_LEN}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors"
+                />
+              </div>
+            )}
+
+            {(mode === 'signup' || showAdminCodeOnSignIn) && (
+              <div>
+                <label
+                  htmlFor="auth-admin-code"
+                  className="block text-xs font-medium text-neutral-400 mb-1"
+                >
+                  Admin Verification Code
+                </label>
+                <input
+                  id="auth-admin-code"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={
+                    mode === 'signup' ? 'Optional for pending review' : 'Enter verification code'
+                  }
+                  value={adminVerificationCode}
+                  onChange={(e) => setAdminVerificationCode(e.target.value)}
+                  className="w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none transition-colors"
+                />
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full h-10 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 cursor-pointer transition-colors"
+            >
+              {submitting
+                ? mode === 'signin'
+                  ? 'Verifying...'
+                  : 'Creating Account...'
+                : mode === 'signin'
+                  ? 'Sign In'
+                  : 'Create Account'}
+            </button>
+          </form>
+        )}
+
+        <div className="my-4 h-px bg-neutral-800" />
+
+        <button
+          type="button"
+          onClick={() => void handleGoogleSignIn()}
+          disabled={googleLoading}
+          className="w-full h-10 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+        >
+          {googleLoading ? 'Verifying...' : 'Sign in with Google'}
+        </button>
+
+        <div className="mt-4 pt-3 border-t border-neutral-800/80 text-center">
+          <a
+            href={buildVerificationMailtoHref({
+              accountIdentifier: userId.trim() || undefined,
+              displayName: displayName.trim() || undefined,
+              method: mode === 'signup' ? 'signup' : 'signin',
+            })}
+            className="inline-flex items-center justify-center gap-1.5 text-[11px] text-neutral-400 hover:text-white transition-colors"
+          >
+            <Mail size={12} className="text-pink-500 shrink-0" aria-hidden="true" />
+            <span>
+              Merchant &amp; user verification ·{' '}
+              <span className="text-neutral-200 underline underline-offset-2">
+                Contact Administrator
+              </span>
+            </span>
+          </a>
+        </div>
+      </div>
+    </main>
+  );
+}

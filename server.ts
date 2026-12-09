@@ -1,0 +1,4281 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import { GoogleGenAI } from '@google/genai';
+import {
+  ReturnsFraudAgent,
+  formatCliBatch,
+  formatCliLine,
+} from './src/engine/agent.ts';
+import {
+  DEFAULT_RULE_CONFIG,
+  MITIGATION_ACTION_METADATA,
+  SIGNAL_METADATA,
+  validateReturnNoteInput,
+} from './src/engine/models.ts';
+import type {
+  AutomatedMitigationRule,
+  Decision,
+  DecisionAction,
+  MitigationActionType,
+  MitigationTriggerType,
+  ReturnRequest,
+  ReturnRequestNote,
+  RuleConfig,
+  SignalDomain,
+  SignalName,
+} from './src/engine/models.ts';
+import {
+  DEFAULT_ROUTING_POLICY,
+  normalizeRmsPayload,
+} from './src/engine/rmsAdapter.ts';
+import type {
+  RmsFieldMapping,
+  RmsRoutingPolicy,
+} from './src/engine/rmsAdapter.ts';
+import {
+  REGISTERED_SOURCE_SYSTEMS,
+  SYSTEM_REGISTRY_MAP,
+  normalizeSystemEventPayload,
+  resolveSourceSystemId,
+} from './src/engine/eventHub.ts';
+import type {
+  ReturnEventEnvelope,
+  SourceSystemId,
+  SystemIngestionStats,
+} from './src/engine/eventHub.ts';
+import { buildOpenApiSpec } from './src/server/openapi.ts';
+import { validateAudioTranscriptionPayload } from './src/engine/voiceDictation.ts';
+import {
+  clearAlertDeliveries,
+  createDenyEmailWebhook,
+  deleteDenyEmailWebhook,
+  dispatchDenyEmailWebhook,
+  findDenyEmailWebhook,
+  listDenyEmailWebhooks,
+  triggerDenyEmailWebhooks,
+  updateDenyEmailWebhook,
+} from './src/server/denyAlerts.ts';
+import {
+  clearRoutedAbuseAlerts,
+  cloneAbuseAlertRoutingConfig,
+  getAbuseAlertRoutingState,
+  routeAbuseAlerts,
+  syncAbuseAlertRoutingFromPolicy,
+  updateAbuseAlertRoutingConfig,
+  updateRoutedAlertStatus,
+} from './src/server/abuseAlerts.ts';
+import type { RoutedAlertStatus } from './src/server/abuseAlerts.ts';
+import {
+  consumeRateLimitToken,
+  getActiveRateLimitConfig,
+  getRateLimitStatus,
+  resetRateLimiter,
+  updateRateLimitConfig,
+} from './src/server/rateLimiter.ts';
+import {
+  approveQrAuthByConfirmCode,
+  approveQrAuthSession,
+  authenticateBearerToken,
+  authorizePermission,
+  checkAuthRateLimit,
+  claimAdminVerificationKey,
+  confirmMfaEnrollment,
+  createMerchantOnboarding,
+  createQrAuthSession,
+  extractBearerToken,
+  getAdminVerificationStatus,
+  initiateMfaEnrollment,
+  isMfaVerifiedActor,
+  isPlatformAdminActor,
+  issueVerificationChallenge,
+  listMerchantOnboardings,
+  listVisibleAccounts,
+  listVisibleRbacAudit,
+  loginAccount,
+  pollQrAuthSession,
+  recordRbacAudit,
+  registerAccount,
+  rejectQrAuthSession,
+  revokeBearerToken,
+  updateAccountRoleOrStatus,
+  verifyAccountByAdmin,
+  verifyGoogleIdTokenAndIssueSession,
+  verifyMfaChallenge,
+} from './src/server/rbacAuth.ts';
+import {
+  evaluateSandboxRequest,
+  getActiveSandboxRules,
+  getSandboxRulesSummary,
+  updateSandboxRules,
+} from './src/server/sandboxRules.ts';
+import {
+  ONBOARDING_READ_ONLY_SCOPES,
+  ROLE_DEFINITIONS,
+  isExemptOperationalRole,
+} from './src/engine/rbac.ts';
+import { MERCHANT_ID_REGEX } from './src/engine/tenants.ts';
+import {
+  authenticateTenantApiKey,
+  consumeTenantQuota,
+  getMerchantPolicy,
+  getMerchantTenantById,
+  listMerchantTenants,
+  provisionMerchantTenant,
+  recordTenantDecisionMetric,
+  rotateMerchantApiKey,
+  runTenantBurstLoadTest,
+  updateMerchantTenant,
+} from './src/server/tenantManager.ts';
+import {
+  analyzePromptInjection,
+  buildHardenedImageGenerationRequest,
+  buildSafeImageDataUrl,
+  sanitizeAndScanReturnRequest,
+  sanitizeModelTextOutput,
+  sanitizeSingleLineText,
+  sanitizeUpstreamErrorMessage,
+} from './src/engine/promptSecurity.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const API_VERSION = '1.2.0';
+const MAX_DECISION_LEDGER = 250;
+const MAX_EVENT_STREAM = 250;
+const MAX_WEBHOOK_LOGS = 50;
+const MAX_IDEMPOTENCY_ENTRIES = 200;
+const IDEMPOTENCY_TTL_MS = 15 * 60_000;
+const MAX_SSE_CLIENTS = 100;
+
+const ALLOWED_ASPECT_RATIOS = new Set([
+  '1:1',
+  '3:4',
+  '4:3',
+  '9:16',
+  '16:9',
+  '1:4',
+  '1:8',
+  '4:1',
+  '8:1',
+]);
+
+const ALLOWED_IMAGE_SIZES = new Set(['1K', '2K', '4K']);
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const VALID_ACTIONS = new Set<DecisionAction>(['approve', 'manual_review', 'deny']);
+const VALID_DOMAINS = new Set<SignalDomain>(['core', 'return_abuse', 'refund_fraud']);
+
+interface ApiRequest extends Request {
+  rawBody?: Buffer;
+  apiRequestId?: string;
+  merchantId?: string;
+  tenantKeyId?: string;
+}
+
+interface WebhookDeliveryLog {
+  id: string;
+  received_at: string;
+  source: string;
+  request_id: string;
+  action: Decision['action'];
+  risk_score: number;
+  total_value: number;
+  routing_action: string;
+  latency_ms: number;
+  signals: string[];
+  normalized_request: ReturnRequest;
+}
+
+interface DecisionLedgerRecord {
+  decision_id: string;
+  request_id: string;
+  source: string;
+  endpoint: string;
+  scored_at: string;
+  latency_ms: number;
+  idempotency_key: string | null;
+  routing_action: string;
+  cli: string;
+  decision: Decision;
+  request: ReturnRequest;
+}
+
+interface CachedIdempotencyResponse {
+  status: number;
+  body: Record<string, unknown>;
+  expiresAt: number;
+}
+
+// Active server-side scoring policy (mutable via PUT /api/v1/policy)
+let activePolicy: RuleConfig = {
+  ...DEFAULT_RULE_CONFIG,
+  returnAbuseAutomation: {
+    ...DEFAULT_RULE_CONFIG.returnAbuseAutomation,
+    autoDenySignals: [...DEFAULT_RULE_CONFIG.returnAbuseAutomation.autoDenySignals],
+  },
+  abuseAlertRouting: cloneAbuseAlertRoutingConfig(DEFAULT_RULE_CONFIG.abuseAlertRouting),
+  automatedMitigations: DEFAULT_RULE_CONFIG.automatedMitigations.map((r) => ({ ...r })),
+  weights: { ...DEFAULT_RULE_CONFIG.weights },
+};
+
+const webhookLogs: WebhookDeliveryLog[] = [];
+const decisionLedger: DecisionLedgerRecord[] = [];
+const eventStreamLog: ReturnEventEnvelope[] = [];
+const seenEventIds = new Map<string, ReturnEventEnvelope>();
+// Cross-system customer return history keyed by normalized email / customer_id
+const customerEventHistory = new Map<string, ReturnRequest[]>();
+const sseClients = new Set<Response>();
+const idempotencyCache = new Map<string, CachedIdempotencyResponse>();
+
+function buildSystemStats(): SystemIngestionStats[] {
+  const counts = new Map<
+    SourceSystemId,
+    {
+      events_received: number;
+      approved: number;
+      manual_review: number;
+      denied: number;
+      total_value: number;
+      last_event_at: string | null;
+    }
+  >();
+
+  for (const sys of REGISTERED_SOURCE_SYSTEMS) {
+    counts.set(sys.id, {
+      events_received: 0,
+      approved: 0,
+      manual_review: 0,
+      denied: 0,
+      total_value: 0,
+      last_event_at: null,
+    });
+  }
+
+  for (const ev of eventStreamLog) {
+    const stat = counts.get(ev.source_system);
+    if (!stat) continue;
+    stat.events_received += 1;
+    if (ev.decision.action === 'approve') stat.approved += 1;
+    else if (ev.decision.action === 'manual_review') stat.manual_review += 1;
+    else stat.denied += 1;
+    stat.total_value = Number((stat.total_value + ev.decision.total_value).toFixed(2));
+    if (!stat.last_event_at || ev.received_at > stat.last_event_at) {
+      stat.last_event_at = ev.received_at;
+    }
+  }
+
+  return REGISTERED_SOURCE_SYSTEMS.map((sys) => {
+    const s = counts.get(sys.id)!;
+    return {
+      id: sys.id,
+      name: sys.name,
+      category: sys.category,
+      event_type: sys.event_type,
+      transport: sys.transport,
+      description: sys.description,
+      ...s,
+    };
+  });
+}
+
+function broadcastSseEvent(eventName: string, data: unknown): void {
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(frame);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function getCustomerCorrelationKey(reqObj: ReturnRequest): string {
+  const email = reqObj.customer?.email?.trim().toLowerCase();
+  if (email && email !== 'unknown@example.com') {
+    return `email:${email}`;
+  }
+  return `cid:${reqObj.customer?.customer_id ?? 'unknown'}`;
+}
+
+function enrichWithCrossSystemHistory(reqObj: ReturnRequest): {
+  enriched: ReturnRequest;
+  priorCount: number;
+} {
+  const key = getCustomerCorrelationKey(reqObj);
+  const existing = customerEventHistory.get(key) ?? [];
+  const prior = existing.filter((item) => item.request_id !== reqObj.request_id);
+  const mergedHistory = [...(reqObj.history ?? []), ...prior].slice(0, 25);
+  return {
+    enriched: mergedHistory.length > 0 ? { ...reqObj, history: mergedHistory } : reqObj,
+    priorCount: prior.length,
+  };
+}
+
+function appendCustomerHistory(reqObj: ReturnRequest): void {
+  const key = getCustomerCorrelationKey(reqObj);
+  const existing = customerEventHistory.get(key) ?? [];
+  if (existing.some((item) => item.request_id === reqObj.request_id)) return;
+  // Store lightweight snapshot (without nested history) to prevent recursive growth
+  const snapshot: ReturnRequest = { ...reqObj, history: undefined };
+  const next = [snapshot, ...existing].slice(0, 20);
+  customerEventHistory.set(key, next);
+  if (customerEventHistory.size > 500) {
+    const oldest = customerEventHistory.keys().next().value;
+    if (oldest) customerEventHistory.delete(oldest);
+  }
+}
+
+function emitUnifiedReturnEvent(params: {
+  eventId?: string;
+  sourceSystem: SourceSystemId;
+  sourceName: string;
+  eventType: string;
+  latencyMs: number;
+  crossSystemHistoryCount: number;
+  decisionId: string;
+  routingAction: string;
+  decision: Decision;
+  normalizedRequest: ReturnRequest;
+}): ReturnEventEnvelope {
+  const eventId =
+    params.eventId?.trim().slice(0, 100) ||
+    `evt_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
+  const envelope: ReturnEventEnvelope = {
+    event_id: eventId,
+    source_system: params.sourceSystem,
+    source_name: params.sourceName,
+    event_type: params.eventType,
+    received_at: new Date().toISOString(),
+    latency_ms: params.latencyMs,
+    cross_system_history_count: params.crossSystemHistoryCount,
+    decision_id: params.decisionId,
+    request_id: params.decision.request_id,
+    routing_action: params.routingAction,
+    cli: formatCliLine(params.decision),
+    decision: params.decision,
+    normalized_request: params.normalizedRequest,
+    gift_card_load: params.decision.gift_card_load_event,
+    money_order_event: params.decision.money_order_event,
+    ml_features: params.decision.ml_features,
+    ml_assessment: params.decision.ml_assessment,
+  };
+
+  eventStreamLog.unshift(envelope);
+  seenEventIds.set(eventId, envelope);
+  if (eventStreamLog.length > MAX_EVENT_STREAM) {
+    const removed = eventStreamLog.pop();
+    if (removed) seenEventIds.delete(removed.event_id);
+  }
+
+  appendCustomerHistory(params.normalizedRequest);
+  broadcastSseEvent('return_event:scored', {
+    event: envelope,
+    systems: buildSystemStats(),
+  });
+  return envelope;
+}
+
+function createGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function getRequestId(req: ApiRequest): string {
+  return req.apiRequestId ?? `req_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function sendApiError(
+  req: ApiRequest,
+  res: Response,
+  status: number,
+  errorCode: string,
+  message: string,
+  details?: string[]
+): void {
+  const payload: Record<string, unknown> = {
+    error: message,
+    error_code: errorCode,
+    request_id: getRequestId(req),
+  };
+  if (details && details.length > 0) {
+    payload.details = details;
+  }
+  res.status(status).json(payload);
+}
+
+function resolveBaseUrl(req: Request): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured && configured !== 'MY_APP_URL') {
+    return configured.replace(/\/+$/, '');
+  }
+  const forwardedProto = req.header('x-forwarded-proto')?.split(',')[0]?.trim();
+  const proto = forwardedProto || req.protocol || 'http';
+  const host = req.header('x-forwarded-host') || req.header('host') || 'localhost:3000';
+  return `${proto}://${host}`;
+}
+
+function getAllowedCorsOrigins(req: Request): Set<string> {
+  const origins = new Set<string>();
+  const rawList = process.env.CORS_ALLOWED_ORIGINS?.trim();
+  if (rawList) {
+    for (const entry of rawList.split(',')) {
+      const cleaned = entry.trim().replace(/\/+$/, '');
+      if (cleaned && cleaned !== '*') {
+        origins.add(cleaned);
+      }
+    }
+  }
+  const configuredAppUrl = process.env.APP_URL?.trim();
+  if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
+    try {
+      origins.add(new URL(configuredAppUrl).origin);
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  const host = req.header('x-forwarded-host') || req.header('host');
+  if (host) {
+    origins.add(`https://${host}`);
+    origins.add(`http://${host}`);
+  }
+  return origins;
+}
+
+function timingSafeStringMatch(expected: string, provided: string): boolean {
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+function extractApiKey(req: Request): string | null {
+  const authHeader = req.header('authorization')?.trim();
+  if (authHeader && /^bearer\s+/i.test(authHeader)) {
+    const token = authHeader.replace(/^bearer\s+/i, '').trim();
+    if (token) return token;
+  }
+  const headerKey = req.header('x-api-key')?.trim();
+  return headerKey || null;
+}
+
+function getConfiguredSecret(name: string): string | null {
+  const raw = process.env[name]?.trim();
+  if (!raw) return null;
+  const unquoted = raw.replace(/^(['"])(.*)\1$/, '$2').trim();
+  if (!unquoted || /^MY_[A-Z0-9_]+$/.test(unquoted)) {
+    return null;
+  }
+  return unquoted;
+}
+
+function verifyApiKey(req: Request): boolean {
+  const configuredKey = getConfiguredSecret('FRAUD_AGENT_API_KEY');
+  if (!configuredKey) {
+    return true;
+  }
+  const provided = extractApiKey(req);
+  if (!provided) {
+    return false;
+  }
+  return timingSafeStringMatch(configuredKey, provided);
+}
+
+function verifyWebhookSignature(rawBody: Buffer, signatureHeader: string | undefined): boolean {
+  const secret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
+  if (!secret) {
+    return true;
+  }
+  if (!signatureHeader || typeof signatureHeader !== 'string') {
+    return false;
+  }
+  const normalizedHeader = signatureHeader.replace(/^sha256=/i, '').trim();
+  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  return timingSafeStringMatch(expected, normalizedHeader);
+}
+
+function getClientIp(req: Request): string {
+  const forwarded = req.header('x-forwarded-for')?.split(',')[0]?.trim();
+  return forwarded || req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function getIdempotencyKey(req: Request): string | null {
+  const raw = req.header('idempotency-key')?.trim();
+  if (!raw) return null;
+  if (raw.length > 128) return null;
+  return raw;
+}
+
+function lookupIdempotentResponse(cacheKey: string): CachedIdempotencyResponse | null {
+  const entry = idempotencyCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    idempotencyCache.delete(cacheKey);
+    return null;
+  }
+  return entry;
+}
+
+function storeIdempotentResponse(
+  cacheKey: string,
+  status: number,
+  body: Record<string, unknown>
+): void {
+  if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+    const oldestKey = idempotencyCache.keys().next().value;
+    if (oldestKey) {
+      idempotencyCache.delete(oldestKey);
+    }
+  }
+  idempotencyCache.set(cacheKey, {
+    status,
+    body,
+    expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+  });
+}
+
+function resolveSafeRoutingString(candidate: unknown, fallback: string): string {
+  if (typeof candidate !== 'string') return fallback;
+  const cleaned = sanitizeSingleLineText(candidate, 180);
+  if (!cleaned) return fallback;
+  if (analyzePromptInjection(cleaned).blocked) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+function resolveRoutingInstruction(
+  decision: Decision,
+  policy: Partial<RmsRoutingPolicy> | undefined
+): string {
+  const merged: RmsRoutingPolicy = {
+    approveAction: resolveSafeRoutingString(policy?.approveAction, DEFAULT_ROUTING_POLICY.approveAction),
+    manualReviewAction: resolveSafeRoutingString(
+      policy?.manualReviewAction,
+      DEFAULT_ROUTING_POLICY.manualReviewAction
+    ),
+    denyAction: resolveSafeRoutingString(policy?.denyAction, DEFAULT_ROUTING_POLICY.denyAction),
+    timeoutFallback:
+      policy?.timeoutFallback === 'approve' ||
+      policy?.timeoutFallback === 'manual_review' ||
+      policy?.timeoutFallback === 'deny'
+        ? policy.timeoutFallback
+        : DEFAULT_ROUTING_POLICY.timeoutFallback,
+    enforceSerialGate:
+      typeof policy?.enforceSerialGate === 'boolean'
+        ? policy.enforceSerialGate
+        : DEFAULT_ROUTING_POLICY.enforceSerialGate,
+  };
+  let base =
+    decision.action === 'approve'
+      ? merged.approveAction
+      : decision.action === 'manual_review'
+        ? merged.manualReviewAction
+        : merged.denyAction;
+
+  const hasSerialRisk = decision.signals.some((s) => s.name === 'serial_swap_risk');
+  if (merged.enforceSerialGate && hasSerialRisk) {
+    base += ' [Intake Gate: Verify hardware serial number before releasing refund]';
+  }
+  if (decision.recommended_refund_gate === 'block_and_escalate') {
+    base += ' [Refund Gate: Block payout & escalate]';
+  } else if (decision.recommended_refund_gate === 'hold_until_warehouse_qc') {
+    base += ' [Refund Gate: Hold payout until warehouse QC]';
+  }
+  if (Array.isArray(decision.automated_mitigations) && decision.automated_mitigations.length > 0) {
+    const tags = decision.automated_mitigations.map((m) => {
+      if (m.action_type === 'restocking_delay' && m.restocking_delay_days) {
+        return `Restocking Delay (${m.restocking_delay_days}d)`;
+      }
+      if (m.action_type === 'partial_refund' && m.partial_refund_pct) {
+        return `Partial Refund (${m.partial_refund_pct}%)`;
+      }
+      return m.action_label;
+    });
+    base += ` [Auto-Mitigation: ${tags.join('; ')}]`;
+  }
+  if (Array.isArray(decision.abuse_alert_routes) && decision.abuse_alert_routes.length > 0) {
+    base += ` [Team Alerts: ${decision.abuse_alert_routes.map((r) => r.team_label).join(' & ')}]`;
+  }
+  return base;
+}
+
+function isCanonicalReturnRequest(obj: unknown): obj is ReturnRequest {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const candidate = obj as Record<string, unknown>;
+  return (
+    typeof candidate.request_id === 'string' &&
+    candidate.request_id.trim().length > 0 &&
+    candidate.customer !== null &&
+    typeof candidate.customer === 'object' &&
+    !Array.isArray(candidate.customer) &&
+    Array.isArray(candidate.items) &&
+    candidate.items.length > 0
+  );
+}
+
+function validateCanonicalRequest(reqObj: ReturnRequest): string[] {
+  const errors: string[] = [];
+  if (!reqObj.request_id || reqObj.request_id.length > 120) {
+    errors.push('request_id must be a non-empty string up to 120 characters.');
+  }
+  if (!reqObj.customer?.customer_id || typeof reqObj.customer.customer_id !== 'string') {
+    errors.push('customer.customer_id is required.');
+  }
+  if (!Array.isArray(reqObj.items) || reqObj.items.length === 0) {
+    errors.push('items must contain at least one item.');
+  } else if (reqObj.items.length > 100) {
+    errors.push('items cannot exceed 100 line items per return request.');
+  } else {
+    reqObj.items.forEach((item, idx) => {
+      if (!item || typeof item !== 'object') {
+        errors.push(`items[${idx}] must be an object.`);
+      } else if (typeof item.unit_price !== 'number' || !Number.isFinite(item.unit_price) || item.unit_price < 0) {
+        errors.push(`items[${idx}].unit_price must be a non-negative number.`);
+      }
+    });
+  }
+  return errors;
+}
+
+const ALLOWED_ABUSE_SIGNALS = new Set([
+  'wardrobing_pattern',
+  'bracketing_abuse',
+  'policy_window_gaming',
+  'cross_account_ring',
+  'serial_returner_abuse',
+]);
+
+const ALLOWED_MITIGATION_ACTIONS = new Set<MitigationActionType>(
+  Object.keys(MITIGATION_ACTION_METADATA) as MitigationActionType[]
+);
+const ALLOWED_MITIGATION_TRIGGERS = new Set<MitigationTriggerType>([
+  'signal',
+  'domain',
+  'risk_band',
+]);
+const ALLOWED_SIGNAL_NAMES = new Set<SignalName>(
+  Object.keys(SIGNAL_METADATA) as SignalName[]
+);
+
+function sanitizeRuleConfig(
+  input: unknown,
+  base: RuleConfig = activePolicy
+): RuleConfig | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const raw = input as Record<string, unknown>;
+  const merged: RuleConfig = {
+    manualReviewThreshold: base.manualReviewThreshold,
+    denyThreshold: base.denyThreshold,
+    highValueThreshold: base.highValueThreshold,
+    serialSwapMinPrice: base.serialSwapMinPrice,
+    returnAbuseAutomation: {
+      ...base.returnAbuseAutomation,
+      autoDenySignals: [...base.returnAbuseAutomation.autoDenySignals],
+    },
+    abuseAlertRouting: cloneAbuseAlertRoutingConfig(base.abuseAlertRouting),
+    automatedMitigations: base.automatedMitigations.map((r) => ({ ...r })),
+    weights: { ...base.weights },
+  };
+
+  if (typeof raw.manualReviewThreshold === 'number' && Number.isFinite(raw.manualReviewThreshold)) {
+    merged.manualReviewThreshold = Math.max(1, Math.min(99, Math.round(raw.manualReviewThreshold)));
+  }
+  if (typeof raw.denyThreshold === 'number' && Number.isFinite(raw.denyThreshold)) {
+    merged.denyThreshold = Math.max(1, Math.min(100, Math.round(raw.denyThreshold)));
+  }
+  if (merged.denyThreshold <= merged.manualReviewThreshold) {
+    merged.denyThreshold = Math.min(100, merged.manualReviewThreshold + 1);
+  }
+  if (typeof raw.highValueThreshold === 'number' && Number.isFinite(raw.highValueThreshold)) {
+    merged.highValueThreshold = Math.max(1, raw.highValueThreshold);
+  }
+  if (typeof raw.serialSwapMinPrice === 'number' && Number.isFinite(raw.serialSwapMinPrice)) {
+    merged.serialSwapMinPrice = Math.max(1, raw.serialSwapMinPrice);
+  }
+  if (
+    raw.returnAbuseAutomation &&
+    typeof raw.returnAbuseAutomation === 'object' &&
+    !Array.isArray(raw.returnAbuseAutomation)
+  ) {
+    const rawAuto = raw.returnAbuseAutomation as Record<string, unknown>;
+    if (typeof rawAuto.enabled === 'boolean') {
+      merged.returnAbuseAutomation.enabled = rawAuto.enabled;
+    }
+    if (
+      typeof rawAuto.autoDenyMinAbusePoints === 'number' &&
+      Number.isFinite(rawAuto.autoDenyMinAbusePoints)
+    ) {
+      merged.returnAbuseAutomation.autoDenyMinAbusePoints = Math.max(
+        1,
+        Math.min(100, Math.round(rawAuto.autoDenyMinAbusePoints))
+      );
+    }
+    if (
+      typeof rawAuto.autoDenyMinCompositeScore === 'number' &&
+      Number.isFinite(rawAuto.autoDenyMinCompositeScore)
+    ) {
+      merged.returnAbuseAutomation.autoDenyMinCompositeScore = Math.max(
+        1,
+        Math.min(100, Math.round(rawAuto.autoDenyMinCompositeScore))
+      );
+    }
+    if (typeof rawAuto.autoBlockRefundPayout === 'boolean') {
+      merged.returnAbuseAutomation.autoBlockRefundPayout = rawAuto.autoBlockRefundPayout;
+    }
+    if (Array.isArray(rawAuto.autoDenySignals)) {
+      merged.returnAbuseAutomation.autoDenySignals = rawAuto.autoDenySignals.filter(
+        (s): s is RuleConfig['returnAbuseAutomation']['autoDenySignals'][number] =>
+          typeof s === 'string' && ALLOWED_ABUSE_SIGNALS.has(s)
+      );
+    }
+  }
+  if (Array.isArray(raw.automatedMitigations)) {
+    const sanitizedRules: AutomatedMitigationRule[] = [];
+    for (const item of raw.automatedMitigations.slice(0, 50)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const r = item as Record<string, unknown>;
+      const triggerType =
+        typeof r.triggerType === 'string' &&
+        ALLOWED_MITIGATION_TRIGGERS.has(r.triggerType as MitigationTriggerType)
+          ? (r.triggerType as MitigationTriggerType)
+          : null;
+      const actionType =
+        typeof r.actionType === 'string' &&
+        ALLOWED_MITIGATION_ACTIONS.has(r.actionType as MitigationActionType)
+          ? (r.actionType as MitigationActionType)
+          : null;
+      if (!triggerType || !actionType) continue;
+
+      const signal =
+        typeof r.signal === 'string' && ALLOWED_SIGNAL_NAMES.has(r.signal as SignalName)
+          ? (r.signal as SignalName)
+          : undefined;
+      const domain =
+        typeof r.domain === 'string' && VALID_DOMAINS.has(r.domain as SignalDomain)
+          ? (r.domain as SignalDomain)
+          : undefined;
+      if (triggerType === 'signal' && !signal) continue;
+      if (triggerType === 'domain' && !domain) continue;
+
+      const idRaw = typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 64) : `mit_${sanitizedRules.length + 1}`;
+      const nameRaw =
+        typeof r.name === 'string' && r.name.trim()
+          ? r.name.trim().slice(0, 100)
+          : MITIGATION_ACTION_METADATA[actionType].label;
+      const minRiskScore =
+        typeof r.minRiskScore === 'number' && Number.isFinite(r.minRiskScore)
+          ? Math.max(0, Math.min(100, Math.round(r.minRiskScore)))
+          : 0;
+      const maxRiskScore =
+        typeof r.maxRiskScore === 'number' && Number.isFinite(r.maxRiskScore)
+          ? Math.max(minRiskScore, Math.min(100, Math.round(r.maxRiskScore)))
+          : undefined;
+
+      sanitizedRules.push({
+        id: idRaw,
+        name: nameRaw,
+        enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
+        triggerType,
+        signal,
+        domain,
+        minRiskScore,
+        maxRiskScore,
+        actionType,
+        restockingDelayDays:
+          actionType === 'restocking_delay'
+            ? Math.max(1, Math.min(60, Math.round(Number(r.restockingDelayDays) || 5)))
+            : undefined,
+        partialRefundPct:
+          actionType === 'partial_refund'
+            ? Math.max(1, Math.min(99, Math.round(Number(r.partialRefundPct) || 80)))
+            : undefined,
+        bypassManualReview: typeof r.bypassManualReview === 'boolean' ? r.bypassManualReview : true,
+      });
+    }
+    merged.automatedMitigations = sanitizedRules;
+  }
+  if (
+    raw.abuseAlertRouting &&
+    typeof raw.abuseAlertRouting === 'object' &&
+    !Array.isArray(raw.abuseAlertRouting)
+  ) {
+    const res = updateAbuseAlertRoutingConfig(raw.abuseAlertRouting);
+    if (res.ok) {
+      merged.abuseAlertRouting = res.config;
+    }
+  }
+  if (raw.weights && typeof raw.weights === 'object' && !Array.isArray(raw.weights)) {
+    const rawWeights = raw.weights as Record<string, unknown>;
+    const cleanWeights = { ...merged.weights } as Record<string, number>;
+    for (const key of Object.keys(DEFAULT_RULE_CONFIG.weights)) {
+      const val = rawWeights[key];
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        cleanWeights[key] = Math.max(0, Math.min(100, val));
+      }
+    }
+    merged.weights = cleanWeights as RuleConfig['weights'];
+  }
+  return merged;
+}
+
+function recordDecision(params: {
+  source: string;
+  endpoint: string;
+  latencyMs: number;
+  idempotencyKey: string | null;
+  routingAction: string;
+  decision: Decision;
+  request: ReturnRequest;
+}): DecisionLedgerRecord {
+  const entry: DecisionLedgerRecord = {
+    decision_id: `dec_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+    request_id: params.decision.request_id,
+    source: params.source,
+    endpoint: params.endpoint,
+    scored_at: new Date().toISOString(),
+    latency_ms: params.latencyMs,
+    idempotency_key: params.idempotencyKey,
+    routing_action: params.routingAction,
+    cli: formatCliLine(params.decision),
+    decision: params.decision,
+    request: params.request,
+  };
+  decisionLedger.unshift(entry);
+  if (decisionLedger.length > MAX_DECISION_LEDGER) {
+    decisionLedger.length = MAX_DECISION_LEDGER;
+  }
+  const signingSecret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
+  if (params.decision.action === 'deny') {
+    triggerDenyEmailWebhooks({
+      decision: params.decision,
+      request: params.request,
+      signingSecret,
+    });
+  }
+  if (
+    Array.isArray(params.decision.abuse_alert_routes) &&
+    params.decision.abuse_alert_routes.length > 0
+  ) {
+    void routeAbuseAlerts({
+      decision: params.decision,
+      request: params.request,
+      signingSecret,
+    }).then((routed) => {
+      if (routed.length > 0) {
+        broadcastSseEvent('abuse_alert:routed', {
+          alerts: routed,
+          counts: getAbuseAlertRoutingState().counts,
+        });
+      }
+    });
+  }
+  return entry;
+}
+
+async function startServer() {
+  const app = express();
+  const port = Number(process.env.PORT) || 3000;
+
+  // 1. REST API Correlation ID, CORS Allowlist, and Sliding-Window Rate Limiter
+  app.use('/api/v1', (req: ApiRequest, res: Response, next: NextFunction) => {
+    const incomingId = req.header('x-request-id')?.trim();
+    const safeRequestId =
+      incomingId && /^[a-zA-Z0-9._-]{1,64}$/.test(incomingId)
+        ? incomingId
+        : `req_${crypto.randomBytes(6).toString('hex')}`;
+    req.apiRequestId = safeRequestId;
+    res.setHeader('X-Request-Id', safeRequestId);
+    res.setHeader('X-API-Version', API_VERSION);
+
+    // Explicit Origin allowlist CORS (never wildcard '*' on authenticated APIs)
+    const origin = req.header('origin');
+    if (origin) {
+      const allowedOrigins = getAllowedCorsOrigins(req);
+      if (allowedOrigins.has(origin.replace(/\/+$/, ''))) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-API-Key, Idempotency-Key, X-Request-Id, X-RMS-Source, X-Webhook-Signature'
+        );
+        res.setHeader(
+          'Access-Control-Expose-Headers',
+          'X-Request-Id, X-API-Version, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-RateLimit-Policy, Retry-After, X-Idempotency-Replayed'
+        );
+      }
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    // Configurable token-bucket rate limiting for external RMS integrations
+    const rlDecision = consumeRateLimitToken({
+      clientIp: getClientIp(req),
+      rawRmsSource: req.header('x-rms-source'),
+      path: req.path,
+    });
+
+    res.setHeader('X-RateLimit-Limit', String(rlDecision.limit));
+    res.setHeader('X-RateLimit-Remaining', String(rlDecision.remaining));
+    res.setHeader('X-RateLimit-Reset', String(rlDecision.resetUnix));
+    res.setHeader('X-RateLimit-Policy', rlDecision.policyHeader);
+
+    if (!rlDecision.allowed) {
+      res.setHeader('Retry-After', String(rlDecision.retryAfterSeconds));
+      sendApiError(
+        req,
+        res,
+        429,
+        'RATE_LIMIT_EXCEEDED',
+        `Rate limit exceeded (${rlDecision.config.requests_per_window} req / ${rlDecision.config.window_seconds}s, burst ${rlDecision.config.burst_capacity}). Retry in ${rlDecision.retryAfterSeconds}s.`
+      );
+      return;
+    }
+
+    next();
+  });
+
+  // 2. Capture raw JSON body for optional HMAC webhook signature verification
+  app.use(
+    '/api/v1',
+    express.json({
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        (req as ApiRequest).rawBody = buf;
+      },
+    })
+  );
+
+  // 3. Clean JSON parse error handling for /api/v1
+  app.use('/api/v1', (err: unknown, req: ApiRequest, res: Response, next: NextFunction) => {
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+      sendApiError(req, res, 400, 'INVALID_JSON', 'Request body contains malformed JSON.');
+      return;
+    }
+    if (err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 413) {
+      sendApiError(req, res, 413, 'PAYLOAD_TOO_LARGE', 'Request payload exceeds the 2 MB limit.');
+      return;
+    }
+    next(err);
+  });
+
+  // 4. Multi-Tenant Scoped API Key + Optional Global API Key Enforcement Middleware
+  app.use('/api/v1', (req: ApiRequest, res: Response, next: NextFunction) => {
+    // Public discovery routes remain readable without an API key
+    if (req.method === 'GET' && (req.path === '/health' || req.path === '/openapi.json')) {
+      next();
+      return;
+    }
+
+    // Check for per-merchant scoped API key (rfa_live_...) first so each tenant is strictly pinned & isolated
+    const authHeader = req.header('authorization') || '';
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const headerKey = (req.header('x-api-key') || '').trim();
+    const candidateKey = bearerToken || headerKey;
+
+    if (candidateKey.startsWith('rfa_live_')) {
+      const tenantMatch = authenticateTenantApiKey(candidateKey);
+      if (!tenantMatch) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="returns-fraud-agent"');
+        sendApiError(
+          req,
+          res,
+          401,
+          'UNAUTHORIZED',
+          'Invalid or revoked merchant API key.'
+        );
+        return;
+      }
+
+      // Pin merchant identity strictly from the verified API key (never trust spoofed X-Merchant-Id)
+      req.merchantId = tenantMatch.tenant.merchantId;
+      req.tenantKeyId = tenantMatch.keyId;
+
+      const quota = consumeTenantQuota(req.merchantId);
+      res.setHeader('X-Merchant-Id', req.merchantId);
+      res.setHeader('X-Tenant-Quota-Limit', String(quota.limit));
+      res.setHeader('X-Tenant-Quota-Remaining', String(quota.remaining));
+
+      if (quota.suspended) {
+        sendApiError(
+          req,
+          res,
+          403,
+          'TENANT_SUSPENDED',
+          `Merchant tenant "${tenantMatch.tenant.name}" is suspended and cannot process API requests.`
+        );
+        return;
+      }
+      if (!quota.allowed) {
+        res.setHeader('Retry-After', String(quota.retryAfterSeconds));
+        sendApiError(
+          req,
+          res,
+          429,
+          'TENANT_RATE_LIMITED',
+          `Merchant "${tenantMatch.tenant.name}" exceeded its isolated quota (${tenantMatch.tenant.quota.requestsPerMinute} req/min). Retry in ${quota.retryAfterSeconds}s.`
+        );
+        return;
+      }
+
+      next();
+      return;
+    }
+
+    // Webhook & unified event endpoints allow HMAC signature verification when RMS_WEBHOOK_SECRET is configured,
+    // otherwise fall back to API key verification when FRAUD_AGENT_API_KEY is set.
+    if (
+      (req.path === '/webhooks/rms' || req.path === '/events') &&
+      getConfiguredSecret('RMS_WEBHOOK_SECRET') &&
+      req.header('x-webhook-signature')
+    ) {
+      next();
+      return;
+    }
+    if (!verifyApiKey(req)) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="returns-fraud-agent"');
+      sendApiError(
+        req,
+        res,
+        401,
+        'UNAUTHORIZED',
+        'Valid API key required via Authorization: Bearer <key> or X-API-Key header.'
+      );
+      return;
+    }
+
+    // Optional explicit X-Merchant-Id scoping for global/operator callers
+    const headerMerchant = (req.header('x-merchant-id') || '').trim().toLowerCase();
+    if (headerMerchant && MERCHANT_ID_REGEX.test(headerMerchant)) {
+      const foundTenant = getMerchantTenantById(headerMerchant);
+      if (!foundTenant) {
+        sendApiError(
+          req,
+          res,
+          404,
+          'TENANT_NOT_FOUND',
+          `Unknown merchant tenant "${headerMerchant}".`
+        );
+        return;
+      }
+      req.merchantId = foundTenant.merchantId;
+      const quota = consumeTenantQuota(req.merchantId);
+      res.setHeader('X-Merchant-Id', req.merchantId);
+      res.setHeader('X-Tenant-Quota-Limit', String(quota.limit));
+      res.setHeader('X-Tenant-Quota-Remaining', String(quota.remaining));
+      if (quota.suspended) {
+        sendApiError(
+          req,
+          res,
+          403,
+          'TENANT_SUSPENDED',
+          `Merchant tenant "${foundTenant.name}" is suspended and cannot process API requests.`
+        );
+        return;
+      }
+      if (!quota.allowed) {
+        res.setHeader('Retry-After', String(quota.retryAfterSeconds));
+        sendApiError(
+          req,
+          res,
+          429,
+          'TENANT_RATE_LIMITED',
+          `Merchant "${foundTenant.name}" exceeded its isolated quota (${foundTenant.quota.requestsPerMinute} req/min). Retry in ${quota.retryAfterSeconds}s.`
+        );
+        return;
+      }
+    }
+
+    // 5. Enforce Sandbox Rules & MFA bypass check for /api/v1/*
+    const productionKeyConfigured = Boolean(getConfiguredSecret('FRAUD_AGENT_API_KEY'));
+    const operatorTokenHeader =
+      extractBearerToken(req.header('x-operator-token') || undefined) ||
+      (req.header('x-operator-token') || '').trim() ||
+      (candidateKey && !candidateKey.startsWith('rfa_live_') ? candidateKey : null);
+    const verifiedOperator = operatorTokenHeader
+      ? authenticateBearerToken(operatorTokenHeader)
+      : null;
+    const isMfaVerifiedOperator = Boolean(
+      verifiedOperator && isPlatformAdminActor(verifiedOperator)
+    );
+
+    res.setHeader('X-Sandbox-Enforced', 'true');
+    res.setHeader(
+      'X-Sandbox-Mode',
+      productionKeyConfigured ? 'production_key' : 'restricted_sandbox'
+    );
+
+    const sandboxEval = evaluateSandboxRequest({
+      method: req.method,
+      path: req.path,
+      body: req.body,
+      isProductionApiKey: productionKeyConfigured && verifyApiKey(req),
+      isMfaVerifiedOperator,
+      envHeader: req.header('x-environment'),
+      apiKeyHeader: candidateKey,
+      actorLabel: verifiedOperator?.userId ?? req.merchantId ?? 'sandbox_caller',
+    });
+    if (!sandboxEval.allowed) {
+      recordRbacAudit({
+        actorUid: verifiedOperator?.uid ?? 'sandbox',
+        actorUserId: verifiedOperator?.userId ?? req.merchantId ?? 'sandbox_caller',
+        actorRole: verifiedOperator?.role ?? 'merchant_user',
+        action: 'sandbox_rule_blocked',
+        targetId: `${req.method} /api/v1${req.path}`,
+        summary: sandboxEval.error ?? 'Blocked by enforced Sandbox Rules',
+      });
+      sendApiError(
+        req,
+        res,
+        sandboxEval.status ?? 403,
+        sandboxEval.code ?? 'SANDBOX_RULE_VIOLATION',
+        sandboxEval.error ?? 'Blocked by enforced Sandbox Rules.'
+      );
+      return;
+    }
+
+    next();
+  });
+
+  // =========================================================================
+  // ROLE-BASED ACCESS CONTROL (RBAC) AUTH ROUTES (/api/auth/*)
+  // User ID + Password accounts hashed with scrypt, HMAC-SHA256 Bearer tokens
+  // =========================================================================
+  app.use('/api/auth', express.json({ limit: '64kb' }));
+
+  app.use('/api/auth', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const normalizeHost = (value: string): string =>
+      value.trim().toLowerCase().replace(/:(443|80)$/, '');
+    const candidateHosts = new Set<string>();
+    const forwardedHost = req.header('x-forwarded-host');
+    if (forwardedHost) {
+      for (const part of forwardedHost.split(',')) {
+        const clean = normalizeHost(part);
+        if (clean) candidateHosts.add(clean);
+      }
+    }
+    const rawHost = req.header('host');
+    if (rawHost) {
+      const clean = normalizeHost(rawHost);
+      if (clean) candidateHosts.add(clean);
+    }
+
+    const origin = req.header('origin');
+    const secFetchSite = req.header('sec-fetch-site');
+
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin authentication access is forbidden.' });
+      return;
+    }
+    if (origin && candidateHosts.size > 0) {
+      try {
+        const originHost = normalizeHost(new URL(origin).host);
+        if (!candidateHosts.has(originHost)) {
+          res.status(403).json({ ok: false, error: 'Origin mismatch on authentication route.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+        return;
+      }
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Missing required X-Requested-With header.' });
+      return;
+    }
+    next();
+  });
+
+  app.post('/api/auth/challenge', (req: Request, res: Response) => {
+    const body = req.body as { action?: unknown; userId?: unknown };
+    const userId = typeof body?.userId === 'string' ? body.userId : '';
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`challenge:${clientIp}:${userId}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many verification requests. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
+    const result = issueVerificationChallenge({
+      action: body?.action,
+      userId,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      challenge_token: result.challengeToken,
+      expires_at: result.expiresAt,
+      action: result.action,
+      user_id: result.userId,
+    });
+  });
+
+  // =========================================================================
+  // QR CODE FRONTEND AUTHENTICATION (/api/auth/qr/*)
+  // =========================================================================
+  app.post('/api/auth/qr/session', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const rl = checkAuthRateLimit(`qr_create:${clientIp}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many QR sign-in sessions requested. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
+    const created = createQrAuthSession({ requesterIp: clientIp });
+    res.status(201).json({
+      ok: true,
+      session_id: created.sessionId,
+      poll_secret: created.pollSecret,
+      confirm_code: created.confirmCode,
+      expires_at: created.expiresAt,
+      ttl_seconds: created.ttlSeconds,
+    });
+  });
+
+  app.get('/api/auth/qr/session/:id', (req: Request, res: Response) => {
+    const sessionId = String(req.params.id ?? '');
+    const pollSecret = (req.header('x-qr-poll-secret') || '').trim();
+    const result = pollQrAuthSession({ sessionId, pollSecret });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+
+    if (result.status === 'approved') {
+      res.json({
+        ok: true,
+        status: 'approved',
+        token: result.token,
+        expires_at: result.expiresAt,
+        user: result.user,
+        mfa_required: result.mfaRequired,
+        mfa_verified: result.mfaVerified,
+        backend_verified: result.user.backendVerified === true,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      status: result.status,
+      ...(result.status === 'pending' ? { expires_at: result.expiresAt } : {}),
+    });
+  });
+
+  app.post('/api/auth/qr/approve', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({
+        ok: false,
+        error: 'Verified, MFA-authenticated session required to approve QR sign-in.',
+      });
+      return;
+    }
+
+    const rl = checkAuthRateLimit(`qr_approve:${actor.userId}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many QR approval attempts. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
+    const body = req.body as { sessionId?: unknown; confirmCode?: unknown };
+    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+    const confirmCode = typeof body?.confirmCode === 'string' ? body.confirmCode.trim() : '';
+
+    const result = sessionId
+      ? approveQrAuthSession({ actor, sessionId, confirmCode })
+      : approveQrAuthByConfirmCode({ actor, confirmCode });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, session_id: result.sessionId, approved_by: result.approvedBy });
+  });
+
+  app.post('/api/auth/qr/reject', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as { sessionId?: unknown };
+    const result = rejectQrAuthSession({
+      actor,
+      sessionId: typeof body?.sessionId === 'string' ? body.sessionId : '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, session_id: result.sessionId });
+  });
+
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    const body = req.body as {
+      userId?: unknown;
+      displayName?: unknown;
+      role?: unknown;
+      storeId?: unknown;
+      password?: unknown;
+      requestedScopes?: unknown;
+      verificationChallenge?: unknown;
+      adminVerificationCode?: unknown;
+    };
+    const userId = typeof body?.userId === 'string' ? body.userId : '';
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`register:${clientIp}:${userId}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many account creation attempts. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
+    const actorToken = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(actorToken);
+
+    const result = registerAccount({
+      userId,
+      displayName: typeof body?.displayName === 'string' ? body.displayName : '',
+      role: body?.role,
+      storeId: typeof body?.storeId === 'string' ? body.storeId : '',
+      password: typeof body?.password === 'string' ? body.password : '',
+      requestedScopes: body?.requestedScopes,
+      verificationChallenge: body?.verificationChallenge,
+      adminVerificationCode: body?.adminVerificationCode,
+      actor,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({
+        ok: false,
+        error: result.error,
+        verification_required: Boolean(result.verificationRequired),
+      });
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      token: result.token,
+      expires_at: result.expiresAt,
+      user: result.user,
+      scopes: result.user.scopes,
+      permissions: ROLE_DEFINITIONS[result.user.role].permissions,
+      verification_required: result.verificationRequired,
+      backend_verified: result.user.backendVerified === true,
+      mfa_required: result.mfaRequired,
+      mfa_verified: false,
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const body = req.body as {
+      userId?: unknown;
+      password?: unknown;
+      verificationChallenge?: unknown;
+      adminVerificationCode?: unknown;
+      mfaCode?: unknown;
+    };
+    const userId = typeof body?.userId === 'string' ? body.userId : '';
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`login:${clientIp}:${userId}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many sign-in attempts. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
+    const result = loginAccount({
+      userId,
+      password: typeof body?.password === 'string' ? body.password : '',
+      verificationChallenge: body?.verificationChallenge,
+      adminVerificationCode: body?.adminVerificationCode,
+      mfaCode: body?.mfaCode,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({
+        ok: false,
+        error: result.error,
+        verification_required: Boolean(result.verificationRequired),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      token: result.token,
+      expires_at: result.expiresAt,
+      user: result.user,
+      permissions: ROLE_DEFINITIONS[result.user.role].permissions,
+      backend_verified: true,
+      mfa_required: result.mfaRequired,
+      mfa_verified: result.mfaVerified,
+    });
+  });
+
+  app.post('/api/auth/verify-google', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`verify_google:${clientIp}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many Google verification attempts. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
+    const body = req.body as { idToken?: unknown };
+    const headerToken = extractBearerToken(req.header('authorization'));
+    const idToken =
+      typeof body?.idToken === 'string' && body.idToken.trim()
+        ? body.idToken.trim()
+        : headerToken ?? '';
+
+    const result = await verifyGoogleIdTokenAndIssueSession({ idToken });
+    if (!result.ok) {
+      res.status(result.status).json({
+        ok: false,
+        error: result.error,
+        backend_verified: false,
+        verification_required: Boolean(result.verificationRequired),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      token: result.token,
+      expires_at: result.expiresAt,
+      user: result.user,
+      permissions: ROLE_DEFINITIONS[result.user.role].permissions,
+      backend_verified: true,
+      mfa_required: result.mfaRequired,
+      mfa_verified: result.mfaVerified,
+    });
+  });
+
+  // =========================================================================
+  // MULTI-FACTOR AUTHENTICATION (RFC 6238 TOTP MFA) ROUTES
+  // =========================================================================
+  app.post('/api/auth/mfa/enroll', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token, { allowPendingMfa: true });
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to enroll MFA.' });
+      return;
+    }
+    const rl = checkAuthRateLimit(`mfa_enroll:${req.ip || 'unknown'}:${actor.userId}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many MFA enrollment attempts. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+    const result = initiateMfaEnrollment(actor);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      secret: result.secret,
+      otpauth_uri: result.otpauthUri,
+      issuer: result.issuer,
+      account_name: result.accountName,
+      period: result.period,
+      digits: result.digits,
+    });
+  });
+
+  app.post('/api/auth/mfa/confirm', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token, { allowPendingMfa: true });
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to confirm MFA.' });
+      return;
+    }
+    const rl = checkAuthRateLimit(`mfa_confirm:${req.ip || 'unknown'}:${actor.userId}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many MFA confirmation attempts. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+    const body = req.body as { code?: unknown };
+    const result = confirmMfaEnrollment({
+      actor,
+      code: typeof body?.code === 'string' ? body.code : '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    revokeBearerToken(token);
+    res.json({
+      ok: true,
+      token: result.token,
+      expires_at: result.expiresAt,
+      user: result.user,
+      recovery_codes: result.recoveryCodes,
+      mfa_verified: true,
+    });
+  });
+
+  app.post('/api/auth/mfa/verify', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token, { allowPendingMfa: true });
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to verify MFA.' });
+      return;
+    }
+    const rl = checkAuthRateLimit(`mfa_verify:${req.ip || 'unknown'}:${actor.userId}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        ok: false,
+        error: `Too many MFA verification attempts. Retry in ${rl.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+    const body = req.body as { code?: unknown };
+    const result = verifyMfaChallenge({
+      actor,
+      code: typeof body?.code === 'string' ? body.code : '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    revokeBearerToken(token);
+    res.json({
+      ok: true,
+      token: result.token,
+      expires_at: result.expiresAt,
+      user: result.user,
+      used_recovery_code: result.usedRecoveryCode,
+      mfa_verified: true,
+    });
+  });
+
+  app.get('/api/auth/verification-status', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'MFA-verified authentication required.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      verification: getAdminVerificationStatus(),
+      mfa_enforced: true,
+      sandbox_rules: getSandboxRulesSummary(),
+    });
+  });
+
+  app.post('/api/auth/verification-key/claim', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'MFA-verified authentication required.' });
+      return;
+    }
+    const body = req.body as { verificationKey?: unknown };
+    const result = claimAdminVerificationKey({
+      actor,
+      verificationKey: typeof body?.verificationKey === 'string' ? body.verificationKey : '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, verification: result.status });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    revokeBearerToken(token);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const user = authenticateBearerToken(token, { allowPendingMfa: true });
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      user,
+      permissions: ROLE_DEFINITIONS[user.role].permissions,
+      mfa_required: Boolean(user.mfaRequired),
+      mfa_verified: Boolean(user.mfaVerified),
+    });
+  });
+
+  app.get('/api/auth/users', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const user = authenticateBearerToken(token);
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      users: listVisibleAccounts(user),
+    });
+  });
+
+  app.post('/api/auth/users/:userId/verify', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as { decision?: unknown; role?: unknown };
+    const result = verifyAccountByAdmin({
+      actor,
+      targetUserId: req.params.userId ?? '',
+      decision: body?.decision,
+      role: body?.role,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
+  app.patch('/api/auth/users/:userId/role', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as { role?: unknown; status?: unknown };
+    const result = updateAccountRoleOrStatus({
+      actor,
+      targetUserId: req.params.userId ?? '',
+      role: body?.role,
+      status: body?.status,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
+  app.get('/api/auth/audit', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const user = authenticateBearerToken(token);
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      events: listVisibleRbacAudit(user),
+    });
+  });
+
+  // Merchant Onboarding Endpoints (strictly enforce backend verification + read-only onboarding scopes)
+  app.use('/api/onboarding', express.json({ limit: '64kb' }));
+  app.use('/api/onboarding', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const host = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase();
+    const origin = req.header('origin');
+    const secFetchSite = req.header('sec-fetch-site');
+
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin onboarding access is forbidden.' });
+      return;
+    }
+    if (origin && host) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (originHost !== host) {
+          res.status(403).json({ ok: false, error: 'Origin mismatch on onboarding route.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+        return;
+      }
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Missing required X-Requested-With header.' });
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/onboarding/merchants', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const user = authenticateBearerToken(token);
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      enforced_scopes: [...ONBOARDING_READ_ONLY_SCOPES],
+      merchants: listMerchantOnboardings(user),
+    });
+  });
+
+  app.post('/api/onboarding/merchants', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as {
+      merchantName?: unknown;
+      storeDomain?: unknown;
+      platform?: unknown;
+      requestedScopes?: unknown;
+    };
+    const result = createMerchantOnboarding({
+      actor,
+      merchantName: typeof body?.merchantName === 'string' ? body.merchantName : '',
+      storeDomain: typeof body?.storeDomain === 'string' ? body.storeDomain : '',
+      platform: body?.platform,
+      requestedScopes: body?.requestedScopes,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, onboarding: result.onboarding });
+  });
+
+  // =========================================================================
+  // COLLABORATIVE ANALYST NOTES (/api/notes)
+  // Allows operational roles (Fraud Analyst, Store Manager, Support Agent) to
+  // collaborate and document decision override reasoning per return request.
+  // =========================================================================
+  const collaborativeNotes: ReturnRequestNote[] = [];
+  const transcribeRateBuckets = new Map<string, number[]>();
+  const TRANSCRIBE_RATE_WINDOW_MS = 60_000;
+  const TRANSCRIBE_RATE_MAX_REQUESTS = 20;
+
+  // Voice-to-text transcription endpoint for analyst investigation notes (10 MB audio ceiling)
+  app.post(
+    '/api/notes/transcribe',
+    express.json({ limit: '10mb' }),
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const host = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase();
+      const origin = req.header('origin');
+      const secFetchSite = req.header('sec-fetch-site');
+
+      if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+        res.status(403).json({ ok: false, error: 'Cross-origin transcription request is forbidden.' });
+        return;
+      }
+      if (origin && host) {
+        try {
+          const originHost = new URL(origin).host.toLowerCase();
+          if (originHost !== host) {
+            res.status(403).json({ ok: false, error: 'Origin mismatch on transcription route.' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+          return;
+        }
+      }
+      if (req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+        res.status(403).json({ ok: false, error: 'Missing required console request header.' });
+        return;
+      }
+
+      const rbacToken = extractBearerToken(req.header('authorization'));
+      if (!rbacToken) {
+        res.status(401).json({
+          ok: false,
+          error: 'Platform Administrator authentication is required for voice transcription.',
+        });
+        return;
+      }
+      const actor = authenticateBearerToken(rbacToken);
+      if (!actor) {
+        res.status(401).json({ ok: false, error: 'Session expired. Please sign in again.' });
+        return;
+      }
+      if (!authorizePermission(actor, 'queue:add_note')) {
+        res.status(403).json({
+          ok: false,
+          error: 'Forbidden: Only the Platform Administrator can create or transcribe notes.',
+        });
+        return;
+      }
+
+      const ip = getClientIp(req);
+      const now = Date.now();
+      const recent = (transcribeRateBuckets.get(ip) ?? []).filter(
+        (ts) => now - ts < TRANSCRIBE_RATE_WINDOW_MS
+      );
+      if (recent.length >= TRANSCRIBE_RATE_MAX_REQUESTS) {
+        const oldest = recent[0] ?? now;
+        const retryAfter = Math.max(
+          1,
+          Math.ceil((TRANSCRIBE_RATE_WINDOW_MS - (now - oldest)) / 1000)
+        );
+        res.setHeader('Retry-After', String(retryAfter));
+        res.status(429).json({
+          ok: false,
+          error: `Voice transcription rate limit exceeded. Retry in ${retryAfter}s.`,
+        });
+        return;
+      }
+      recent.push(now);
+      transcribeRateBuckets.set(ip, recent);
+
+      const body = req.body as { audioBase64?: unknown; mimeType?: unknown };
+      const validated = validateAudioTranscriptionPayload({
+        audioBase64: body?.audioBase64,
+        mimeType: body?.mimeType,
+      });
+      if (!validated.ok) {
+        res.status(400).json({ ok: false, error: validated.error });
+        return;
+      }
+
+      const ai = createGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          ok: false,
+          error:
+            'Audio transcription service is not configured on the server. Use Live browser dictation or type your note.',
+        });
+        return;
+      }
+
+      try {
+        const response = await ai.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: validated.mimeType,
+                  data: validated.audioBase64,
+                },
+              },
+              {
+                text: 'Transcribe this fraud analyst investigation note accurately into plain text with standard punctuation. Return only the transcribed words with no preamble or commentary.',
+              },
+            ],
+          },
+        });
+
+        const rawText = sanitizeModelTextOutput(response.text ?? '').slice(0, 1200).trim();
+        if (!rawText) {
+          res.status(422).json({
+            ok: false,
+            error: 'No speech could be transcribed from the recording. Please speak clearly and retry.',
+          });
+          return;
+        }
+
+        const injectionCheck = analyzePromptInjection(rawText);
+        const safeTranscript = injectionCheck.cleanedText.trim();
+        res.json({
+          ok: true,
+          transcript: safeTranscript,
+          model: 'gemini-3.5-transcribe',
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Transcription failed.';
+        const status = /403|PERMISSION_DENIED/i.test(msg)
+          ? 403
+          : /429|RESOURCE_EXHAUSTED/i.test(msg)
+            ? 429
+            : 502;
+        res.status(status).json({
+          ok: false,
+          error:
+            status === 429
+              ? 'Transcription quota exceeded. Please try again shortly or use Live dictation.'
+              : 'Unable to transcribe audio recording. Please try again or use Live dictation.',
+        });
+      }
+    }
+  );
+
+  app.use('/api/notes', express.json({ limit: '64kb' }));
+  app.use('/api/notes', (req: Request, res: Response, next: NextFunction) => {
+    const host = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase();
+    const origin = req.header('origin');
+    const secFetchSite = req.header('sec-fetch-site');
+
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin notes request is forbidden.' });
+      return;
+    }
+    if (origin && host) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (originHost !== host) {
+          res.status(403).json({ ok: false, error: 'Origin mismatch on notes route.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+        return;
+      }
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Missing required console request header.' });
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/notes', (req: Request, res: Response) => {
+    const requestIdFilter =
+      typeof req.query.requestId === 'string' ? req.query.requestId.trim() : '';
+    const notes = requestIdFilter
+      ? collaborativeNotes.filter((n) => n.requestId === requestIdFilter)
+      : collaborativeNotes;
+    res.json({ ok: true, notes: notes.slice(0, 300) });
+  });
+
+  app.post('/api/notes', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to post analyst notes.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'queue:add_note')) {
+      res.status(403).json({
+        ok: false,
+        error:
+          'Your role does not include the queue:add_note permission. Read-only merchant accounts cannot create notes.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      requestId?: unknown;
+      content?: unknown;
+      category?: unknown;
+    };
+    const validated = validateReturnNoteInput({
+      requestId: body?.requestId,
+      content: body?.content,
+      category: body?.category,
+    });
+    if (!validated.ok) {
+      res.status(400).json({ ok: false, error: validated.error });
+      return;
+    }
+
+    const note: ReturnRequestNote = {
+      noteId: `note_${crypto.randomBytes(6).toString('hex')}`,
+      requestId: validated.requestId,
+      authorUid: actor.uid,
+      authorUserId: actor.userId,
+      authorName: actor.displayName,
+      authorRole: actor.role,
+      category: validated.category,
+      content: validated.content,
+      createdAt: new Date().toISOString(),
+    };
+    collaborativeNotes.unshift(note);
+    if (collaborativeNotes.length > 500) {
+      collaborativeNotes.length = 500;
+    }
+    res.status(201).json({ ok: true, note });
+  });
+
+  // =========================================================================
+  // MULTI-MERCHANT SCALE CONTROL PLANE (/api/tenants/*)
+  // Tenant provisioning, isolated quotas, per-merchant policies & API key rotation
+  // =========================================================================
+  app.use('/api/tenants', express.json({ limit: '64kb' }));
+
+  app.use('/api/tenants', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const host = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase();
+    const origin = req.header('origin');
+    const secFetchSite = req.header('sec-fetch-site');
+
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin tenant control-plane access is forbidden.' });
+      return;
+    }
+    if (origin && host) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (originHost !== host) {
+          res.status(403).json({ ok: false, error: 'Origin mismatch on tenant route.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+        return;
+      }
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Missing required X-Requested-With header.' });
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/tenants', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    const requestedFilter =
+      typeof req.query.merchantId === 'string' && MERCHANT_ID_REGEX.test(req.query.merchantId.trim().toLowerCase())
+        ? req.query.merchantId.trim().toLowerCase()
+        : undefined;
+
+    // Non-exempt merchant accounts stay scoped to their own merchant if matched, or read-only directory summary
+    let merchantIdFilter = requestedFilter;
+    if (actor && !isExemptOperationalRole(actor.role)) {
+      const allSnapshot = listMerchantTenants();
+      const storeHint = (actor.storeId || '').toLowerCase();
+      const nameHint = (actor.displayName || '').toLowerCase();
+      const ownMatch = allSnapshot.tenants.find(
+        (t) =>
+          t.merchantId === storeHint ||
+          t.slug === storeHint ||
+          t.name.toLowerCase() === nameHint ||
+          t.domain.toLowerCase() === storeHint ||
+          (storeHint.length >= 3 && storeHint.includes(t.slug))
+      );
+      if (ownMatch) {
+        merchantIdFilter = ownMatch.merchantId;
+      }
+    }
+
+    const { tenants, fleet } = listMerchantTenants({ merchantIdFilter });
+    res.json({ ok: true, tenants, fleet });
+  });
+
+  app.post('/api/tenants', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to provision merchant tenants.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'tenants:manage')) {
+      res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only Fraud Analysts and Store Managers can provision merchant tenants.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      name?: unknown;
+      domain?: unknown;
+      platform?: unknown;
+      region?: unknown;
+      planTier?: unknown;
+      requestedScopes?: unknown;
+    };
+
+    const result = provisionMerchantTenant({
+      name: body?.name,
+      domain: body?.domain,
+      platform: body?.platform,
+      region: body?.region,
+      planTier: body?.planTier,
+      requestedScopes: body?.requestedScopes,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+
+    const { fleet } = listMerchantTenants();
+    res.status(201).json({
+      ok: true,
+      tenant: result.tenant,
+      initialApiKey: result.initialApiKey,
+      fleet,
+    });
+  });
+
+  app.patch('/api/tenants/:merchantId', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to modify merchant tenants.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'tenants:manage')) {
+      res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only Fraud Analysts and Store Managers can update merchant tenants.',
+      });
+      return;
+    }
+
+    const merchantId = String(req.params.merchantId ?? '');
+    const body = req.body as {
+      status?: unknown;
+      planTier?: unknown;
+      manualReviewThreshold?: unknown;
+      denyThreshold?: unknown;
+      highValueThreshold?: unknown;
+    };
+
+    const canEditPolicy = authorizePermission(actor, 'rules:edit');
+    const result = updateMerchantTenant(
+      merchantId,
+      {
+        status: body?.status,
+        planTier: body?.planTier,
+        manualReviewThreshold: body?.manualReviewThreshold,
+        denyThreshold: body?.denyThreshold,
+        highValueThreshold: body?.highValueThreshold,
+      },
+      canEditPolicy
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+
+    const { fleet } = listMerchantTenants();
+    res.json({ ok: true, tenant: result.tenant, fleet });
+  });
+
+  app.post('/api/tenants/:merchantId/keys', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to rotate merchant API keys.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'tenants:manage')) {
+      res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only Fraud Analysts and Store Managers can manage merchant API keys.',
+      });
+      return;
+    }
+
+    const merchantId = String(req.params.merchantId ?? '');
+    const body = req.body as { label?: unknown; revokeExisting?: unknown };
+    const result = rotateMerchantApiKey(merchantId, {
+      label: body?.label,
+      revokeExisting: body?.revokeExisting === true,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+
+    const { fleet } = listMerchantTenants();
+    res.status(201).json({
+      ok: true,
+      tenant: result.tenant,
+      plaintextKey: result.plaintextKey,
+      key: result.key,
+      fleet,
+    });
+  });
+
+  app.post('/api/tenants/:merchantId/load-test', (req: Request, res: Response) => {
+    const token = extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to run tenant scale burst tests.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'tenants:manage')) {
+      res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only Fraud Analysts and Store Managers can run tenant burst tests.',
+      });
+      return;
+    }
+
+    const merchantId = String(req.params.merchantId ?? '');
+    const body = req.body as { count?: unknown };
+    const result = runTenantBurstLoadTest(merchantId, body?.count);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+
+    const { fleet } = listMerchantTenants();
+    res.json({
+      ok: true,
+      result: result.result,
+      tenant: result.tenant,
+      fleet,
+    });
+  });
+
+  // =========================================================================
+  // SAME-ORIGIN OPERATOR CONSOLE PROXY (/api/console/*)
+  // Keeps FRAUD_AGENT_API_KEY and RMS_WEBHOOK_SECRET strictly server-side
+  // while letting the built-in Event Hub, REST Explorer, and Webhook Tester
+  // exercise the real /api/v1/* endpoints.
+  // =========================================================================
+  app.use('/api/console', express.json({ limit: '2mb' }));
+
+  app.use('/api/console', (req: Request, res: Response, next: NextFunction) => {
+    const host = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase();
+    const origin = req.header('origin');
+    const secFetchSite = req.header('sec-fetch-site');
+
+    // Block cross-site browser requests (CSRF defense)
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ error: 'Cross-origin console access is forbidden.' });
+      return;
+    }
+    if (origin && host) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (originHost !== host) {
+          res.status(403).json({ error: 'Origin mismatch on console route.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ error: 'Invalid Origin header.' });
+        return;
+      }
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ error: 'Missing required console request header.' });
+      return;
+    }
+    next();
+  });
+
+  // Helper that forwards a verified console request internally to /api/v1/* with server-side secrets
+  async function proxyToLocalV1(params: {
+    method: string;
+    v1Path: string;
+    body?: unknown;
+    idempotencyKey?: string;
+    sourceHeader?: string;
+    operatorToken?: string | null;
+  }): Promise<{
+    status: number;
+    headers: Record<string, string | null>;
+    body: unknown;
+  }> {
+    const rawBody =
+      params.body !== undefined && params.method !== 'GET' && params.method !== 'DELETE'
+        ? JSON.stringify(params.body)
+        : undefined;
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'X-RMS-Source': params.sourceHeader || 'operator-console',
+    };
+    if (rawBody !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (params.idempotencyKey) {
+      headers['Idempotency-Key'] = params.idempotencyKey;
+    }
+    if (params.operatorToken) {
+      headers['X-Operator-Token'] = params.operatorToken;
+    }
+
+    const apiKey = getConfiguredSecret('FRAUD_AGENT_API_KEY');
+    if (apiKey) {
+      headers['Authorization'] = `Bearer ${apiKey}`;
+    }
+
+    const webhookSecret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
+    if (
+      webhookSecret &&
+      rawBody !== undefined &&
+      (params.v1Path.startsWith('/api/v1/webhooks/rms') || params.v1Path.startsWith('/api/v1/events'))
+    ) {
+      headers['X-Webhook-Signature'] =
+        'sha256=' + crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
+    }
+
+    const resp = await fetch(`http://127.0.0.1:${port}${params.v1Path}`, {
+      method: params.method,
+      headers,
+      body: rawBody,
+    });
+    const json = await resp.json().catch(() => ({ error: 'Non-JSON response received.' }));
+    return {
+      status: resp.status,
+      headers: {
+        'x-request-id': resp.headers.get('x-request-id'),
+        'x-ratelimit-remaining': resp.headers.get('x-ratelimit-remaining'),
+        'x-ratelimit-limit': resp.headers.get('x-ratelimit-limit'),
+        'x-ratelimit-reset': resp.headers.get('x-ratelimit-reset'),
+        'x-ratelimit-policy': resp.headers.get('x-ratelimit-policy'),
+        'retry-after': resp.headers.get('retry-after'),
+        'x-idempotency-replayed': resp.headers.get('x-idempotency-replayed'),
+      },
+      body: json,
+    };
+  }
+
+  // Console SSE Stream (same-origin browser EventSource)
+  app.get('/api/console/events/stream', (req: Request, res: Response) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      res.status(503).json({ error: 'Maximum live stream subscribers reached.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+    res.write(
+      `event: init\ndata: ${JSON.stringify({
+        events: eventStreamLog.slice(0, 50),
+        systems: buildSystemStats(),
+      })}\n\n`
+    );
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': keep-alive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
+  });
+
+  // Console Interactive REST Explorer Proxy (strictly locked to local /api/v1/*)
+  app.post('/api/console/try', async (req: Request, res: Response) => {
+    try {
+      const payload = req.body as {
+        method?: unknown;
+        path?: unknown;
+        body?: unknown;
+        idempotencyKey?: unknown;
+        sourceHeader?: unknown;
+      };
+      const method = typeof payload?.method === 'string' ? payload.method.toUpperCase() : 'GET';
+      if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+        res.status(400).json({ error: 'Unsupported HTTP method.' });
+        return;
+      }
+      const targetPath = typeof payload?.path === 'string' ? payload.path.trim() : '';
+      if (
+        !targetPath.startsWith('/api/v1/') ||
+        targetPath.includes('..') ||
+        targetPath.includes('://') ||
+        !/^\/api\/v1\/[a-zA-Z0-9/_?&=%.-]+$/.test(targetPath)
+      ) {
+        res.status(400).json({ error: 'Console proxy only permits valid /api/v1/* paths.' });
+        return;
+      }
+
+      // Enforce MFA + RBAC permissions on /api/console/try
+      const rbacToken = extractBearerToken(req.header('authorization'));
+      const isReadOnlyConsolePath =
+        method === 'GET' ||
+        (method === 'POST' && targetPath.startsWith('/api/v1/returns/score'));
+      let authenticatedOperatorToken: string | null = null;
+
+      if (!isReadOnlyConsolePath) {
+        if (!rbacToken) {
+          res.status(401).json({
+            error:
+              'MFA-verified Platform Administrator authentication is required for mutating console requests.',
+          });
+          return;
+        }
+        const pendingUser = authenticateBearerToken(rbacToken, { allowPendingMfa: true });
+        if (!pendingUser) {
+          res.status(401).json({ error: 'Session expired. Please sign in again.' });
+          return;
+        }
+        const rbacUser = authenticateBearerToken(rbacToken);
+        if (!rbacUser || !isMfaVerifiedActor(rbacUser) || rbacUser.mfaVerified !== true) {
+          res.status(403).json({
+            error:
+              'MFA verification is required before executing mutating API console actions.',
+            mfa_required: true,
+          });
+          return;
+        }
+        if (!isPlatformAdminActor(rbacUser)) {
+          res.status(403).json({
+            error:
+              'Forbidden: Only the MFA-verified Platform Administrator can make changes via the API console.',
+          });
+          return;
+        }
+        authenticatedOperatorToken = rbacToken;
+      } else if (rbacToken) {
+        const rbacUser = authenticateBearerToken(rbacToken);
+        if (rbacUser && isPlatformAdminActor(rbacUser)) {
+          authenticatedOperatorToken = rbacToken;
+        }
+      }
+
+      const result = await proxyToLocalV1({
+        method,
+        v1Path: targetPath,
+        body: payload.body,
+        idempotencyKey:
+          typeof payload.idempotencyKey === 'string' && payload.idempotencyKey.trim()
+            ? payload.idempotencyKey.trim().slice(0, 128)
+            : undefined,
+        sourceHeader:
+          typeof payload.sourceHeader === 'string' && payload.sourceHeader.trim()
+            ? payload.sourceHeader.trim().slice(0, 60)
+            : 'api-explorer',
+        operatorToken: authenticatedOperatorToken,
+      });
+
+      if (result.headers['x-request-id']) {
+        res.setHeader('X-Request-Id', result.headers['x-request-id']);
+      }
+      if (result.headers['x-ratelimit-remaining']) {
+        res.setHeader('X-RateLimit-Remaining', result.headers['x-ratelimit-remaining']);
+      }
+      if (result.headers['x-ratelimit-limit']) {
+        res.setHeader('X-RateLimit-Limit', result.headers['x-ratelimit-limit']);
+      }
+      if (result.headers['x-ratelimit-reset']) {
+        res.setHeader('X-RateLimit-Reset', result.headers['x-ratelimit-reset']);
+      }
+      if (result.headers['x-ratelimit-policy']) {
+        res.setHeader('X-RateLimit-Policy', result.headers['x-ratelimit-policy']);
+      }
+      if (result.headers['retry-after']) {
+        res.setHeader('Retry-After', result.headers['retry-after']);
+      }
+      if (result.headers['x-idempotency-replayed']) {
+        res.setHeader('X-Idempotency-Replayed', result.headers['x-idempotency-replayed']);
+      }
+      res.status(result.status).json(result.body);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Console proxy request failed.',
+      });
+    }
+  });
+
+  // Larger JSON body limit + CSRF, RBAC, and per-IP rate limiting strictly for AI image generation
+  const IMAGE_RATE_WINDOW_MS = 60_000;
+  const IMAGE_RATE_MAX_REQUESTS = 15;
+  const imageRateBuckets = new Map<string, number[]>();
+
+  app.use('/api/images', express.json({ limit: '15mb' }));
+  app.use('/api/images', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const host = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase();
+    const origin = req.header('origin');
+    const secFetchSite = req.header('sec-fetch-site');
+
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ error: 'Cross-origin AI image studio access is forbidden.' });
+      return;
+    }
+    if (origin && host) {
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        if (originHost !== host) {
+          res.status(403).json({ error: 'Origin mismatch on AI image studio route.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ error: 'Invalid Origin header.' });
+        return;
+      }
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ error: 'Missing required console request header.' });
+      return;
+    }
+
+    // Enforce Platform Administrator-only access on AI image studio mutations
+    const rbacToken = extractBearerToken(req.header('authorization'));
+    if (req.method !== 'GET') {
+      if (!rbacToken) {
+        res.status(401).json({
+          error: 'Platform Administrator authentication is required to generate or edit evidence visuals.',
+        });
+        return;
+      }
+      const actor = authenticateBearerToken(rbacToken);
+      if (!actor) {
+        res.status(401).json({ error: 'Session expired. Please sign in again.' });
+        return;
+      }
+      if (!authorizePermission(actor, 'images:use')) {
+        res.status(403).json({
+          error: 'Forbidden: Only the Platform Administrator can generate or edit images.',
+        });
+        return;
+      }
+    }
+
+    // Sliding-window rate limit per client IP to block automated prompt probing & quota drain
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const timestamps = (imageRateBuckets.get(ip) ?? []).filter(
+      (ts) => now - ts < IMAGE_RATE_WINDOW_MS
+    );
+    if (timestamps.length >= IMAGE_RATE_MAX_REQUESTS) {
+      const oldest = timestamps[0] ?? now;
+      const retryAfter = Math.max(1, Math.ceil((IMAGE_RATE_WINDOW_MS - (now - oldest)) / 1000));
+      res.setHeader('Retry-After', String(retryAfter));
+      res.status(429).json({
+        error: `Image generation rate limit exceeded (${IMAGE_RATE_MAX_REQUESTS} req/min). Retry in ${retryAfter}s.`,
+      });
+      return;
+    }
+    timestamps.push(now);
+    imageRateBuckets.set(ip, timestamps);
+    if (imageRateBuckets.size > 500) {
+      const oldestKey = imageRateBuckets.keys().next().value;
+      if (oldestKey) imageRateBuckets.delete(oldestKey);
+    }
+
+    next();
+  });
+
+  // =========================================================================
+  // REST API v1 ROUTES
+  // =========================================================================
+
+  // Discovery: Health & Runtime Capabilities
+  app.get('/api/v1/health', (req: ApiRequest, res: Response) => {
+    const apiKeyConfigured = Boolean(getConfiguredSecret('FRAUD_AGENT_API_KEY'));
+    const baseUrl = resolveBaseUrl(req);
+    const rlCfg = getActiveRateLimitConfig();
+    const requestsPerMinute = Math.round((rlCfg.requests_per_window / rlCfg.window_seconds) * 60);
+    res.json({
+      status: 'ok',
+      service: 'returns-fraud-agent',
+      version: API_VERSION,
+      base_url: `${baseUrl}/api/v1`,
+      openapi_url: `${baseUrl}/api/v1/openapi.json`,
+      auth_mode: apiKeyConfigured ? 'api_key_required' : 'restricted_sandbox',
+      mfa_enforced: true,
+      sandbox_rules_enforced: true,
+      sandbox_rules: getActiveSandboxRules(),
+      webhook_signature_enforced: Boolean(getConfiguredSecret('RMS_WEBHOOK_SECRET')),
+      rate_limit: {
+        enabled: rlCfg.enabled,
+        requests_per_minute: requestsPerMinute,
+        requests_per_window: rlCfg.requests_per_window,
+        window_seconds: rlCfg.window_seconds,
+        burst_capacity: rlCfg.burst_capacity,
+        key_scope: rlCfg.key_scope,
+      },
+      active_policy_summary: {
+        manual_review_threshold: activePolicy.manualReviewThreshold,
+        deny_threshold: activePolicy.denyThreshold,
+        total_signals: Object.keys(SIGNAL_METADATA).length,
+      },
+      ledger_count: decisionLedger.length,
+      events_ingested: eventStreamLog.length,
+      registered_systems: REGISTERED_SOURCE_SYSTEMS.length,
+      endpoints: [
+        'GET /api/v1/health',
+        'GET /api/v1/openapi.json',
+        'GET /api/v1/sandbox-rules',
+        'PUT /api/v1/sandbox-rules',
+        'GET /api/v1/rate-limit',
+        'PUT /api/v1/rate-limit',
+        'POST /api/v1/rate-limit/reset',
+        'GET /api/v1/systems',
+        'POST /api/v1/events',
+        'POST /api/v1/events/batch',
+        'GET /api/v1/events',
+        'GET /api/v1/events/stream',
+        'DELETE /api/v1/events',
+        'GET /api/v1/signals',
+        'GET /api/v1/policy',
+        'PUT /api/v1/policy',
+        'POST /api/v1/policy/reset',
+        'POST /api/v1/returns/score',
+        'POST /api/v1/returns/batch',
+        'GET /api/v1/decisions',
+        'GET /api/v1/decisions/:id',
+        'DELETE /api/v1/decisions',
+        'POST /api/v1/webhooks/rms',
+        'GET /api/v1/webhooks/logs',
+        'DELETE /api/v1/webhooks/logs',
+        'GET /api/v1/alerts/webhooks',
+        'POST /api/v1/alerts/webhooks',
+        'PATCH /api/v1/alerts/webhooks/:id',
+        'DELETE /api/v1/alerts/webhooks/:id',
+        'POST /api/v1/alerts/webhooks/:id/test',
+        'DELETE /api/v1/alerts/deliveries',
+        'GET /api/v1/alerts/abuse-routing',
+        'PUT /api/v1/alerts/abuse-routing',
+        'POST /api/v1/alerts/abuse-routing/test',
+        'PATCH /api/v1/alerts/abuse-routing/alerts/:id',
+        'DELETE /api/v1/alerts/abuse-routing/alerts',
+      ],
+    });
+  });
+
+  // =========================================================================
+  // SANDBOX RULES CONTROL PLANE (MFA-Verified Fraud Analysts Only for PUT)
+  // =========================================================================
+  app.get('/api/v1/sandbox-rules', (_req: ApiRequest, res: Response) => {
+    res.json({
+      ok: true,
+      mfa_enforced: true,
+      ...getSandboxRulesSummary(),
+    });
+  });
+
+  app.put('/api/v1/sandbox-rules', (req: ApiRequest, res: Response) => {
+    const token =
+      extractBearerToken(req.header('x-operator-token') || undefined) ||
+      (req.header('x-operator-token') || '').trim() ||
+      extractBearerToken(req.header('authorization'));
+    const actor = authenticateBearerToken(token);
+    if (!actor || !isMfaVerifiedActor(actor) || actor.mfaVerified !== true) {
+      sendApiError(
+        req,
+        res,
+        403,
+        'MFA_REQUIRED',
+        'MFA-verified Platform Administrator session is required to modify Sandbox Rules.'
+      );
+      return;
+    }
+    if (!isPlatformAdminActor(actor)) {
+      sendApiError(
+        req,
+        res,
+        403,
+        'FORBIDDEN',
+        'Forbidden: Only the Platform Administrator can update Sandbox Rules.'
+      );
+      return;
+    }
+    const updated = updateSandboxRules(req.body ?? {});
+    if (!updated.ok) {
+      sendApiError(req, res, 400, 'INVALID_SANDBOX_RULES', updated.error);
+      return;
+    }
+    recordRbacAudit({
+      actorUid: actor.uid,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'sandbox_rules_updated',
+      targetId: 'sandbox_rules',
+      summary: `MFA-verified admin ${actor.userId} updated Sandbox Rules (batchCap=${updated.rules.maxBatchSize}, maxValue=$${updated.rules.maxSingleReturnValueUsd})`,
+    });
+    res.json({
+      ok: true,
+      mfa_enforced: true,
+      ...getSandboxRulesSummary(),
+    });
+  });
+
+  // =========================================================================
+  // CONFIGURABLE TOKEN-BUCKET RATE LIMITING
+  // =========================================================================
+
+  app.get('/api/v1/rate-limit', (req: ApiRequest, res: Response) => {
+    const status = getRateLimitStatus({
+      clientIp: getClientIp(req),
+      rawRmsSource: req.header('x-rms-source'),
+    });
+    res.json(status);
+  });
+
+  app.put('/api/v1/rate-limit', (req: ApiRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      sendApiError(req, res, 400, 'INVALID_BODY', 'Rate limit configuration must be a JSON object.');
+      return;
+    }
+    const result = updateRateLimitConfig(body);
+    if (!result.ok) {
+      sendApiError(req, res, 400, 'INVALID_RATE_LIMIT_CONFIG', result.error);
+      return;
+    }
+    const status = getRateLimitStatus({
+      clientIp: getClientIp(req),
+      rawRmsSource: req.header('x-rms-source'),
+    });
+    res.json({ ok: true, ...status });
+  });
+
+  app.post('/api/v1/rate-limit/reset', (req: ApiRequest, res: Response) => {
+    const body = req.body as { buckets_only?: unknown } | undefined;
+    const bucketsOnly = Boolean(body && typeof body === 'object' && body.buckets_only === true);
+    resetRateLimiter({ bucketsOnly });
+    const status = getRateLimitStatus({
+      clientIp: getClientIp(req),
+      rawRmsSource: req.header('x-rms-source'),
+    });
+    res.json({ ok: true, buckets_only: bucketsOnly, ...status });
+  });
+
+  // =========================================================================
+  // DENY DECISION EMAIL WEBHOOK ALERTS
+  // =========================================================================
+
+  app.get('/api/v1/alerts/webhooks', (_req: ApiRequest, res: Response) => {
+    const { webhooks, deliveries } = listDenyEmailWebhooks();
+    res.json({
+      total: webhooks.length,
+      webhooks,
+      deliveries,
+    });
+  });
+
+  app.post('/api/v1/alerts/webhooks', (req: ApiRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      sendApiError(req, res, 400, 'INVALID_BODY', 'Webhook configuration must be a JSON object.');
+      return;
+    }
+    const result = createDenyEmailWebhook({
+      name: body.name,
+      webhook_url: body.webhook_url,
+      recipients: body.recipients,
+      min_risk_score: body.min_risk_score ?? activePolicy.denyThreshold,
+      include_payload_details: body.include_payload_details,
+      enabled: body.enabled,
+    });
+    if (!result.ok) {
+      sendApiError(req, res, 400, 'INVALID_WEBHOOK_CONFIG', result.error);
+      return;
+    }
+    res.status(201).json({ ok: true, webhook: result.webhook });
+  });
+
+  app.patch('/api/v1/alerts/webhooks/:id', (req: ApiRequest, res: Response) => {
+    const id = req.params.id?.trim();
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!id || !body || typeof body !== 'object' || Array.isArray(body)) {
+      sendApiError(req, res, 400, 'INVALID_BODY', 'Provide a valid webhook ID and update fields.');
+      return;
+    }
+    const result = updateDenyEmailWebhook(id, {
+      name: body.name,
+      webhook_url: body.webhook_url,
+      recipients: body.recipients,
+      min_risk_score: body.min_risk_score,
+      include_payload_details: body.include_payload_details,
+      enabled: body.enabled,
+    });
+    if (!result.ok) {
+      sendApiError(
+        req,
+        res,
+        result.status,
+        result.status === 404 ? 'WEBHOOK_NOT_FOUND' : 'INVALID_WEBHOOK_CONFIG',
+        result.error
+      );
+      return;
+    }
+    res.json({ ok: true, webhook: result.webhook });
+  });
+
+  app.delete('/api/v1/alerts/webhooks/:id', (req: ApiRequest, res: Response) => {
+    const id = req.params.id?.trim();
+    if (!id || !deleteDenyEmailWebhook(id)) {
+      sendApiError(req, res, 404, 'WEBHOOK_NOT_FOUND', `No DENY email webhook found with id '${id ?? ''}'.`);
+      return;
+    }
+    res.json({ ok: true, deleted_id: id });
+  });
+
+  app.post('/api/v1/alerts/webhooks/:id/test', async (req: ApiRequest, res: Response) => {
+    const id = req.params.id?.trim();
+    const webhook = id ? findDenyEmailWebhook(id) : undefined;
+    if (!webhook) {
+      sendApiError(req, res, 404, 'WEBHOOK_NOT_FOUND', `No DENY email webhook found with id '${id ?? ''}'.`);
+      return;
+    }
+
+    const testRequest: ReturnRequest = {
+      request_id: `RET-TEST-DENY-${Date.now().toString(36).slice(-4).toUpperCase()}`,
+      customer: {
+        customer_id: 'C-ALERT-TEST',
+        email: 'alert-test-customer@example.com',
+        account_created: '2026-11-22T00:00:00Z',
+        lifetime_orders: 10,
+        lifetime_returns: 9,
+        prior_fraud_flags: 2,
+        loyalty_tier: 'standard',
+      },
+      items: [
+        {
+          sku: 'EL-999',
+          name: 'Flagship Workstation Laptop',
+          category: 'electronics',
+          unit_price: 1999.0,
+          quantity: 1,
+        },
+      ],
+      order_date: '2026-11-20T00:00:00Z',
+      return_date: new Date().toISOString(),
+      reason: 'empty_box',
+      opened: true,
+      original_packaging: false,
+      active_chargeback_dispute: true,
+    };
+
+    const agent = new ReturnsFraudAgent(activePolicy);
+    const decision = agent.process(testRequest);
+
+    const delivery = await dispatchDenyEmailWebhook({
+      webhook,
+      decision,
+      request: testRequest,
+      isTest: true,
+      signingSecret: getConfiguredSecret('RMS_WEBHOOK_SECRET'),
+    });
+
+    res.json({
+      ok: delivery.status === 'delivered',
+      delivery,
+      webhook,
+    });
+  });
+
+  app.delete('/api/v1/alerts/deliveries', (_req: ApiRequest, res: Response) => {
+    clearAlertDeliveries();
+    res.json({ ok: true, cleared: true });
+  });
+
+  // =========================================================================
+  // ABUSE ALERT ROUTING (CUSTOMER SERVICE & FRAUD OPERATIONS TEAMS)
+  // =========================================================================
+
+  app.get('/api/v1/alerts/abuse-routing', (_req: ApiRequest, res: Response) => {
+    res.json(getAbuseAlertRoutingState());
+  });
+
+  app.put('/api/v1/alerts/abuse-routing', (req: ApiRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      sendApiError(req, res, 400, 'INVALID_BODY', 'Abuse alert routing config must be a JSON object.');
+      return;
+    }
+    const candidate =
+      body.config && typeof body.config === 'object' ? body.config : body;
+    const result = updateAbuseAlertRoutingConfig(candidate);
+    if (!result.ok) {
+      sendApiError(req, res, 400, 'INVALID_ABUSE_ROUTING_CONFIG', result.error);
+      return;
+    }
+    activePolicy = {
+      ...activePolicy,
+      abuseAlertRouting: cloneAbuseAlertRoutingConfig(result.config),
+    };
+    res.json({ ok: true, ...getAbuseAlertRoutingState() });
+  });
+
+  app.post('/api/v1/alerts/abuse-routing/test', async (req: ApiRequest, res: Response) => {
+    const body = (req.body ?? {}) as { team?: unknown; scenario?: unknown };
+    const requestedTeam =
+      body.team === 'customer_service' || body.team === 'fraud_operations'
+        ? body.team
+        : undefined;
+    const scenario = body.scenario === 'gift_card_fraud' ? 'gift_card_fraud' : 'abuse';
+
+    const testRequest: ReturnRequest =
+      scenario === 'gift_card_fraud'
+        ? {
+            request_id: `RET-GC-ALERT-${Date.now().toString(36).slice(-4).toUpperCase()}`,
+            customer: {
+              customer_id: 'C-GC-TEST',
+              email: 'gc.unfunded.drain@example.com',
+              account_created: '2026-11-20T00:00:00Z',
+              lifetime_orders: 1,
+              lifetime_returns: 1,
+              prior_fraud_flags: 0,
+              loyalty_tier: 'standard',
+            },
+            items: [
+              {
+                sku: 'GC-500-DIG',
+                name: 'Prepaid Store Gift Card ($500 Unfunded Load)',
+                category: 'general',
+                unit_price: 500.0,
+                quantity: 1,
+              },
+            ],
+            order_date: '2026-11-22T00:00:00Z',
+            return_date: new Date().toISOString(),
+            reason: 'gift_card_fraud',
+            opened: false,
+            original_packaging: true,
+            original_payment_method: 'gift_card',
+            refund_method: 'gift_card',
+            gift_card_id: `GC-${Math.floor(1000 + Math.random() * 8999)}-9920`,
+            gift_card_loaded: true,
+            gift_card_payment_recorded: false,
+            gift_card_activated: true,
+            gift_card_balance_spent: true,
+            gift_card_loaded_amount: 500.0,
+            gift_card_spent_amount: 487.5,
+            gift_card_load_event: {
+              load_id: `GCL-${Date.now().toString(36).slice(-5).toUpperCase()}`,
+              card_number: `GC-${Math.floor(1000 + Math.random() * 8999)}-9920`,
+              transaction_id: `TXN-${Math.floor(100000 + Math.random() * 899999)}`,
+              employee_id: 'EMP-412',
+              store_id: 'STR-DAL-04',
+              load_amount: 500.0,
+              load_timestamp: new Date().toISOString(),
+              tender_amount: 0.0,
+              activation_status: 'spent',
+              risk_score: 0,
+              payment_gap: 500.0,
+              activation_flag: true,
+              employee_override_flag: true,
+              manager_override_flag: true,
+              register_id: 'REG-04',
+              redemption_delay: 4.5,
+              customer_id: 'C-GC-TEST',
+              employee_risk_score: 84,
+              store_risk_score: 76,
+            },
+            employee_override_flag: true,
+            manager_override_flag: true,
+            register_id: 'REG-04',
+            redemption_delay: 4.5,
+            employee_risk_score: 84,
+            store_risk_score: 76,
+          }
+        : {
+            request_id: `RET-ABUSE-TEST-${Date.now().toString(36).slice(-4).toUpperCase()}`,
+            customer: {
+              customer_id: 'C-ABUSE-TEST',
+              email: 'serial.wardrober@example.com',
+              account_created: '2025-02-14T00:00:00Z',
+              lifetime_orders: 12,
+              lifetime_returns: 8,
+              prior_fraud_flags: 0,
+              loyalty_tier: 'standard',
+              linked_accounts_count: 3,
+              device_fingerprint: 'fp_test_ring09',
+              prior_late_returns: 2,
+            },
+            items: [
+              {
+                sku: 'APP-881',
+                name: 'Designer Runway Coat',
+                category: 'apparel',
+                unit_price: 680.0,
+                quantity: 1,
+              },
+            ],
+            order_date: '2026-10-28T00:00:00Z',
+            return_date: new Date().toISOString(),
+            reason: 'wrong_size',
+            opened: true,
+            original_packaging: true,
+            tags_removed: true,
+            wear_detected: true,
+            bracketing_variant_count: 4,
+            policy_window_days: 30,
+          };
+
+    const agent = new ReturnsFraudAgent(activePolicy);
+    const decision = agent.process(testRequest);
+    const alerts = await routeAbuseAlerts({
+      decision,
+      request: testRequest,
+      signingSecret: getConfiguredSecret('RMS_WEBHOOK_SECRET'),
+      isTest: true,
+      filterTeam: requestedTeam,
+    });
+
+    if (alerts.length > 0) {
+      broadcastSseEvent('abuse_alert:routed', {
+        alerts,
+        counts: getAbuseAlertRoutingState().counts,
+      });
+    }
+
+    res.json({
+      ok: alerts.length > 0,
+      scenario,
+      gift_card_fraud_alert: decision.gift_card_fraud_alert,
+      gift_card_load: decision.gift_card_load_event,
+      ml_features: decision.ml_features,
+      ml_assessment: decision.ml_assessment,
+      routed_count: alerts.length,
+      alerts,
+      state: getAbuseAlertRoutingState(),
+    });
+  });
+
+  app.patch('/api/v1/alerts/abuse-routing/alerts/:id', (req: ApiRequest, res: Response) => {
+    const id = req.params.id?.trim();
+    const body = req.body as { status?: unknown } | undefined;
+    const status = body?.status;
+    if (
+      !id ||
+      (status !== 'routed' && status !== 'acknowledged' && status !== 'resolved')
+    ) {
+      sendApiError(
+        req,
+        res,
+        400,
+        'INVALID_ALERT_STATUS',
+        "Status must be 'routed', 'acknowledged', or 'resolved'."
+      );
+      return;
+    }
+    const updated = updateRoutedAlertStatus(id, status as RoutedAlertStatus);
+    if (!updated) {
+      sendApiError(req, res, 404, 'ALERT_NOT_FOUND', `No routed abuse alert found with id '${id}'.`);
+      return;
+    }
+    res.json({ ok: true, alert: updated, counts: getAbuseAlertRoutingState().counts });
+  });
+
+  app.delete('/api/v1/alerts/abuse-routing/alerts', (_req: ApiRequest, res: Response) => {
+    clearRoutedAbuseAlerts();
+    res.json({ ok: true, cleared: true, counts: getAbuseAlertRoutingState().counts });
+  });
+
+  // =========================================================================
+  // UNIFIED MULTI-SYSTEM RETURN EVENT HUB
+  // =========================================================================
+
+  // Directory of all connected source systems & live ingestion statistics
+  app.get('/api/v1/systems', (req: ApiRequest, res: Response) => {
+    const baseUrl = resolveBaseUrl(req);
+    const stats = buildSystemStats();
+    res.json({
+      ingest_url: `${baseUrl}/api/v1/events`,
+      batch_ingest_url: `${baseUrl}/api/v1/events/batch`,
+      stream_url: `${baseUrl}/api/v1/events/stream`,
+      total_systems: stats.length,
+      total_events: eventStreamLog.length,
+      systems: stats,
+    });
+  });
+
+  // Real-time Server-Sent Events (SSE) stream for live multi-system return monitoring
+  app.get('/api/v1/events/stream', (req: ApiRequest, res: Response) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      sendApiError(req, res, 503, 'STREAM_CAPACITY', 'Maximum live stream subscribers reached.');
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+
+    // Send initial authoritative snapshot immediately on connect
+    res.write(
+      `event: init\ndata: ${JSON.stringify({
+        events: eventStreamLog.slice(0, 50),
+        systems: buildSystemStats(),
+      })}\n\n`
+    );
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': keep-alive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
+  });
+
+  // Query unified event stream history
+  app.get('/api/v1/events', (req: ApiRequest, res: Response) => {
+    const sourceFilter = typeof req.query.source_system === 'string' ? req.query.source_system.trim().toLowerCase() : '';
+    const actionFilter = typeof req.query.action === 'string' ? req.query.action.trim() : '';
+    const rawLimit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_EVENT_STREAM, rawLimit)) : 50;
+
+    if (actionFilter && !VALID_ACTIONS.has(actionFilter as DecisionAction)) {
+      sendApiError(req, res, 400, 'INVALID_QUERY', 'action filter must be approve, manual_review, or deny.');
+      return;
+    }
+
+    let filtered = eventStreamLog;
+    if (sourceFilter) {
+      filtered = filtered.filter((e) => e.source_system === sourceFilter);
+    }
+    if (actionFilter) {
+      filtered = filtered.filter((e) => e.decision.action === actionFilter);
+    }
+
+    const events = filtered.slice(0, limit);
+    res.json({
+      total: filtered.length,
+      returned: events.length,
+      events,
+      systems: buildSystemStats(),
+    });
+  });
+
+  // Unified Single Event Ingestion (accepts ANY system's return event!)
+  app.post('/api/v1/events', (req: ApiRequest, res: Response) => {
+    const start = performance.now();
+
+    if (getConfiguredSecret('RMS_WEBHOOK_SECRET') && req.header('x-webhook-signature')) {
+      const rawBody = req.rawBody ?? Buffer.from('');
+      if (!verifyWebhookSignature(rawBody, req.header('x-webhook-signature'))) {
+        sendApiError(req, res, 401, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid X-Webhook-Signature header.');
+        return;
+      }
+    }
+
+    const idempotencyKey = getIdempotencyKey(req);
+    const cacheKey = idempotencyKey ? `POST:/events:${idempotencyKey}` : null;
+    if (cacheKey) {
+      const cached = lookupIdempotentResponse(cacheKey);
+      if (cached) {
+        res.setHeader('X-Idempotency-Replayed', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
+    try {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendApiError(req, res, 400, 'INVALID_EVENT', 'Event body must be a JSON object.');
+        return;
+      }
+
+      const incomingEventId =
+        typeof body.event_id === 'string' && body.event_id.trim().length > 0
+          ? body.event_id.trim().slice(0, 100)
+          : undefined;
+
+      // Idempotent deduplication by event_id
+      if (incomingEventId && seenEventIds.has(incomingEventId)) {
+        const existing = seenEventIds.get(incomingEventId)!;
+        res.setHeader('X-Idempotency-Replayed', 'true');
+        res.json({
+          ok: true,
+          deduplicated: true,
+          event: existing,
+          decision: existing.decision,
+          routing_action: existing.routing_action,
+        });
+        return;
+      }
+
+      const explicitSource =
+        (typeof body.source_system === 'string' && body.source_system.trim()) ||
+        (typeof body.source === 'string' && body.source.trim()) ||
+        req.header('x-source-system')?.trim() ||
+        req.header('x-rms-source')?.trim() ||
+        undefined;
+
+      const rawPayload =
+        body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+          ? (body.payload as Record<string, unknown>)
+          : body;
+
+      const { sourceSystemId, sourceName, defaultEventType, normalized } =
+        normalizeSystemEventPayload({
+          sourceSystem: explicitSource,
+          payload: rawPayload,
+          mapping:
+            body.mapping && typeof body.mapping === 'object'
+              ? (body.mapping as RmsFieldMapping)
+              : undefined,
+          reasonAliases:
+            body.reasonAliases && typeof body.reasonAliases === 'object'
+              ? (body.reasonAliases as Record<string, string>)
+              : undefined,
+        });
+
+      const eventType =
+        typeof body.event_type === 'string' && body.event_type.trim().length > 0
+          ? body.event_type.trim().slice(0, 80)
+          : defaultEventType;
+
+      // Sanitize untrusted event fields and correlate with recent return events from OTHER systems
+      const sanitizedNormalized = sanitizeAndScanReturnRequest(normalized).sanitizedRequest;
+      const { enriched, priorCount } = enrichWithCrossSystemHistory(sanitizedNormalized);
+      const effectiveConfig = sanitizeRuleConfig(body.config, activePolicy) ?? activePolicy;
+      const agent = new ReturnsFraudAgent(effectiveConfig);
+      const decision = agent.process(enriched);
+      const routingAction = resolveRoutingInstruction(
+        decision,
+        body.routingPolicy as Partial<RmsRoutingPolicy> | undefined
+      );
+      const latencyMs = Number((performance.now() - start).toFixed(2));
+
+      const ledgerEntry = recordDecision({
+        source: sourceName,
+        endpoint: 'POST /api/v1/events',
+        latencyMs,
+        idempotencyKey,
+        routingAction,
+        decision,
+        request: enriched,
+      });
+
+      const envelope = emitUnifiedReturnEvent({
+        eventId: incomingEventId,
+        sourceSystem: sourceSystemId,
+        sourceName,
+        eventType,
+        latencyMs,
+        crossSystemHistoryCount: priorCount,
+        decisionId: ledgerEntry.decision_id,
+        routingAction,
+        decision,
+        normalizedRequest: enriched,
+      });
+
+      const responseBody: Record<string, unknown> = {
+        ok: true,
+        event: envelope,
+        decision_id: ledgerEntry.decision_id,
+        decision,
+        routing_action: routingAction,
+        cli: envelope.cli,
+        latency_ms: latencyMs,
+        ml_features: decision.ml_features,
+        ml_assessment: decision.ml_assessment,
+        ...(decision.gift_card_load_event ? { GiftcardLoad: decision.gift_card_load_event } : {}),
+      };
+
+      if (cacheKey) {
+        storeIdempotentResponse(cacheKey, 200, responseBody);
+      }
+
+      res.json(responseBody);
+    } catch (err) {
+      sendApiError(
+        req,
+        res,
+        400,
+        'EVENT_INGESTION_FAILED',
+        err instanceof Error ? err.message : 'Unable to ingest return event.'
+      );
+    }
+  });
+
+  // Multi-System Batch Event Ingestion (up to 500 heterogeneous events across all systems)
+  app.post('/api/v1/events/batch', (req: ApiRequest, res: Response) => {
+    const start = performance.now();
+    try {
+      const body = req.body as unknown;
+      const rawEvents = Array.isArray(body)
+        ? body
+        : body && typeof body === 'object' && Array.isArray((body as Record<string, unknown>).events)
+          ? ((body as Record<string, unknown>).events as unknown[])
+          : null;
+
+      if (!rawEvents || rawEvents.length === 0) {
+        sendApiError(req, res, 400, 'EMPTY_EVENT_BATCH', 'Provide a non-empty events array.');
+        return;
+      }
+      if (rawEvents.length > 500) {
+        sendApiError(req, res, 400, 'EVENT_BATCH_TOO_LARGE', 'Event batch exceeds the 500-event limit.');
+        return;
+      }
+
+      const globalConfig =
+        !Array.isArray(body) && body && typeof body === 'object'
+          ? sanitizeRuleConfig((body as Record<string, unknown>).config, activePolicy) ?? activePolicy
+          : activePolicy;
+
+      const results: ReturnEventEnvelope[] = [];
+      const summary = { approve: 0, manual_review: 0, deny: 0 };
+
+      for (const item of rawEvents) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const itemStart = performance.now();
+        const evObj = item as Record<string, unknown>;
+        const explicitSource =
+          (typeof evObj.source_system === 'string' && evObj.source_system.trim()) ||
+          (typeof evObj.source === 'string' && evObj.source.trim()) ||
+          undefined;
+        const rawPayload =
+          evObj.payload && typeof evObj.payload === 'object' && !Array.isArray(evObj.payload)
+            ? (evObj.payload as Record<string, unknown>)
+            : evObj;
+
+        const { sourceSystemId, sourceName, defaultEventType, normalized } =
+          normalizeSystemEventPayload({
+            sourceSystem: explicitSource,
+            payload: rawPayload,
+            mapping:
+              evObj.mapping && typeof evObj.mapping === 'object'
+                ? (evObj.mapping as RmsFieldMapping)
+                : undefined,
+            reasonAliases:
+              evObj.reasonAliases && typeof evObj.reasonAliases === 'object'
+                ? (evObj.reasonAliases as Record<string, string>)
+                : undefined,
+          });
+
+        const eventType =
+          typeof evObj.event_type === 'string' && evObj.event_type.trim()
+            ? evObj.event_type.trim().slice(0, 80)
+            : defaultEventType;
+
+        const sanitizedNormalized = sanitizeAndScanReturnRequest(normalized).sanitizedRequest;
+        const { enriched, priorCount } = enrichWithCrossSystemHistory(sanitizedNormalized);
+        const agent = new ReturnsFraudAgent(globalConfig);
+        const decision = agent.process(enriched);
+        const routingAction = resolveRoutingInstruction(decision, undefined);
+        const itemLatency = Number((performance.now() - itemStart).toFixed(2));
+
+        const ledgerEntry = recordDecision({
+          source: sourceName,
+          endpoint: 'POST /api/v1/events/batch',
+          latencyMs: itemLatency,
+          idempotencyKey: null,
+          routingAction,
+          decision,
+          request: enriched,
+        });
+
+        const envelope = emitUnifiedReturnEvent({
+          eventId: typeof evObj.event_id === 'string' ? evObj.event_id : undefined,
+          sourceSystem: sourceSystemId,
+          sourceName,
+          eventType,
+          latencyMs: itemLatency,
+          crossSystemHistoryCount: priorCount,
+          decisionId: ledgerEntry.decision_id,
+          routingAction,
+          decision,
+          normalizedRequest: enriched,
+        });
+
+        summary[decision.action] += 1;
+        results.push(envelope);
+      }
+
+      const latencyMs = Number((performance.now() - start).toFixed(2));
+      res.json({
+        ok: true,
+        count: results.length,
+        summary,
+        events: results,
+        systems: buildSystemStats(),
+        latency_ms: latencyMs,
+      });
+    } catch (err) {
+      sendApiError(
+        req,
+        res,
+        400,
+        'EVENT_BATCH_FAILED',
+        err instanceof Error ? err.message : 'Batch event ingestion failed.'
+      );
+    }
+  });
+
+  // Clear unified event stream & reset customer history index
+  app.delete('/api/v1/events', (_req: ApiRequest, res: Response) => {
+    eventStreamLog.length = 0;
+    seenEventIds.clear();
+    customerEventHistory.clear();
+    broadcastSseEvent('events:cleared', { systems: buildSystemStats() });
+    res.json({ ok: true, cleared: true });
+  });
+
+  // Discovery: Machine-Readable OpenAPI 3.1.0 Specification
+  app.get('/api/v1/openapi.json', (req: ApiRequest, res: Response) => {
+    const spec = buildOpenApiSpec(resolveBaseUrl(req));
+    res.json(spec);
+  });
+
+  // Catalog: All 18 Signals (Core + Return Abuse + Refund Fraud)
+  app.get('/api/v1/signals', (_req: ApiRequest, res: Response) => {
+    const signals = (Object.keys(SIGNAL_METADATA) as SignalName[]).map((name) => ({
+      name,
+      ...SIGNAL_METADATA[name],
+    }));
+    res.json({
+      total: signals.length,
+      domains: {
+        core: signals.filter((s) => s.domain === 'core').length,
+        return_abuse: signals.filter((s) => s.domain === 'return_abuse').length,
+        refund_fraud: signals.filter((s) => s.domain === 'refund_fraud').length,
+      },
+      signals,
+    });
+  });
+
+  // Policy: Read Active Server Scoring Policy
+  app.get('/api/v1/policy', (_req: ApiRequest, res: Response) => {
+    res.json({
+      policy: activePolicy,
+      is_default: JSON.stringify(activePolicy) === JSON.stringify(DEFAULT_RULE_CONFIG),
+    });
+  });
+
+  // Policy: Update Active Server Scoring Policy
+  app.put('/api/v1/policy', (req: ApiRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      sendApiError(req, res, 400, 'INVALID_POLICY', 'Policy update payload must be a JSON object.');
+      return;
+    }
+    const candidate =
+      body.policy && typeof body.policy === 'object' ? body.policy : body;
+    const updated = sanitizeRuleConfig(candidate, activePolicy);
+    if (!updated) {
+      sendApiError(req, res, 400, 'INVALID_POLICY', 'Unable to parse scoring policy configuration.');
+      return;
+    }
+    activePolicy = updated;
+    syncAbuseAlertRoutingFromPolicy(activePolicy.abuseAlertRouting);
+    res.json({
+      ok: true,
+      policy: activePolicy,
+      is_default: JSON.stringify(activePolicy) === JSON.stringify(DEFAULT_RULE_CONFIG),
+    });
+  });
+
+  // Policy: Reset to Defaults
+  app.post('/api/v1/policy/reset', (_req: ApiRequest, res: Response) => {
+    activePolicy = {
+      ...DEFAULT_RULE_CONFIG,
+      returnAbuseAutomation: {
+        ...DEFAULT_RULE_CONFIG.returnAbuseAutomation,
+        autoDenySignals: [...DEFAULT_RULE_CONFIG.returnAbuseAutomation.autoDenySignals],
+      },
+      abuseAlertRouting: cloneAbuseAlertRoutingConfig(DEFAULT_RULE_CONFIG.abuseAlertRouting),
+      automatedMitigations: DEFAULT_RULE_CONFIG.automatedMitigations.map((r) => ({ ...r })),
+      weights: { ...DEFAULT_RULE_CONFIG.weights },
+    };
+    syncAbuseAlertRoutingFromPolicy(activePolicy.abuseAlertRouting);
+    res.json({
+      ok: true,
+      policy: activePolicy,
+      is_default: true,
+    });
+  });
+
+  // Scoring: Single Return Request (Canonical or Custom RMS Mapped Payload)
+  app.post('/api/v1/returns/score', (req: ApiRequest, res: Response) => {
+    const start = performance.now();
+    const idempotencyKey = getIdempotencyKey(req);
+    const cacheKey = idempotencyKey ? `POST:/returns/score:${idempotencyKey}` : null;
+
+    if (cacheKey) {
+      const cached = lookupIdempotentResponse(cacheKey);
+      if (cached) {
+        res.setHeader('X-Idempotency-Replayed', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
+    try {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendApiError(req, res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
+        return;
+      }
+
+      let normalizedRequest: ReturnRequest;
+      if (body.payload && typeof body.payload === 'object' && body.mapping && typeof body.mapping === 'object') {
+        normalizedRequest = normalizeRmsPayload(
+          body.payload as Record<string, unknown>,
+          body.mapping as RmsFieldMapping,
+          (body.reasonAliases as Record<string, string>) ?? {}
+        );
+      } else if (body.request && isCanonicalReturnRequest(body.request)) {
+        normalizedRequest = body.request;
+      } else if (isCanonicalReturnRequest(body)) {
+        normalizedRequest = body;
+      } else {
+        sendApiError(
+          req,
+          res,
+          400,
+          'INVALID_RETURN_REQUEST',
+          'Provide either a canonical ReturnRequest (request_id, customer, items) or { payload, mapping }.'
+        );
+        return;
+      }
+
+      const validationErrors = validateCanonicalRequest(normalizedRequest);
+      if (validationErrors.length > 0) {
+        sendApiError(
+          req,
+          res,
+          400,
+          'VALIDATION_ERROR',
+          validationErrors[0],
+          validationErrors
+        );
+        return;
+      }
+
+      const bodyMerchantId =
+        typeof normalizedRequest.merchant_id === 'string' &&
+        MERCHANT_ID_REGEX.test(normalizedRequest.merchant_id.trim().toLowerCase())
+          ? normalizedRequest.merchant_id.trim().toLowerCase()
+          : undefined;
+      // Verified API key or X-Merchant-Id takes strict precedence over payload merchant_id
+      const resolvedMerchantId = req.merchantId ?? bodyMerchantId;
+      if (resolvedMerchantId) {
+        normalizedRequest.merchant_id = resolvedMerchantId;
+      }
+
+      const tenantBasePolicy = getMerchantPolicy(resolvedMerchantId) ?? activePolicy;
+      const effectiveConfig = sanitizeRuleConfig(body.config, tenantBasePolicy) ?? tenantBasePolicy;
+      normalizedRequest = sanitizeAndScanReturnRequest(normalizedRequest).sanitizedRequest;
+      const agent = new ReturnsFraudAgent(effectiveConfig);
+      const decision = agent.process(normalizedRequest);
+      const routingAction = resolveRoutingInstruction(
+        decision,
+        body.routingPolicy as Partial<RmsRoutingPolicy> | undefined
+      );
+      const latencyMs = Number((performance.now() - start).toFixed(2));
+      recordTenantDecisionMetric(resolvedMerchantId, decision, latencyMs);
+
+      const source =
+        typeof body.source === 'string' && body.source.trim().length > 0
+          ? body.source.trim().slice(0, 60)
+          : req.header('x-rms-source')?.trim().slice(0, 60) || 'rest-api';
+
+      const ledgerEntry = recordDecision({
+        source,
+        endpoint: 'POST /api/v1/returns/score',
+        latencyMs,
+        idempotencyKey,
+        routingAction,
+        decision,
+        request: normalizedRequest,
+      });
+
+      const resolvedSys = resolveSourceSystemId(source, normalizedRequest as unknown as Record<string, unknown>);
+      const sysMeta = SYSTEM_REGISTRY_MAP[resolvedSys];
+      emitUnifiedReturnEvent({
+        sourceSystem: resolvedSys,
+        sourceName: sysMeta?.name ?? source,
+        eventType: sysMeta?.event_type ?? 'rest.return.scored',
+        latencyMs,
+        crossSystemHistoryCount: 0,
+        decisionId: ledgerEntry.decision_id,
+        routingAction,
+        decision,
+        normalizedRequest,
+      });
+
+      const responseBody: Record<string, unknown> = {
+        decision_id: ledgerEntry.decision_id,
+        request_id: decision.request_id,
+        merchant_id: resolvedMerchantId ?? null,
+        scored_at: ledgerEntry.scored_at,
+        source,
+        request: normalizedRequest,
+        decision,
+        routing_action: routingAction,
+        cli: ledgerEntry.cli,
+        latency_ms: latencyMs,
+      };
+
+      if (cacheKey) {
+        storeIdempotentResponse(cacheKey, 200, responseBody);
+      }
+
+      res.json(responseBody);
+    } catch (err) {
+      sendApiError(
+        req,
+        res,
+        400,
+        'SCORING_FAILED',
+        err instanceof Error ? err.message : 'Unable to score return request.'
+      );
+    }
+  });
+
+  // Scoring: Batch Return Requests (up to 500 items, canonical or mapped payloads)
+  app.post('/api/v1/returns/batch', (req: ApiRequest, res: Response) => {
+    const start = performance.now();
+    const idempotencyKey = getIdempotencyKey(req);
+    const cacheKey = idempotencyKey ? `POST:/returns/batch:${idempotencyKey}` : null;
+
+    if (cacheKey) {
+      const cached = lookupIdempotentResponse(cacheKey);
+      if (cached) {
+        res.setHeader('X-Idempotency-Replayed', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
+    try {
+      const body = req.body as unknown;
+      let normalizedList: ReturnRequest[] | null = null;
+      let configObj: RuleConfig | undefined;
+      let routingPolicyObj: Partial<RmsRoutingPolicy> | undefined;
+      let source = req.header('x-rms-source')?.trim().slice(0, 60) || 'rest-batch';
+
+      if (Array.isArray(body)) {
+        if (body.length === 0) {
+          sendApiError(req, res, 400, 'EMPTY_BATCH', 'Provide a non-empty array of return requests.');
+          return;
+        }
+        if (body.length > 500) {
+          sendApiError(req, res, 400, 'BATCH_TOO_LARGE', 'Batch size exceeds the 500-request limit.');
+          return;
+        }
+        for (let i = 0; i < body.length; i++) {
+          if (!isCanonicalReturnRequest(body[i])) {
+            sendApiError(
+              req,
+              res,
+              400,
+              'INVALID_BATCH_ITEM',
+              `Item at index ${i} must include request_id, customer, and non-empty items array.`
+            );
+            return;
+          }
+        }
+        normalizedList = body as ReturnRequest[];
+      } else if (body && typeof body === 'object') {
+        const obj = body as Record<string, unknown>;
+        if (typeof obj.source === 'string' && obj.source.trim()) {
+          source = obj.source.trim().slice(0, 60);
+        }
+        configObj = sanitizeRuleConfig(obj.config, activePolicy);
+        routingPolicyObj = obj.routingPolicy as Partial<RmsRoutingPolicy> | undefined;
+
+        if (Array.isArray(obj.requests)) {
+          if (obj.requests.length === 0) {
+            sendApiError(req, res, 400, 'EMPTY_BATCH', 'requests array must not be empty.');
+            return;
+          }
+          if (obj.requests.length > 500) {
+            sendApiError(req, res, 400, 'BATCH_TOO_LARGE', 'Batch size exceeds the 500-request limit.');
+            return;
+          }
+          for (let i = 0; i < obj.requests.length; i++) {
+            if (!isCanonicalReturnRequest(obj.requests[i])) {
+              sendApiError(
+                req,
+                res,
+                400,
+                'INVALID_BATCH_ITEM',
+                `requests[${i}] must include request_id, customer, and non-empty items array.`
+              );
+              return;
+            }
+          }
+          normalizedList = obj.requests as ReturnRequest[];
+        } else if (Array.isArray(obj.payloads) && obj.mapping && typeof obj.mapping === 'object') {
+          if (obj.payloads.length === 0) {
+            sendApiError(req, res, 400, 'EMPTY_BATCH', 'payloads array must not be empty.');
+            return;
+          }
+          if (obj.payloads.length > 500) {
+            sendApiError(req, res, 400, 'BATCH_TOO_LARGE', 'Batch size exceeds the 500-request limit.');
+            return;
+          }
+          normalizedList = obj.payloads.map((rawItem) =>
+            normalizeRmsPayload(
+              (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>,
+              obj.mapping as RmsFieldMapping,
+              (obj.reasonAliases as Record<string, string>) ?? {}
+            )
+          );
+        }
+      }
+
+      if (!normalizedList) {
+        sendApiError(
+          req,
+          res,
+          400,
+          'INVALID_BATCH_BODY',
+          'Provide a canonical ReturnRequest array, { requests, config }, or { payloads, mapping }.'
+        );
+        return;
+      }
+
+      normalizedList = normalizedList.map(
+        (item) => sanitizeAndScanReturnRequest(item).sanitizedRequest
+      );
+      const agent = new ReturnsFraudAgent(configObj ?? activePolicy);
+      const { decisions, summary } = agent.processBatch(normalizedList);
+      const latencyMs = Number((performance.now() - start).toFixed(2));
+      const perItemLatency = Number((latencyMs / decisions.length).toFixed(2));
+
+      const decisionIds: string[] = [];
+      decisions.forEach((dec, idx) => {
+        const routingAction = resolveRoutingInstruction(dec, routingPolicyObj);
+        const entry = recordDecision({
+          source,
+          endpoint: 'POST /api/v1/returns/batch',
+          latencyMs: perItemLatency,
+          idempotencyKey,
+          routingAction,
+          decision: dec,
+          request: normalizedList[idx],
+        });
+        decisionIds.push(entry.decision_id);
+      });
+
+      const responseBody: Record<string, unknown> = {
+        batch_id: `bat_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        count: decisions.length,
+        decision_ids: decisionIds,
+        decisions,
+        summary,
+        cli: formatCliBatch(decisions, summary),
+        latency_ms: latencyMs,
+      };
+
+      if (cacheKey) {
+        storeIdempotentResponse(cacheKey, 200, responseBody);
+      }
+
+      res.json(responseBody);
+    } catch (err) {
+      sendApiError(
+        req,
+        res,
+        400,
+        'BATCH_SCORING_FAILED',
+        err instanceof Error ? err.message : 'Batch scoring failed.'
+      );
+    }
+  });
+
+  // Decisions Audit Ledger: List with optional filters
+  app.get('/api/v1/decisions', (req: ApiRequest, res: Response) => {
+    const actionParam = typeof req.query.action === 'string' ? req.query.action.trim() : '';
+    const domainParam = typeof req.query.domain === 'string' ? req.query.domain.trim() : '';
+    const sourceParam = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : '';
+    const rawLimit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_DECISION_LEDGER, rawLimit)) : 50;
+
+    if (actionParam && !VALID_ACTIONS.has(actionParam as DecisionAction)) {
+      sendApiError(req, res, 400, 'INVALID_QUERY', 'action filter must be approve, manual_review, or deny.');
+      return;
+    }
+    if (domainParam && !VALID_DOMAINS.has(domainParam as SignalDomain)) {
+      sendApiError(req, res, 400, 'INVALID_QUERY', 'domain filter must be core, return_abuse, or refund_fraud.');
+      return;
+    }
+
+    let filtered = decisionLedger;
+    if (actionParam) {
+      filtered = filtered.filter((entry) => entry.decision.action === actionParam);
+    }
+    if (domainParam) {
+      const dom = domainParam as SignalDomain;
+      filtered = filtered.filter((entry) => entry.decision.domain_scores[dom] > 0);
+    }
+    if (sourceParam) {
+      filtered = filtered.filter((entry) => entry.source.toLowerCase().includes(sourceParam));
+    }
+
+    const items = filtered.slice(0, limit);
+    res.json({
+      total: filtered.length,
+      returned: items.length,
+      decisions: items,
+    });
+  });
+
+  // Decisions Audit Ledger: Lookup single decision by decision_id or request_id
+  app.get('/api/v1/decisions/:id', (req: ApiRequest, res: Response) => {
+    const id = req.params.id?.trim();
+    if (!id) {
+      sendApiError(req, res, 400, 'INVALID_ID', 'Decision or request ID is required.');
+      return;
+    }
+    const found = decisionLedger.find(
+      (entry) => entry.decision_id === id || entry.request_id === id
+    );
+    if (!found) {
+      sendApiError(
+        req,
+        res,
+        404,
+        'DECISION_NOT_FOUND',
+        `No scored decision found matching '${id}'.`
+      );
+      return;
+    }
+    res.json(found);
+  });
+
+  // Decisions Audit Ledger: Clear
+  app.delete('/api/v1/decisions', (_req: ApiRequest, res: Response) => {
+    decisionLedger.length = 0;
+    res.json({ ok: true, cleared: true });
+  });
+
+  // Universal RMS Webhook Receiver
+  app.post('/api/v1/webhooks/rms', (req: ApiRequest, res: Response) => {
+    const start = performance.now();
+    const rawBody = req.rawBody ?? Buffer.from('');
+    const signature = req.header('x-webhook-signature');
+
+    if (!verifyWebhookSignature(rawBody, signature)) {
+      sendApiError(req, res, 401, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid X-Webhook-Signature header.');
+      return;
+    }
+
+    try {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendApiError(req, res, 400, 'INVALID_BODY', 'Webhook body must be a JSON object.');
+        return;
+      }
+
+      const source =
+        typeof body.source === 'string' && body.source.trim().length > 0
+          ? body.source.trim().slice(0, 60)
+          : req.header('x-rms-source')?.trim().slice(0, 60) || 'custom-rms';
+
+      let normalizedRequest: ReturnRequest;
+      if (body.payload && typeof body.payload === 'object' && body.mapping && typeof body.mapping === 'object') {
+        normalizedRequest = normalizeRmsPayload(
+          body.payload as Record<string, unknown>,
+          body.mapping as RmsFieldMapping,
+          (body.reasonAliases as Record<string, string>) ?? {}
+        );
+      } else if (isCanonicalReturnRequest(body)) {
+        normalizedRequest = body;
+      } else {
+        sendApiError(
+          req,
+          res,
+          400,
+          'INVALID_WEBHOOK_PAYLOAD',
+          'Webhook body must be either a canonical ReturnRequest or { source, payload, mapping }.'
+        );
+        return;
+      }
+
+      const effectiveConfig = sanitizeRuleConfig(body.config, activePolicy) ?? activePolicy;
+      normalizedRequest = sanitizeAndScanReturnRequest(normalizedRequest).sanitizedRequest;
+      const agent = new ReturnsFraudAgent(effectiveConfig);
+      const decision = agent.process(normalizedRequest);
+      const routingAction = resolveRoutingInstruction(
+        decision,
+        body.routingPolicy as Partial<RmsRoutingPolicy> | undefined
+      );
+      const latencyMs = Number((performance.now() - start).toFixed(2));
+      const receivedAt = new Date().toISOString();
+
+      const delivery: WebhookDeliveryLog = {
+        id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        received_at: receivedAt,
+        source,
+        request_id: decision.request_id,
+        action: decision.action,
+        risk_score: decision.risk_score,
+        total_value: decision.total_value,
+        routing_action: routingAction,
+        latency_ms: latencyMs,
+        signals: decision.signals.map((s) => `${s.name}(+${s.points})`),
+        normalized_request: normalizedRequest,
+      };
+
+      webhookLogs.unshift(delivery);
+      if (webhookLogs.length > MAX_WEBHOOK_LOGS) {
+        webhookLogs.length = MAX_WEBHOOK_LOGS;
+      }
+
+      const ledgerEntry = recordDecision({
+        source,
+        endpoint: 'POST /api/v1/webhooks/rms',
+        latencyMs,
+        idempotencyKey: getIdempotencyKey(req),
+        routingAction,
+        decision,
+        request: normalizedRequest,
+      });
+
+      const resolvedSys = resolveSourceSystemId(source, normalizedRequest as unknown as Record<string, unknown>);
+      const sysMeta = SYSTEM_REGISTRY_MAP[resolvedSys];
+      emitUnifiedReturnEvent({
+        sourceSystem: resolvedSys,
+        sourceName: sysMeta?.name ?? source,
+        eventType: sysMeta?.event_type ?? 'webhook.rms.received',
+        latencyMs,
+        crossSystemHistoryCount: 0,
+        decisionId: ledgerEntry.decision_id,
+        routingAction,
+        decision,
+        normalizedRequest,
+      });
+
+      res.json({
+        ok: true,
+        delivery_id: delivery.id,
+        decision_id: ledgerEntry.decision_id,
+        source,
+        received_at: receivedAt,
+        latency_ms: latencyMs,
+        normalized_request: normalizedRequest,
+        decision,
+        routing_action: routingAction,
+        cli: ledgerEntry.cli,
+      });
+    } catch (err) {
+      sendApiError(
+        req,
+        res,
+        400,
+        'WEBHOOK_PROCESSING_FAILED',
+        err instanceof Error ? err.message : 'Failed to process RMS webhook payload.'
+      );
+    }
+  });
+
+  app.get('/api/v1/webhooks/logs', (_req: ApiRequest, res: Response) => {
+    res.json({ logs: webhookLogs });
+  });
+
+  app.delete('/api/v1/webhooks/logs', (_req: ApiRequest, res: Response) => {
+    webhookLogs.length = 0;
+    res.json({ ok: true });
+  });
+
+  // Catch-all JSON 404 for unknown /api/v1 routes
+  app.use('/api/v1', (req: ApiRequest, res: Response) => {
+    sendApiError(
+      req,
+      res,
+      404,
+      'ENDPOINT_NOT_FOUND',
+      `No REST API route matches ${req.method} /api/v1${req.path}. Check GET /api/v1/openapi.json for available endpoints.`
+    );
+  });
+
+  // Server-Side Image Creation & Editing Route (gemini-nano-banana-2.1)
+  app.post('/api/images/generate', async (req: Request, res: Response) => {
+    try {
+      const ai = createGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            'Gemini API key is not configured on the server. Please select an API key in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const body = req.body as {
+        prompt?: unknown;
+        aspectRatio?: unknown;
+        imageSize?: unknown;
+        sourceImage?: { data?: unknown; mimeType?: unknown } | null;
+      };
+
+      const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt || prompt.length > 2000) {
+        res.status(400).json({
+          error: 'Prompt is required and must be between 1 and 2,000 characters.',
+        });
+        return;
+      }
+
+      const hasSourceImage = Boolean(body?.sourceImage && typeof body.sourceImage === 'object');
+      const hardened = buildHardenedImageGenerationRequest({
+        rawPrompt: prompt,
+        hasSourceImage,
+        nonce: crypto.randomBytes(6).toString('hex'),
+      });
+      if (!hardened.ok) {
+        res.status(400).json({
+          error: hardened.error,
+          error_code: 'PROMPT_INJECTION_BLOCKED',
+          blocked_categories: Array.from(new Set(hardened.matches.map((m) => m.category))),
+        });
+        return;
+      }
+
+      const aspectRatio =
+        typeof body?.aspectRatio === 'string' && ALLOWED_ASPECT_RATIOS.has(body.aspectRatio)
+          ? body.aspectRatio
+          : '1:1';
+
+      const imageSize =
+        typeof body?.imageSize === 'string' && ALLOWED_IMAGE_SIZES.has(body.imageSize)
+          ? body.imageSize
+          : '1K';
+
+      const parts: Array<
+        | { text: string }
+        | { inlineData: { data: string; mimeType: string } }
+      > = [];
+
+      if (hasSourceImage && body?.sourceImage) {
+        const mimeType =
+          typeof body.sourceImage.mimeType === 'string'
+            ? body.sourceImage.mimeType.trim().toLowerCase()
+            : '';
+        const rawData =
+          typeof body.sourceImage.data === 'string' ? body.sourceImage.data.trim() : '';
+
+        if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+          res.status(400).json({
+            error: 'Unsupported source image format. Please upload PNG, JPEG, or WebP.',
+          });
+          return;
+        }
+        if (!rawData || rawData.length > 14_000_000) {
+          res.status(400).json({
+            error: 'Source image is empty or exceeds the 10 MB upload limit.',
+          });
+          return;
+        }
+        const cleanBase64 = rawData.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+        if (!cleanBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)) {
+          res.status(400).json({
+            error: 'Source image payload must be valid base64-encoded image data.',
+          });
+          return;
+        }
+        parts.push({
+          inlineData: {
+            data: cleanBase64,
+            mimeType,
+          },
+        });
+      }
+
+      parts.push({ text: hardened.wrappedUserPrompt });
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-nano-banana-2.1',
+        contents: { parts },
+        config: {
+          systemInstruction: hardened.systemInstruction,
+          imageConfig: {
+            aspectRatio,
+            imageSize,
+          },
+        },
+      });
+
+      let imageDataUrl: string | null = null;
+      let outputMime = 'image/png';
+      const textParts: string[] = [];
+
+      const responseParts = response.candidates?.[0]?.content?.parts ?? [];
+      for (const part of responseParts) {
+        if (part.inlineData?.data && !imageDataUrl) {
+          const safeImg = buildSafeImageDataUrl(
+            part.inlineData.mimeType,
+            part.inlineData.data,
+            ALLOWED_IMAGE_MIMES
+          );
+          if (!safeImg.ok) {
+            res.status(502).json({ error: safeImg.error });
+            return;
+          }
+          outputMime = safeImg.mimeType;
+          imageDataUrl = safeImg.dataUrl;
+        } else if (part.text) {
+          textParts.push(part.text);
+        }
+      }
+
+      const safeTextResponse = sanitizeModelTextOutput(textParts.join('\n'));
+
+      if (!imageDataUrl) {
+        res.status(502).json({
+          error:
+            safeTextResponse ||
+            'The model did not return an image. Try adjusting your prompt and submitting again.',
+        });
+        return;
+      }
+
+      res.json({
+        imageDataUrl,
+        mimeType: outputMime,
+        textResponse: safeTextResponse,
+        model: 'gemini-nano-banana-2.1',
+        aspectRatio,
+        imageSize,
+      });
+    } catch (err: unknown) {
+      const safeMessage = sanitizeUpstreamErrorMessage(err, 'Image generation failed.');
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      const safeStatus = status >= 400 && status < 600 ? status : 500;
+      res.status(safeStatus).json({ error: safeMessage });
+    }
+  });
+
+  // Frontend serving: Vite middleware in development, static dist in production
+  if (process.env.NODE_ENV !== 'production') {
+    process.env.DISABLE_HMR = 'true';
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+    // HMR WebSockets are disabled in this environment; serve a WebSocket-free
+    // /@vite/client module that preserves dev CSS injection and module helpers
+    // without attempting a failing WebSocket connection to port 24678.
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.type('application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(`
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    const id = el.getAttribute('data-vite-dev-id');
+    if (id) sheetsMap.set(id, el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    const id = el.getAttribute('data-vite-dev-id');
+    if (id) linkSheetsMap.set(id, el);
+  });
+}
+export function updateStyle(id, content) {
+  if (typeof document === 'undefined' || linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  if (typeof document === 'undefined') return;
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const data = {};
+  return {
+    data,
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElement : Object) {}
+`);
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build first.');
+      }
+    });
+  }
+
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Returns Fraud Agent server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
