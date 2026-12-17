@@ -96,7 +96,7 @@ export type RbacPermission =
   | 'rbac:manage_users'
   | 'admin:panel';
 
-export type AuthSource = 'server_password' | 'firebase_password' | 'firebase_google';
+export type AuthSource = 'server_password' | 'google';
 
 export interface AuthenticatedUser {
   uid: string;
@@ -161,7 +161,7 @@ export interface RbacAuditRecord {
   createdAt: string;
 }
 
-// Validation boundaries synchronized verbatim with firebase-blueprint.json
+// Validation boundaries for accounts and scopes (shared by the sign-in screens and the server)
 export const USER_ID_MIN_LEN = 3;
 export const USER_ID_MAX_LEN = 32;
 export const USER_ID_REGEX = /^[a-zA-Z0-9._-]+$/;

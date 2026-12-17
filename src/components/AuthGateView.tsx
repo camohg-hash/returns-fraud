@@ -21,11 +21,9 @@ import {
 import type { AuthenticatedUser } from '../engine/rbac';
 import {
   VerificationRequiredError,
-  auth,
-  signInWithGoogleFirebase,
-  signOutFirebase,
+  renderGoogleSignInButton,
   verifyGoogleSessionWithBackend,
-} from '../firebase';
+} from '../googleSignIn';
 import { QrCodeDisplay } from './QrCodeDisplay';
 import { TuduLogo } from './TuduLogo';
 
@@ -512,20 +510,18 @@ export function AuthGateView({
     }
   };
 
-  const handleGoogleSignIn = async () => {
-    if (googleLoading) return;
+  const googleButtonRef = useRef<HTMLDivElement | null>(null);
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  onAuthenticatedRef.current = onAuthenticated;
+
+  const handleGoogleCredential = useCallback(async (idToken: string) => {
     setError(null);
     setNotice(null);
     setGoogleLoading(true);
     try {
-      const currentFbUser = await signInWithGoogleFirebase();
-      const verified = await verifyGoogleSessionWithBackend(currentFbUser);
-      onAuthenticated(verified.user, verified.token);
+      const verified = await verifyGoogleSessionWithBackend(idToken);
+      onAuthenticatedRef.current(verified.user, verified.token);
     } catch (err) {
-      // Fail closed if backend verification fails
-      if (auth.currentUser) {
-        await signOutFirebase().catch(() => {});
-      }
       if (err instanceof VerificationRequiredError) {
         redirectToVerificationEmail({
           accountIdentifier: err.accountIdentifier,
@@ -535,14 +531,26 @@ export function AuthGateView({
         });
         return;
       }
-      const message = err instanceof Error ? err.message : 'Unable to sign in.';
-      setError(
-        message.includes('popup-closed-by-user') ? 'Sign-in cancelled.' : message
-      );
+      setError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setGoogleLoading(false);
     }
-  };
+  }, [redirectToVerificationEmail]);
+
+  const showGoogleButton = !verificationRedirect;
+  useEffect(() => {
+    const container = googleButtonRef.current;
+    if (!showGoogleButton || !container) return;
+    let cancelled = false;
+    renderGoogleSignInButton(container, (idToken) => {
+      if (!cancelled) void handleGoogleCredential(idToken);
+    }).catch((err) => {
+      if (!cancelled) setError(err instanceof Error ? err.message : 'Google sign-in is unavailable.');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showGoogleButton, handleGoogleCredential]);
 
   if (verificationRedirect) {
     const mailtoHref = buildVerificationMailtoHref({
@@ -924,14 +932,10 @@ export function AuthGateView({
 
         <div className="my-4 h-px bg-neutral-800" />
 
-        <button
-          type="button"
-          onClick={() => void handleGoogleSignIn()}
-          disabled={googleLoading}
-          className="w-full h-10 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
-        >
-          {googleLoading ? 'Verifying...' : 'Sign in with Google'}
-        </button>
+        <div className="flex flex-col items-center gap-2">
+          <div ref={googleButtonRef} className="w-full flex justify-center min-h-[44px]" />
+          {googleLoading && <p className="text-xs text-neutral-400">Verifying...</p>}
+        </div>
 
         <div className="mt-4 pt-3 border-t border-neutral-800/80 text-center">
           <a

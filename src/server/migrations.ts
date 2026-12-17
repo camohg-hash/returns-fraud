@@ -196,4 +196,13 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX workspace_items_kind_idx ON workspace_items (kind, updated_at DESC);
     `,
   },
+  {
+    id: '003_google_sign_in_source',
+    sql: `
+      -- Google sign-in no longer goes through Firebase: relabel how accounts signed in.
+      UPDATE accounts
+         SET data = jsonb_set(data, '{authSource}', '"google"')
+       WHERE data->>'authSource' IN ('firebase_google', 'firebase_password');
+    `,
+  },
 ];

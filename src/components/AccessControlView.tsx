@@ -724,11 +724,9 @@ export function AccessControlView({
               {' · '}
               Auth:{' '}
               <span className="text-neutral-200">
-                {currentUser.authSource === 'firebase_google'
-                  ? 'Firebase Google SSO'
-                  : currentUser.authSource === 'firebase_password'
-                    ? 'Firebase Password'
-                    : 'User ID & Password (scrypt)'}
+                {currentUser.authSource === 'google'
+                  ? 'Google SSO'
+                  : 'User ID & Password (scrypt)'}
               </span>
               {' · '}
               <span>
@@ -1714,7 +1712,7 @@ export function AccessControlView({
         </div>
       </section>
 
-      {/* RBAC Audit Trail + Firebase Email/Password Setup Note */}
+      {/* RBAC Audit Trail */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <section className="lg:col-span-7 bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-neutral-800 flex items-center justify-between">
