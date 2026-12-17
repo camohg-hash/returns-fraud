@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { subscribeConsoleEvents } from '../workspaceApi';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -830,17 +831,6 @@ export function QueueView({
     }
 
     setStreamStatus('connecting');
-    const source = new EventSource('/api/console/events/stream');
-
-    source.onopen = () => {
-      setStreamStatus('connected');
-      setFeedError(null);
-    };
-
-    source.onerror = () => {
-      setStreamStatus('polling_only');
-    };
-
     const handleInit = (evt: MessageEvent) => {
       try {
         const parsed = JSON.parse(evt.data) as {
@@ -873,14 +863,14 @@ export function QueueView({
       }
     };
 
-    source.addEventListener('init', handleInit as EventListener);
-    source.addEventListener('return_event:scored', handleScored as EventListener);
-
-    return () => {
-      source.removeEventListener('init', handleInit as EventListener);
-      source.removeEventListener('return_event:scored', handleScored as EventListener);
-      source.close();
-    };
+    return subscribeConsoleEvents({
+      listeners: { init: handleInit, 'return_event:scored': handleScored },
+      onOpen: () => {
+        setStreamStatus('connected');
+        setFeedError(null);
+      },
+      onError: () => setStreamStatus('polling_only'),
+    });
   }, [liveFeedEnabled, recordFreshArrivals]);
 
   const handleToggleAutoRefresh = useCallback(() => {
