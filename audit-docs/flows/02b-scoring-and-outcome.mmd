@@ -1,0 +1,14 @@
+flowchart TD
+  A["Validated return request"] --> B["Sanitise text, scan for prompt injection and hidden characters"]
+  B --> C["ReturnsFraudAgent.process runs 35 signals"]
+  C --> D["Add up points to a 0 to 100 risk score"]
+  D --> E{"Score against thresholds"}
+  E -->|"under 35"| F["approve"]
+  E -->|"35 to 64"| G["manual_review"]
+  E -->|"65 and over"| H["deny"]
+  F --> I["Pick refund gate: release, hold for warehouse QC, or block"]
+  G --> I
+  H --> I
+  I --> J["Automated mitigations and abuse alert routing"]
+  J --> K["Record in decision ledger and emit event to Event Hub"]
+  K --> L["Return decision JSON with signals, reasons, score"]

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="1185" viewBox="0 0 780 1185" font-family="Helvetica, Arial, sans-serif">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b6270"/></marker></defs>
+<rect width="780" height="1185" fill="#ffffff"/>
+<text x="40" y="38" font-size="20" font-weight="700" fill="#1f3a8a">Scoring one return, part 1: request checks</text>
+<path d="M217.3 137.0 C217.3 163.0 217.3 163.0 217.3 189.0" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M217.3 257.0 C217.3 302.4 111.0 302.4 111.0 347.9" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M217.3 257.0 C217.3 283.0 323.6 283.0 323.6 309.0" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M323.6 425.7 C323.6 478.4 205.5 478.4 205.5 531.0" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M323.6 425.7 C323.6 451.7 441.8 451.7 441.8 477.7" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M441.8 623.3 C441.8 671.7 329.8 671.7 329.8 720.1" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M441.8 623.3 C441.8 649.3 553.8 649.3 553.8 675.3" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M553.8 820.9 C553.8 846.9 487.2 846.9 487.2 872.9" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M553.8 820.9 C553.8 865.1 620.2 865.1 620.2 909.4 C620.2 953.6 553.8 953.6 553.8 997.9" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M487.2 945.9 C487.2 971.9 553.8 971.9 553.8 997.9" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M553.8 1036.9 C553.8 1067.2 448.5 1067.2 448.5 1097.4" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M553.8 1036.9 C553.8 1062.9 659.0 1062.9 659.0 1088.9" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="128.8" y="64.0" width="177.0" height="73.0" rx="4" fill="#dbe9ff" stroke="#4a7bd6" stroke-width="1.4"/>
+<text x="217.3" y="88.0" text-anchor="middle" font-size="13" fill="#1a1a1a">Returns system sends</text>
+<text x="217.3" y="105.0" text-anchor="middle" font-size="13" fill="#1a1a1a">POST</text>
+<text x="217.3" y="122.0" text-anchor="middle" font-size="13" fill="#1a1a1a">/api/v1/returns/score</text>
+<polygon points="217.3,189.0 321.1,223.0 217.3,257.0 113.6,223.0" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="217.3" y="227.5" text-anchor="middle" font-size="13" fill="#1a1a1a">Valid API key?</text>
+<rect x="40.0" y="347.9" width="142.0" height="39.0" rx="4" fill="#ffc9c9" stroke="#e06666" stroke-width="1.2"/>
+<text x="111.0" y="371.9" text-anchor="middle" font-size="13" fill="#1a1a1a">401 Unauthorized</text>
+<polygon points="323.6,309.0 421.2,367.4 323.6,425.7 226.0,367.4" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="323.6" y="354.9" text-anchor="middle" font-size="13" fill="#1a1a1a">Within rate</text>
+<text x="323.6" y="371.9" text-anchor="middle" font-size="13" fill="#1a1a1a">limit and</text>
+<text x="323.6" y="388.9" text-anchor="middle" font-size="13" fill="#1a1a1a">tenant quota?</text>
+<rect x="117.0" y="531.0" width="177.0" height="39.0" rx="4" fill="#ffc9c9" stroke="#e06666" stroke-width="1.2"/>
+<text x="205.5" y="555.0" text-anchor="middle" font-size="13" fill="#1a1a1a">429 Too many requests</text>
+<polygon points="441.8,477.7 545.5,550.5 441.8,623.3 338.0,550.5" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="441.8" y="529.5" text-anchor="middle" font-size="13" fill="#1a1a1a">Sandbox rules</text>
+<text x="441.8" y="546.5" text-anchor="middle" font-size="13" fill="#1a1a1a">pass? size,</text>
+<text x="441.8" y="563.5" text-anchor="middle" font-size="13" fill="#1a1a1a">value,</text>
+<text x="441.8" y="580.5" text-anchor="middle" font-size="13" fill="#1a1a1a">production IDs</text>
+<rect x="241.2" y="720.1" width="177.0" height="56.0" rx="4" fill="#ffc9c9" stroke="#e06666" stroke-width="1.2"/>
+<text x="329.8" y="744.1" text-anchor="middle" font-size="13" fill="#1a1a1a">Blocked and logged as</text>
+<text x="329.8" y="761.1" text-anchor="middle" font-size="13" fill="#1a1a1a">sandbox violation</text>
+<polygon points="553.8,675.3 645.2,748.1 553.8,820.9 462.2,748.1" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="553.8" y="727.1" text-anchor="middle" font-size="13" fill="#1a1a1a">Canonical</text>
+<text x="553.8" y="744.1" text-anchor="middle" font-size="13" fill="#1a1a1a">request or</text>
+<text x="553.8" y="761.1" text-anchor="middle" font-size="13" fill="#1a1a1a">payload plus</text>
+<text x="553.8" y="778.1" text-anchor="middle" font-size="13" fill="#1a1a1a">mapping?</text>
+<rect x="402.2" y="872.9" width="170.0" height="73.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="487.2" y="896.9" text-anchor="middle" font-size="13" fill="#1a1a1a">normalizeRmsPayload</text>
+<text x="487.2" y="913.9" text-anchor="middle" font-size="13" fill="#1a1a1a">converts to standard</text>
+<text x="487.2" y="930.9" text-anchor="middle" font-size="13" fill="#1a1a1a">format</text>
+<rect x="454.8" y="997.9" width="198.0" height="39.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="553.8" y="1021.9" text-anchor="middle" font-size="13" fill="#1a1a1a">Validate required fields</text>
+<rect x="363.5" y="1097.4" width="170.0" height="39.0" rx="4" fill="#ffc9c9" stroke="#e06666" stroke-width="1.2"/>
+<text x="448.5" y="1121.4" text-anchor="middle" font-size="13" fill="#1a1a1a">400 Validation error</text>
+<rect x="577.5" y="1088.9" width="163.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="659.0" y="1112.9" text-anchor="middle" font-size="13" fill="#1a1a1a">Go to scoring, next</text>
+<text x="659.0" y="1129.9" text-anchor="middle" font-size="13" fill="#1a1a1a">diagram</text>
+<text x="139.5" y="317.7" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">No</text>
+<text x="295.1" y="293.5" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes</text>
+<text x="237.2" y="495.4" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">No</text>
+<text x="410.1" y="462.2" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes</text>
+<text x="359.8" y="687.7" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">No</text>
+<text x="523.7" y="659.8" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes</text>
+<text x="505.1" y="857.4" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Mapped RMS payload</text>
+<text x="602.4" y="880.1" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Canonical</text>
+<text x="476.7" y="1078.7" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Invalid</text>
+<text x="630.8" y="1073.4" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Valid</text>
+</svg>

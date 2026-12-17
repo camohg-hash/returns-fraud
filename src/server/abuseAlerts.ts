@@ -1,3 +1,4 @@
+import { registerCollection, registerValue } from './db.ts';
 import crypto from 'node:crypto';
 import {
   DEFAULT_ABUSE_ALERT_ROUTING,
@@ -379,4 +380,25 @@ export async function routeAbuseAlerts(params: {
   }
 
   return created;
+}
+
+// DATABASE PERSISTENCE (routed alerts and the routing settings). See db.ts.
+export function registerAbuseAlertPersistence(): void {
+  registerCollection<RoutedAbuseAlertRecord>({
+    table: 'routed_alerts',
+    id: (a) => a.alert_id,
+    read: () => routedAlerts,
+    hydrate: (rows) => {
+      routedAlerts.length = 0;
+      routedAlerts.push(...rows.slice(0, MAX_ROUTED_ALERTS));
+    },
+    loadLimit: MAX_ROUTED_ALERTS,
+  });
+  registerValue<AbuseAlertRoutingConfig>({
+    key: 'abuse_alert_routing',
+    read: () => routingConfig,
+    hydrate: (v) => {
+      routingConfig = cloneAbuseAlertRoutingConfig(v);
+    },
+  });
 }

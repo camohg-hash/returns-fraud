@@ -1,3 +1,5 @@
+import { registerCollection, registerValue } from './db.ts';
+
 export interface SandboxRulesConfig {
   enforced: boolean;
   allowPolicyMutationsInSandbox: boolean;
@@ -339,4 +341,34 @@ export function resetSandboxRulesForTests(): void {
   violationLog.length = 0;
   totalViolationsBlocked = 0;
   violationSeq = 0;
+}
+
+// DATABASE PERSISTENCE (sandbox limits and the log of blocked requests). See db.ts.
+export function registerSandboxPersistence(): void {
+  registerValue<SandboxRulesConfig>({
+    key: 'sandbox_rules',
+    read: () => activeSandboxRules,
+    hydrate: (v) => {
+      activeSandboxRules = { ...DEFAULT_SANDBOX_RULES, ...v };
+    },
+  });
+  registerValue<{ total: number; seq: number }>({
+    key: 'sandbox_counters',
+    read: () => ({ total: totalViolationsBlocked, seq: violationSeq }),
+    hydrate: (v) => {
+      totalViolationsBlocked = v.total;
+      violationSeq = v.seq;
+    },
+  });
+  registerCollection<SandboxViolationRecord>({
+    table: 'sandbox_violations',
+    id: (v) => v.id,
+    immutable: true,
+    read: () => violationLog,
+    hydrate: (rows) => {
+      violationLog.length = 0;
+      violationLog.push(...rows.slice(0, 100));
+    },
+    loadLimit: 100,
+  });
 }

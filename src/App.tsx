@@ -28,7 +28,12 @@ import {
   type ReturnRequestNote,
   type RuleConfig,
 } from './engine/models';
-import { EXTENDED_SAMPLE_RETURNS, PROMPT_SAMPLE_RETURNS } from './engine/sampleData';
+import {
+  BLANK_RETURN_REQUEST,
+  DEMO_DATA_ENABLED,
+  EXTENDED_SAMPLE_RETURNS,
+  PROMPT_SAMPLE_RETURNS,
+} from './engine/sampleData';
 import {
   canAccessWorkspaceView,
   getAllowedWorkspaceViews,
@@ -53,9 +58,6 @@ import {
 import {
   VerificationRequiredError,
   auth,
-  createFirestoreReturnNote,
-  listFirestoreReturnNotes,
-  loadOrProvisionFirebaseUserProfile,
   resolveGoogleRedirectResult,
   signOutFirebase,
   verifyGoogleSessionWithBackend,
@@ -80,9 +82,17 @@ import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import { TuduLogo } from './components/TuduLogo';
 import { MfaGateView } from './components/MfaGateView';
 import {
+  hydrateInteractionEvents,
+  resetInteractionEvents,
   setActiveAnalyticsActor,
   useInteractionAnalytics,
 } from './hooks/useInteractionAnalytics';
+import {
+  deleteWorkspaceMany,
+  listWorkspace,
+  putWorkspaceBulk,
+  setWorkspaceAuthToken,
+} from './workspaceApi';
 
 interface NavItem {
   id: WorkspaceViewId;
@@ -201,6 +211,8 @@ function WorkspaceApp({
   onOpenQrCodeApproval,
   onSignOut,
 }: WorkspaceAppProps) {
+  // Give the data layer the sign-in token during render, so child screens can load their saved data.
+  setWorkspaceAuthToken(authToken);
   const [activeView, setActiveView] = useState<WorkspaceViewId>('queue');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -217,30 +229,137 @@ function WorkspaceApp({
     setActiveAnalyticsActor(authUser);
   }, [authUser]);
 
+  useEffect(() => {
+    if (!authToken) return;
+    void hydrateInteractionEvents();
+    return () => resetInteractionEvents();
+  }, [authToken]);
+
   const [config, setConfig] = useState<RuleConfig>(() => cloneRuleConfig(DEFAULT_RULE_CONFIG));
-  const [requests, setRequests] = useState<ReturnRequest[]>(() => [...EXTENDED_SAMPLE_RETURNS]);
+  // The queue starts with the built-in demo returns, or empty when VITE_DEMO_DATA=false.
+  const startingReturns = DEMO_DATA_ENABLED ? EXTENDED_SAMPLE_RETURNS : [];
+  const [requests, setRequests] = useState<ReturnRequest[]>(() => [...startingReturns]);
   const [isPromptOnly, setIsPromptOnly] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(
-    () => EXTENDED_SAMPLE_RETURNS[0]?.request_id ?? null
+    () => startingReturns[0]?.request_id ?? null
   );
   const [evaluatorRequest, setEvaluatorRequest] = useState<ReturnRequest>(
-    () => EXTENDED_SAMPLE_RETURNS[0]
+    () => startingReturns[0] ?? BLANK_RETURN_REQUEST
   );
 
   const [manualOverrides, setManualOverrides] = useState<Record<string, 'approve' | 'deny'>>({});
   const [flagOverrides, setFlagOverrides] = useState<Record<string, boolean>>({});
   const [notes, setNotes] = useState<ReturnRequestNote[]>([]);
 
-  const [tenants, setTenants] = useState<MerchantTenant[]>(() => buildDefaultClientMerchants());
+  const queueAdmin = isPlatformAdmin(authUser);
+  // The review queue (returns added, manual decisions, flags) is saved on the server in PostgreSQL.
+  const [queueLoaded, setQueueLoaded] = useState(false);
+  const savedQueue = useRef<{
+    returns: Record<string, string>;
+    overrides: Record<string, string>;
+    flags: Record<string, string>;
+  }>({ returns: {}, overrides: {}, flags: {} });
+  const returnAddedAt = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!authToken || !queueAdmin) return;
+    let cancelled = false;
+    void Promise.all([
+      listWorkspace<{ request: ReturnRequest; addedAt: number }>('queue_return'),
+      listWorkspace<{ action: 'approve' | 'deny' }>('queue_override'),
+      listWorkspace<{ flagged: boolean }>('queue_flag'),
+    ]).then(([returns, overrides, flags]) => {
+      if (cancelled) return;
+      const saved = { returns: {} as Record<string, string>, overrides: {} as Record<string, string>, flags: {} as Record<string, string> };
+      const loadedReturns = returns
+        .filter((r) => r.data?.request && typeof r.data.request.request_id === 'string')
+        .sort((a, b) => (b.data.addedAt ?? 0) - (a.data.addedAt ?? 0));
+      for (const r of loadedReturns) {
+        saved.returns[r.id] = JSON.stringify(r.data);
+        returnAddedAt.current[r.id] = r.data.addedAt ?? 0;
+      }
+      const loadedOverrides: Record<string, 'approve' | 'deny'> = {};
+      for (const o of overrides) {
+        if (o.data?.action === 'approve' || o.data?.action === 'deny') {
+          loadedOverrides[o.id] = o.data.action;
+          saved.overrides[o.id] = JSON.stringify(o.data);
+        }
+      }
+      const loadedFlags: Record<string, boolean> = {};
+      for (const f of flags) {
+        if (typeof f.data?.flagged === 'boolean') {
+          loadedFlags[f.id] = f.data.flagged;
+          saved.flags[f.id] = JSON.stringify(f.data);
+        }
+      }
+      savedQueue.current = saved;
+      if (loadedReturns.length > 0) {
+        setRequests(loadedReturns.map((r) => r.data.request));
+        setSelectedId(loadedReturns[0].data.request.request_id);
+      }
+      setManualOverrides(loadedOverrides);
+      setFlagOverrides(loadedFlags);
+      setQueueLoaded(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, queueAdmin]);
+
+  useEffect(() => {
+    if (!queueLoaded || !queueAdmin) return;
+    const now = Date.now();
+    const present = new Set<string>();
+    const returnItems: Array<{ id: string; data: object }> = [];
+    requests.forEach((req, index) => {
+      const id = req.request_id;
+      present.add(id);
+      if (returnAddedAt.current[id] === undefined) returnAddedAt.current[id] = now - index;
+      const data = { request: req, addedAt: returnAddedAt.current[id] };
+      if (savedQueue.current.returns[id] !== JSON.stringify(data)) returnItems.push({ id, data });
+    });
+    const goneReturns = Object.keys(savedQueue.current.returns).filter((id) => !present.has(id));
+    const overrideItems = Object.entries(manualOverrides)
+      .map(([id, action]) => ({ id, data: { action } }))
+      .filter((i) => savedQueue.current.overrides[i.id] !== JSON.stringify(i.data));
+    const goneOverrides = Object.keys(savedQueue.current.overrides).filter((id) => !(id in manualOverrides));
+    const flagItems = Object.entries(flagOverrides)
+      .map(([id, flagged]) => ({ id, data: { flagged } }))
+      .filter((i) => savedQueue.current.flags[i.id] !== JSON.stringify(i.data));
+    const goneFlags = Object.keys(savedQueue.current.flags).filter((id) => !(id in flagOverrides));
+
+    const sync = async (
+      kind: 'queue_return' | 'queue_override' | 'queue_flag',
+      key: 'returns' | 'overrides' | 'flags',
+      items: Array<{ id: string; data: object }>,
+      gone: string[]
+    ) => {
+      if (items.length > 0) {
+        const res = await putWorkspaceBulk(kind, items);
+        if (res.ok) for (const i of items) savedQueue.current[key][i.id] = JSON.stringify(i.data);
+      }
+      if (gone.length > 0 && (await deleteWorkspaceMany(kind, gone))) {
+        for (const id of gone) delete savedQueue.current[key][id];
+      }
+    };
+    void sync('queue_return', 'returns', returnItems, goneReturns);
+    void sync('queue_override', 'overrides', overrideItems, goneOverrides);
+    void sync('queue_flag', 'flags', flagItems, goneFlags);
+  }, [queueLoaded, queueAdmin, requests, manualOverrides, flagOverrides]);
+
+  // VITE_DEMO_DATA=false starts with no demo shops.
+  const [tenants, setTenants] = useState<MerchantTenant[]>(() =>
+    DEMO_DATA_ENABLED ? buildDefaultClientMerchants() : []
+  );
   const [fleet, setFleet] = useState<FleetScaleSummary>(() =>
-    computeFleetSummary(buildDefaultClientMerchants())
+    computeFleetSummary(DEMO_DATA_ENABLED ? buildDefaultClientMerchants() : [])
   );
   const [activeMerchantId, setActiveMerchantId] = useState<string>('all');
 
   const [workspaceLogs, setWorkspaceLogs] = useState<AuditLogEntry[]>(() => {
     const initialConfig = cloneRuleConfig(DEFAULT_RULE_CONFIG);
     const agent = new ReturnsFraudAgent(initialConfig);
-    const initialRows = EXTENDED_SAMPLE_RETURNS.map((request) => ({
+    const initialRows = startingReturns.map((request) => ({
       request,
       decision: agent.process(request),
     }));
@@ -379,45 +498,28 @@ function WorkspaceApp({
     void refreshTenantsFromServer();
   }, [refreshTenantsFromServer]);
 
-  // Load collaborative notes from backend and Firestore
+  // Load collaborative notes from the server (PostgreSQL)
   useEffect(() => {
     let cancelled = false;
     const loadNotes = async () => {
-      const merged = new Map<string, ReturnRequestNote>();
       try {
-        const res = await fetch('/api/notes');
-        if (res.ok) {
-          const data = (await res.json()) as { ok?: boolean; notes?: ReturnRequestNote[] };
-          if (data.ok && Array.isArray(data.notes)) {
-            for (const note of data.notes) {
-              merged.set(note.noteId, note);
-            }
-          }
+        const res = await fetch('/api/notes', {
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { ok?: boolean; notes?: ReturnRequestNote[] };
+        if (!cancelled && data.ok && Array.isArray(data.notes)) {
+          setNotes([...data.notes].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
         }
       } catch {
         // Ignore network errors
-      }
-      if (authUser.authSource !== 'server_password') {
-        try {
-          const fsNotes = await listFirestoreReturnNotes(authUser);
-          for (const note of fsNotes) {
-            merged.set(note.noteId, note);
-          }
-        } catch {
-          // Ignore Firestore permission errors on read-only accounts
-        }
-      }
-      if (!cancelled) {
-        setNotes(
-          Array.from(merged.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        );
       }
     };
     void loadNotes();
     return () => {
       cancelled = true;
     };
-  }, [authUser]);
+  }, [authUser, authToken]);
 
   const activeMerchant = useMemo(
     () =>
@@ -778,11 +880,11 @@ function WorkspaceApp({
       showFeedback('Read-only mode: Only the Platform Administrator can reset queue datasets.');
       return;
     }
-    setRequests([...EXTENDED_SAMPLE_RETURNS]);
+    setRequests([...startingReturns]);
     setIsPromptOnly(false);
     setManualOverrides({});
     setFlagOverrides({});
-    setSelectedId(EXTENDED_SAMPLE_RETURNS[0]?.request_id ?? null);
+    setSelectedId(startingReturns[0]?.request_id ?? null);
   }, [isAdmin, showFeedback]);
 
   const handleImportBatchToQueue = useCallback(
@@ -825,24 +927,6 @@ function WorkspaceApp({
           ok: false,
           error: 'Read-only mode: Only the Platform Administrator can add notes.',
         };
-      }
-
-      if (authUser.authSource !== 'server_password') {
-        try {
-          const created = await createFirestoreReturnNote({
-            actor: authUser,
-            requestId: params.requestId,
-            content: params.content,
-            category: params.category,
-          });
-          setNotes((prev) => [created, ...prev]);
-          return { ok: true, note: created };
-        } catch (err) {
-          return {
-            ok: false,
-            error: err instanceof Error ? err.message : 'Failed to save note to Firestore.',
-          };
-        }
       }
 
       try {
@@ -1361,7 +1445,8 @@ function WorkspaceApp({
   );
 }
 
-const PENDING_QR_STORAGE_KEY = 'tudu_pending_qr_auth';
+// Held in memory only (nothing is stored in the browser).
+let pendingQrMemory: PendingQrAuthRequest | null = null;
 
 function readPendingQrRequestFromUrl(): PendingQrAuthRequest | null {
   if (typeof window === 'undefined') return null;
@@ -1371,25 +1456,10 @@ function readPendingQrRequestFromUrl(): PendingQrAuthRequest | null {
     const confirmCode = (params.get('qr_code') ?? '').trim().toUpperCase();
     if (/^[a-zA-Z0-9_-]{12,64}$/.test(sessionId) && /^[A-Z0-9]{6}$/.test(confirmCode)) {
       const parsed = { sessionId, confirmCode };
-      try {
-        window.sessionStorage.setItem(PENDING_QR_STORAGE_KEY, JSON.stringify(parsed));
-      } catch {
-        // Ignore storage errors
-      }
+      pendingQrMemory = parsed;
       return parsed;
     }
-    const stored = window.sessionStorage.getItem(PENDING_QR_STORAGE_KEY);
-    if (stored) {
-      const parsed = JSON.parse(stored) as { sessionId?: unknown; confirmCode?: unknown };
-      if (
-        typeof parsed.sessionId === 'string' &&
-        typeof parsed.confirmCode === 'string' &&
-        /^[a-zA-Z0-9_-]{12,64}$/.test(parsed.sessionId) &&
-        /^[A-Z0-9]{6}$/.test(parsed.confirmCode)
-      ) {
-        return { sessionId: parsed.sessionId, confirmCode: parsed.confirmCode };
-      }
-    }
+    if (pendingQrMemory) return pendingQrMemory;
   } catch {
     // Ignore malformed query string or storage errors
   }
@@ -1398,11 +1468,7 @@ function readPendingQrRequestFromUrl(): PendingQrAuthRequest | null {
 
 function clearQrParamsFromUrl(): void {
   if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.removeItem(PENDING_QR_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
+  pendingQrMemory = null;
   try {
     const url = new URL(window.location.href);
     if (url.searchParams.has('qr_auth') || url.searchParams.has('qr_code')) {
@@ -1460,10 +1526,7 @@ function AuthGatedApp() {
         setAuthReady(true);
         return;
       }
-      void loadOrProvisionFirebaseUserProfile(fbUser, {
-        authProvider: 'google',
-      })
-        .then((profile) => verifyGoogleSessionWithBackend(fbUser, profile))
+      void verifyGoogleSessionWithBackend(fbUser)
         .then(({ user: verifiedUser, token: backendToken }) => {
           setInitialVerificationRedirect(null);
           setAuthUser((prev) =>
@@ -1844,7 +1907,11 @@ function AuthGatedApp() {
   );
 
   // Signing in with Google + passing backend & MFA verification grants full access to the platform
-  if (authUser.authSource === 'firebase_google' && authUser.backendVerified === true) {
+  // AUDIT TEST CHANGE (AUTH-09): original only admitted Google sign-ins; verified password accounts are admitted too.
+  if (
+    (authUser.authSource === 'firebase_google' || authUser.authSource === 'server_password') &&
+    authUser.backendVerified === true
+  ) {
     return (
       <>
         <WorkspaceApp

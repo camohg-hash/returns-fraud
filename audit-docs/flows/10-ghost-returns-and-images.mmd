@@ -1,0 +1,12 @@
+flowchart TD
+  A["Processed returns and warehouse stock updates"] --> B["reconcileGhostReturns compares both lists"]
+  B --> C{"Refund issued but item never restocked?"}
+  C -->|"No"| D["Return matches, no finding"]
+  C -->|"Yes"| E["Finding with bypass type and severity"]
+  E --> F["Ghost Return Monitor lists it"]
+  F --> G["Analyst can push the finding to the Review Queue"]
+  H["Evidence Studio: analyst types an image prompt"] --> I["Prompt-injection scan and hardened prompt built"]
+  I --> J{"Gemini key set?"}
+  J -->|"No"| X["503 not configured"]
+  J -->|"Yes"| K["Gemini creates or edits the image"]
+  K --> L["Output sanitised and returned as a safe data URL"]

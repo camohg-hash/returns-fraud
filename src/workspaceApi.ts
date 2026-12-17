@@ -1,0 +1,118 @@
+/**
+ * Client for /api/workspace/:kind. Everything the screens used to save in the browser
+ * (rule templates, email report templates and send log, case reviews, queue overrides
+ * and flags, returns added to the queue, usage analytics) is saved on the server in
+ * PostgreSQL. The browser keeps nothing: the sign-in token is held in memory only.
+ */
+export type WorkspaceKind =
+  | 'policy_template'
+  | 'email_report_template'
+  | 'email_dispatch_log'
+  | 'case_review'
+  | 'queue_override'
+  | 'queue_flag'
+  | 'queue_return'
+  | 'analytics_event';
+
+export interface WorkspaceRecord<T = unknown> {
+  id: string;
+  data: T;
+  ownerUserId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+let sessionToken: string | null = null;
+
+/** Called by the app whenever the signed-in session changes. */
+export function setWorkspaceAuthToken(token: string | null): void {
+  sessionToken = token;
+}
+
+function headers(json = false): Record<string, string> {
+  return {
+    'X-Requested-With': 'ReturnsFraudConsole',
+    ...(json ? { 'Content-Type': 'application/json' } : {}),
+    ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+  };
+}
+
+async function readJson<T>(res: Response): Promise<T & { ok?: boolean; error?: string }> {
+  return (await res.json().catch(() => ({}))) as T & { ok?: boolean; error?: string };
+}
+
+export async function listWorkspace<T>(kind: WorkspaceKind): Promise<Array<WorkspaceRecord<T>>> {
+  if (!sessionToken) return [];
+  try {
+    const res = await fetch(`/api/workspace/${kind}`, { headers: headers() });
+    const body = await readJson<{ items?: Array<WorkspaceRecord<T>> }>(res);
+    return res.ok && body.ok && Array.isArray(body.items) ? body.items : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function putWorkspace(
+  kind: WorkspaceKind,
+  id: string,
+  data: object
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`/api/workspace/${kind}/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: headers(true),
+      body: JSON.stringify({ data }),
+    });
+    const body = await readJson<unknown>(res);
+    return res.ok && body.ok ? { ok: true } : { ok: false, error: body.error ?? 'Could not save.' };
+  } catch {
+    return { ok: false, error: 'Could not reach the server.' };
+  }
+}
+
+export async function putWorkspaceBulk(
+  kind: WorkspaceKind,
+  items: Array<{ id: string; data: object }>
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (items.length === 0) return { ok: true };
+  try {
+    for (let i = 0; i < items.length; i += 500) {
+      const res = await fetch(`/api/workspace/${kind}/bulk`, {
+        method: 'POST',
+        headers: headers(true),
+        body: JSON.stringify({ items: items.slice(i, i + 500) }),
+      });
+      const body = await readJson<unknown>(res);
+      if (!res.ok || !body.ok) return { ok: false, error: body.error ?? 'Could not save.' };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Could not reach the server.' };
+  }
+}
+
+export async function deleteWorkspace(kind: WorkspaceKind, id: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/workspace/${kind}/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: headers(),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Remove the listed items, or every item of this type when `ids` is omitted. */
+export async function deleteWorkspaceMany(kind: WorkspaceKind, ids?: string[]): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/workspace/${kind}`, {
+      method: 'DELETE',
+      headers: headers(true),
+      body: ids ? JSON.stringify({ ids }) : undefined,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

@@ -1,0 +1,362 @@
+Returns Fraud Agent: Audit Findings and Fix Estimate (by module)											
+Module	Issue	Explanation	Fix type	Est Hours	Est Days	Status	Severity	Audit result	Related to	Scope	Module group
+MODULE 1: SIGN-IN AND ACCOUNTS											
+Sign-in	AUTH-02: The admin verification code can be guessed without limit	"• There is one shared secret code that lets anyone create a staff account (Fraud Analyst, Store Manager or Support Agent) without approval. The app limits wrong guesses per user ID, but a new user ID can be typed with each guess, so the limit never triggers. We made 40 wrong guesses in a row and were never blocked.
+• To do:
+   – Remove the shared admin code; staff are invited by the admin with a one-time invitation
+   – Stop approving a user at sign-in with the code
+   – Limit attempts per code, not per user ID, and alert on repeated wrong codes"	Need to be changed	6	=ROUND(E4/8,1)	Open	High	Confirmed	Admin, Authentication & codes	Core	Sign-in and accounts
+Sign-in	AUTH-03: No account lockout after many wrong passwords	"• After 30 wrong passwords the app pauses that account for one minute, then allows 30 more. The account is never locked and nobody is alerted. That allows about 43,000 password guesses a day against one account.
+• To do:
+   – Lock the account after a set number of wrong passwords, with a timed unlock
+   – Count attempts per IP address as well as per account
+   – Alert the admin on repeated lockouts"	Need to be edited	4	=ROUND(E5/8,1)	Open	Medium	Confirmed	Authentication & codes, Users	Core	Sign-in and accounts
+Sign-in	"AUTH-04: No ""forgot password"" or password reset"	"• There is no ""Forgot password"" link, and the admin has no way to reset a staff member's password.
+• To do:
+   – Add a 'Forgot password' link and an admin 'Reset password' action
+   – Send a one-time reset link by email that expires
+   – Store an email address on every account
+   – Choose and set up an email service (Postmark recommended; Resend or SendGrid as options)
+   – Add tests"	Need to be built from scratch	16	=ROUND(E6/8,1)	Open	Medium	Found in code	Authentication & codes, Emails, Users	Core	Sign-in and accounts
+Sign-in	AUTH-05: The User ID field rejects email addresses	"• The User ID field only accepts letters, numbers, dots, underscores and hyphens. Browsers often fill in an email automatically, and the admin and Google accounts are emails, so people naturally type one and get an error.
+• To do:
+   – Accept an email address in the User ID field, or sign in with email
+   – Show which characters are allowed in a clear message"	Need to be edited	2	=ROUND(E7/8,1)	Open	Low	Confirmed	Users, Emails	Core	Sign-in and accounts
+Sign-in	AUTH-06: New users get no status, and the admin gets no alert	"• After registering, a new user sees ""Verification Required"" and a button that opens an email to the admin. The admin can approve users in Admin Panel > Access & Security, but is never notified that someone is waiting, and the user never sees progress.
+• To do:
+   – Give new accounts a visible 'pending' status
+   – Notify the admin when someone registers (in the app, and by email once sending exists)
+   – Show the user their approval progress"	Need to be edited	4	=ROUND(E8/8,1)	Open	Low	Found in code	Users, Admin, Emails	Core	Sign-in and accounts
+Sign-in	AUTH-07: Weak password rules, and the authenticator secret is stored as plain text	"• Passwords only need 8 to 128 characters: no mixed-character rule and no check against common passwords. The authenticator secret is kept as plain text, so it would also be saved unencrypted in a database.
+• To do:
+   – Require at least 12 characters and check new passwords against a list of common and leaked passwords
+   – Encrypt the authenticator secret before saving it, with a key kept in Google Secret Manager
+   – Raise the hashing cost, and re-hash passwords at sign-in when the settings change
+   – Always use https, with the standard security headers"	Need to be edited	6	=ROUND(E9/8,1)	Open	Medium	Found in code	Authentication & codes, Users	Core	Sign-in and accounts
+Sign-in	AUTH-08: Admin-created accounts: the admin chooses the password, there is no invitation and no forced change	"• The admin can create an account of any role from Access & Security > Add Account and it is verified at once. But the admin chooses the password, there is no invitation, no forced password change, and no email is stored on the account.
+• To do:
+   – Admin enters an email and a role; the system sends a one-time invitation
+   – The user sets their own password; the admin never sees it
+   – Force a password change on first sign-in
+   – Store an email on every account (see AUTH-04)"	Need to be changed	8	=ROUND(E10/8,1)	Open	Low	Found in code	Admin, Users, Emails	Core	Sign-in and accounts
+Sign-in	"AUTH-09: Verified password accounts are shown ""Verification Required"" and can never enter the app"	"• An account that signs in with a User ID and password can be created, approved by the admin, and marked verified and active, and it still cannot get into the app.
+• To do:
+   – Let any account into the workspace when the server says it is verified and active, whatever the sign-in source
+   – Show Verification Required only when the account is really still pending, and make the screen say so (""Your account is waiting for admin approval"")
+   – Replace the mail button with a clear message and the admin's contact, or an in-app ""request approval"" that notifies the admin (see AUTH-06)
+   – Add a test that signs in with each role by password and checks that the workspace opens"	Need to be edited	4	=ROUND(E11/8,1)	Open	Critical	Confirmed	Authentication & codes, Merchant users	Core	Sign-in and accounts
+MODULE 2: ROLES AND ACCESS CONTROL											
+Roles	ROLE-01: Fraud Analysts, Store Managers and Support Agents cannot do any work	"• The role descriptions say Fraud Analysts and Store Managers can override decisions, add notes, create shops and their keys, run batches and edit rules. In practice the server refuses all of these for everyone except the single Platform Administrator.
+• To do:
+   – Let the server and the screens use each role's permissions instead of 'admin only' checks
+   – Test each role: override, flag, add note, create shop, run batch, edit rules
+   – Keep admin-only only where the client wants it"	Need to be changed	12	=ROUND(E13/8,1)	Open	Critical	Confirmed	Users, Roles	Core	Roles and access control
+Roles	ROLE-02: Every signed-in user can see all users and their emails	"• Any signed-in account, including the most basic Merchant User, can download the full list of users with their user IDs, roles and email addresses.
+• To do:
+   – Only the admin sees the full user list
+   – Other roles see only their own profile
+   – Hide email addresses unless needed"	Need to be edited	3	=ROUND(E14/8,1)	Open	High	Confirmed	Users, Roles	Core	Roles and access control
+Roles	ROLE-03: Two separate user lists that can disagree	"• Users and roles are kept in two places: the server's memory, and Firebase (Firestore). The Access Control screen reads from both. A role change saved in one place is not copied to the other, and the server copy is wiped on restart.
+• To do:
+   – Keep users and roles in one place (the database from DATA-01)
+   – Remove the second copy, or fill it from the first"	Need to be changed	6	=ROUND(E15/8,1)	Open	Medium	Found in code	Users, Data storage	Core	Roles and access control
+Roles	ROLE-04: No read-only Auditor role, and the audit history can be cleared	"• The client's brief asks for administrator, investigator, auditor and analyst roles, but there is no read-only Auditor. The audit history can be cleared from the Audit Logs screen. Today only the admin sees that button.
+• To do:
+   – Add a read-only Auditor role that sees audit logs and reports only
+   – Stop the audit history from being cleared, or require approval and record it"	Need to be built from scratch	6	=ROUND(E16/8,1)	Open	Medium	Found in code	Admin, Roles	Core	Roles and access control
+Roles	ROLE-05: A merchant user is not linked to any shop, so may see every shop	"• A merchant user is not linked to any shop. Sign-up saves an empty store ID, the admin cannot assign a shop afterwards, and the server guesses the shop by matching text. If nothing matches, the user sees all shops (confirmed on screen).
+• To do:
+   – The admin creates the shop first. The shop gets a unique shop ID
+   – When approving a merchant user, the admin picks the shop from a dropdown, and the shop ID is saved on the user's account in the database
+   – Every screen and API call filters by that shop ID on the server, not only on the screen, so a merchant user can only read and change their own shop's data
+   – A merchant user with no shop assigned sees nothing, and is told to contact the admin. This is the safe default
+   – Optionally, the admin sends an invitation link tied to one shop. A person who signs up through the link is attached to that shop automatically
+   – Add a test that signs in as a user of Shop A and confirms Shop B's returns and settings are never returned"	Need to be changed	16	=ROUND(E17/8,1)	Open	High	Confirmed	Merchant users, Shops	Core	Roles and access control
+Roles	ROLE-06: The store ID on an account is never checked, so anyone can claim any shop	"• When an account is created (by sign-up or by the admin), the Store ID field is saved exactly as typed. The server only checks the text format. It does not check that the shop exists, and it does not check that the person is allowed to belong to it.
+• To do:
+   – Replace the free-text Store ID with a dropdown of existing shops. The server saves the shop's real ID (merchantId) on the account
+   – The server rejects any Store ID that is not an existing shop, and rejects an empty one for merchant users
+   – Only an admin can set or change the link. A self-signed-up user stays ""no shop assigned"" until the admin picks one
+   – Remove the name, domain and ""contains the slug"" guessing from the shop list. Filter by the saved shop ID only
+   – Add a test: a user with a made-up or someone else's Store ID gets an error or an empty list"	Need to be edited	6	=ROUND(E18/8,1)	Open	High	Found in code	Merchant users, Shops, Roles	Core	Roles and access control
+Roles	ROLE-07: The permission matrix is display only and cannot be edited for any role	"• Access & Security > RBAC Permission Matrix shows a table of which role may do what, but it has no checkboxes, toggles or save button. What each role can do is a fixed list written in the program code (src/engine/rbac.ts), and the server simply checks whether a role's list contains the permission.
+• To do:
+   – Keep the 5 roles as the defaults
+   – Store each role's permission list in the database. Let the admin edit it in the matrix with checkboxes and a save button
+   – Record every change (who, when, old and new value) in the audit log
+   – Lock a few permissions so they cannot be removed by mistake, for example the admin's own right to approve users
+   – Optionally allow custom roles such as a read-only Auditor
+   – Add a test that a changed permission takes effect on the next request, and that a role without it gets a 403"	Need to be built from scratch	16	=ROUND(E19/8,1)	Open	Medium	Found in code	Admin, Roles	Core	Roles and access control
+MODULE 3: SERVER AND API SECURITY											
+Security	API-01: Anyone can read all return decisions without signing in	"• The ""API console"" feature passes requests to the server using the client's own master API key. For anything that only reads data, it does not check whether the person is signed in.
+• To do:
+   – Require a signed-in session for the API console, even for reads
+   – Use the caller's own permissions, not the master key"	Need to be edited	3	=ROUND(E21/8,1)	Open	Critical	Confirmed	API keys & security	Core	Server and API security
+Security	API-02: Anyone can add returns to the Review Queue without signing in	"• Through the same API console, anyone can submit returns for scoring without signing in. They are saved and appear in the Review Queue.
+• To do:
+   – Require sign-in and permission before the console can submit returns
+   – Keep console test returns separate from real shop data"	Need to be edited	3	=ROUND(E22/8,1)	Open	High	Confirmed	API keys & security, Review Queue	Core	Server and API security
+Security	API-03: The rate limit can be skipped by faking one header	"• The server limits each caller to about 150 requests a minute, to stop overload and abuse. It identifies the caller by a label the caller writes itself (the ""X-Forwarded-For"" header). Change the label on each request and the limit never applies.
+• To do:
+   – Identify callers by the real connection address, not a header the caller writes
+   – Trust a proxy header only from a known proxy
+   – Add a limit per API key as well"	Need to be edited	2	=ROUND(E23/8,1)	Open	High	Confirmed	API keys & security	Core	Server and API security
+Security	API-04: The main API key can change the fraud rules and delete history, and nothing records it	"• The master API key is meant for shop systems to send returns. With that key alone, no admin sign-in and no 6-digit code, anyone can change the fraud thresholds for everyone, delete the whole decision history and delete the event history. None of these actions is recorded.
+• To do:
+   – Limit the master key to scoring only
+   – Require admin sign-in and the 6-digit code for rule changes and deletes
+   – Record every rule change and delete in the audit log"	Need to be changed	4	=ROUND(E24/8,1)	Open	High	Confirmed	API keys & security, Admin	Core	Server and API security
+Security	API-05: A shop's own key can see and change other shops' data	"• Each shop gets its own secret key (starting ""rfa_live_""). The code skips all safety checks for these keys and does not limit them to their own shop's data. With one shop's key you can read every shop's decisions, change the fraud rules for all shops, and delete shared history.
+• To do:
+   – Tie each shop key to its own shop on the server
+   – Refuse reads, rule changes and deletes outside that shop
+   – Apply the normal safety checks to shop keys too"	Need to be changed	6	=ROUND(E25/8,1)	Open	High	Found in code	Shops, API keys & security	Core	Server and API security
+Security	API-06: Missing browser security headers	"• The server does not send the standard security instructions to the browser. For example, nothing stops another website from showing this app inside a hidden frame. It also announces the software it runs on (""Express"").
+• To do:
+   – Add standard security headers (frame protection, content type, HTTPS, referrer policy)
+   – Hide the 'Express' banner"	Need to be edited	2	=ROUND(E26/8,1)	Open	Low	Confirmed	API keys & security	Core	Server and API security
+Security	API-07: The development server is open to the whole network	"• When the app runs on a laptop, it accepts connections from any device on the same Wi-Fi, not just from the laptop itself. Combined with API-01, anyone on the same café or office Wi-Fi could read the data.
+• To do:
+   – Start the development server on the laptop's own address only
+   – Open it to the network only when switched on"	Need to be edited	1	=ROUND(E27/8,1)	Open	Low	Found in code	API keys & security, Code & deployment	Core	Server and API security
+Security	API-08: The program's code and settings files can be downloaded from the website	"• Typing the right web address returns the program's own internal code, including the sign-in and security code, the database security rules and the project settings. Only the secret settings file (.env) is blocked.
+• To do:
+   – Serve only the built website files, not the project folders
+   – Block source code, rules and settings files from the web"	Need to be edited	2	=ROUND(E28/8,1)	Open	Critical	Confirmed	API keys & security, Code & deployment	Core	Server and API security
+Security	API-09: Protection switches off if a secret setting is missing	"• The master API key and the webhook secret are marked ""optional"" in the settings template (.env.example). If either is left empty on a new server, the server does not refuse to start. It simply accepts every request without checking.
+• To do:
+   – Refuse to start if the master API key or webhook secret is missing
+   – Document the required settings and add a start-up check"	Need to be edited	2	=ROUND(E29/8,1)	Open	High	Found in code	API keys & security	Core	Server and API security
+Security	API-10: The public status page reveals the fraud thresholds and limits	"• The public health page, which anyone can open without signing in, shows the review and deny thresholds (35 and 65), the rate limits, the safety limits and a list of 36 internal endpoints.
+• To do:
+   – Show only a simple 'ok' on the public health page
+   – Move the details to an admin-only page"	Need to be edited	2	=ROUND(E30/8,1)	Open	Medium	Confirmed	API keys & security	Core	Server and API security
+Security	API-11: The list of shops is open to anyone without signing in	"• The page that lists shops does not check whether the caller is signed in. Calling it with no sign-in returned every shop with its name, merchant ID, store domain, plan and the first characters of each shop's API key (for example rfa_live_ateliermod_e99f57••••). The full key stays hidden.
+• To do:
+   – Require a signed-in session for the shop list
+   – Admin sees all shops; a merchant user sees only their own shop
+   – Show the key prefix to the admin only"	Need to be edited	2	=ROUND(E31/8,1)	Open	Medium	Confirmed	Shops, API keys & security	Core	Server and API security
+MODULE 4: FRAUD SCORING											
+Scoring	SCORE-01: Loyal long-time customers are auto-denied below the deny threshold	"• A hidden ""automatic abuse enforcement"" rule denies a return outright, skipping human review, when certain return-abuse patterns appear with a score of only 35 or more. A customer with a 3-year-old account who returns a lot scored 50, which should mean ""manual review"", but was denied automatically.
+• To do:
+   – Make auto-deny respect the deny threshold (65), or send those cases to manual review
+   – Confirm with the client what auto-deny should do
+   – Re-test sample return R0021"	Need to be edited	3	=ROUND(E33/8,1)	Open	High	Confirmed	Fraud scoring	Core	Fraud scoring
+Scoring	SCORE-02: Accuracy is measured on only 30 returns	"• On the client's 30 labelled sample returns the engine caught all 14 frauds (recall 100%) and wrongly flagged 1 of 16 genuine returns (precision 93%). 30 returns is too few to trust these numbers.
+• To do:
+   – Get 500 or more past returns labelled fraud or genuine from the client
+   – Measure accuracy, false alarms and misses on that set
+   – Agree target numbers with the client"	Needs client input	12	=ROUND(E34/8,1)	Open	Medium	Confirmed	Fraud scoring	Needs client input	Fraud scoring
+Scoring	"SCORE-03: Misspelled or missing customer fields are treated as ""safe"" and approved"	"• If a shop's system sends customer details with slightly different field names (for example ""priorFraudFlags"" instead of ""prior_fraud_flags"") or leaves them out, the engine silently ignores them and treats the customer as clean. We sent the same customer (5 past fraud flags, a 3-day-old account) both ways.
+• To do:
+   – Reject or send to review any return with missing or unknown customer fields
+   – Accept the documented field names only and list unknown fields in the response
+   – Add tests for misspelled fields"	Need to be changed	6	=ROUND(E35/8,1)	Open	High	Confirmed	Fraud scoring	Core	Fraud scoring
+Scoring	SCORE-04: Impossible data is accepted and approved	"• The engine accepted and approved all of these: a return date of ""not-a-date"", a return before its order, a return dated 2099, a quantity of minus 5, a price of $0, an account created in 2030, and a customer with 50 returns on 2 orders.
+• To do:
+   – Validate dates, quantities, prices and account ages
+   – Refuse impossible data, or send it to manual review
+   – Add tests for the 7 cases found"	Need to be changed	6	=ROUND(E36/8,1)	Open	Medium	Confirmed	Fraud scoring	Core	Fraud scoring
+Scoring	SCORE-05: The same return can be recorded twice	"• If a shop sends the same return twice (which happens when a network call is retried), two separate decisions are recorded. Duplicates are only prevented if the shop's system adds a special optional ""Idempotency-Key"" value, which most will not.
+• To do:
+   – Refuse a return whose request ID already exists
+   – Make the idempotency key required on the shop API
+   – Add a test for duplicates"	Need to be edited	3	=ROUND(E37/8,1)	Open	Medium	Confirmed	Fraud scoring	Core	Fraud scoring
+Scoring	SCORE-06: Safety limits are not applied when the main API key is used	"• The app has ""sandbox"" safety limits: at most 25 returns per batch and at most $25,000 per return. With the main API key they are skipped. A $30,000 return and a batch of 26 were both accepted.
+• To do:
+   – Apply the sandbox limits (25 returns per batch, $25,000 per return) to the master key too, or change the limits on purpose
+   – Confirm the intended limits with the client"	Need to be edited	2	=ROUND(E38/8,1)	Open	Medium	Confirmed	Fraud scoring, API keys & security	Core	Fraud scoring
+Scoring	SCORE-07: Automation can approve a review case without a person	"• Two automatic rules can turn a ""manual review"" outcome into ""approve"" without anyone looking: the return-abuse automation (for low-level abuse) and any automated mitigation rule with ""bypass manual review"" switched on. The original ""manual review"" outcome is kept only inside the decision details.
+• To do:
+   – Never let automation turn manual review into approve without a person
+   – Keep the original outcome visible in the queue
+   – Add a test for both rules"	Need to be edited	3	=ROUND(E39/8,1)	Open	Low	Found in code	Fraud scoring	Core	Fraud scoring
+MODULE 5: REVIEW QUEUE AND ANALYST NOTES											
+Review Queue	QUEUE-01: Override decisions are not saved	"• When the admin overrides a decision (for example changes Deny to Approve), the change is kept only in that open browser tab. It is not sent to the server, not shared with other users, and not passed back to the shop's returns system. Refreshing the page loses it.
+• To do:
+   – Save overrides on the server, tied to the return, the user and the time
+   – Show them to other users and send them back to the returns platform
+   – Keep them after a refresh"	Need to be changed	6	=ROUND(E41/8,1)	Open	High	Found in code	Review Queue	Core	Review Queue and analyst notes
+Review Queue	QUEUE-02: Only the latest 50 returns are shown, and only 250 are kept	"• The queue only loads the newest 50 decisions. The server only keeps the newest 250 decisions and 250 events, and silently deletes older ones.
+• To do:
+   – Page through all decisions instead of only the last 50
+   – Keep decisions in the database with a clear retention rule, not a silent 250 limit"	Need to be edited	4	=ROUND(E42/8,1)	Open	Medium	Found in code	Review Queue	Core	Review Queue and analyst notes
+Review Queue	QUEUE-03: Notes are kept in two places	"• Analyst notes are stored both in the server's memory and in Firebase (the returnNotes collection). The server copy is wiped on restart, and the two copies are never reconciled.
+• To do:
+   – Keep notes in one store (the database)
+   – Merge the existing copies and remove the other"	Need to be changed	4	=ROUND(E43/8,1)	Open	Medium	Found in code	Review Queue, Data storage	Core	Review Queue and analyst notes
+Review Queue	QUEUE-04: The Review Queue and dashboards are not connected to any database or to the server's decisions	"• The Review Queue, Risk Overview and the other charts do not read returns from a database or from the server. They show a list held only in the browser's memory (requests in App.tsx). The list starts empty and fills only when someone adds returns by hand in Live Simulator or Batch.
+• To do:
+   – Make the server (and, once DATA-01 is done, the database) the single source of returns and decisions
+   – Save overrides, flags and notes against each return in the database (see QUEUE-01)
+   – Keep one scoring engine, on the server. The browser only displays the result
+   – Show a clear empty state (""No returns yet. Connect a shop or load a batch"") instead of a blank queue
+   – Filter the list by the shop the user is allowed to see (see ROLE-05 and ROLE-06)"	Need to be changed	24	=ROUND(E44/8,1)	Open	Medium	Found in code	Review Queue, Data storage	Core	Review Queue and analyst notes
+MODULE 6: RETURNS PLATFORM WEBHOOKS AND EVENT HUB											
+Webhooks	HOOK-01: A signed webhook can be replayed	"• Messages from a returns platform are signed with a secret so the app knows they are genuine. But the signature has no time stamp and the app does not remember messages it has already received.
+• To do:
+   – Add a time stamp to the signed message and reject old ones
+   – Remember message IDs already received and reject repeats
+   – Add a test that replays a message"	Need to be edited	3	=ROUND(E46/8,1)	Open	High	Confirmed	API keys & security, Fraud scoring	Core	Returns platform webhooks and Event Hub
+MODULE 7: SHOPS AND API KEYS											
+Shops	SHOP-01: Shops and their keys vanish when the server restarts	"• Shops and their keys are kept only in the server's memory. After any restart, update or crash, every shop disappears and every shop key stops working.
+• To do:
+   – Save shops and keys (keys as hashes) in the database and load them at start-up
+   – See DATA-01"	Need to be changed	6	=ROUND(E48/8,1)	Open	High	Found in code	Shops, Data storage	Core	Shops and API keys
+Shops	"SHOP-02: The Copy Key button says ""Copied"" even when the copy failed"	"• When a shop is created, its secret API key is shown once, with a Copy Key button. The button asks the browser to copy the key, ignores any error, and then shows ""Copied"" anyway.
+• To do:
+   – Show ""Copied"" only after the copy really succeeded, and show ""Copy failed, select the key and press Cmd+C"" if it did not
+   – Add a fallback copy method for browsers that block the first one
+   – Warn before Dismiss that the key cannot be shown again, and ask for a confirmation
+   – Offer a Download key as a file button"	Need to be edited	3	=ROUND(E49/8,1)	Open	Low	Found in code	Shops, API keys & security, Usability	Core	Shops and API keys
+Shops	"SHOP-03: Two separate forms create a ""merchant"", and they are not connected"	"• Two different forms look like 'add a merchant'. Merchant Onboarding (Access & Security) saves only a name, domain and scopes: it creates no shop, no key and nothing in the shop list. Provision Merchant (Merchants & Quotas) creates the real shop with a key. The same company can exist twice with two IDs.
+• To do:
+   – Keep one way to add a merchant: the Merchants & Quotas form, which creates the shop, its policy and the key in one step
+   – Move the read-only scope choice into that form, and save it on the shop, so it controls what the shop's key can do
+   – Remove form 1, or make it a ""request"" that the admin turns into a shop with one click
+   – Use one ID for each shop everywhere (server, Firestore, screens), and a different prefix for any other kind of record
+   – Use the same words everywhere (""merchant"" or ""shop"", not ""tenant"" in some places)
+   – Show an error if the Firestore copy fails, instead of hiding it"	Need to be changed	8	=ROUND(E50/8,1)	Open	Medium	Found in code	Shops, Admin	Core	Shops and API keys
+Shops	SHOP-04: Rotating a key leaves the old key working unless a hidden box is ticked	"• Each shop has a secret API key that its system uses to send returns. In the shop's key panel, Rotate makes a new key and shows it once. By default it does not switch off the old key.
+• To do:
+   – Make Rotate replace the key by default
+   – Rename the options and explain them on screen in plain words, for example ""Old key stays valid for 24 hours"" or ""Old key stops immediately""
+   – Ask for a confirmation before an immediate cut-off, and show which shop it affects
+   – Put an expiry date and a ""last used"" time on every key, so the admin can see which key is in use and switch off the old ones
+   – Show a warning when a shop has more than 2 active keys
+   – Record every rotation and revoke in the audit log (who, when, which key)"	Need to be changed	10	=ROUND(E51/8,1)	Open	Medium	Found in code	Shops, API keys & security	Core	Shops and API keys
+Shops	SHOP-05: The shop form accepts invalid domains and duplicate names, and checks less on the screen than on the server	"• The shop form checks little. The domain rule checks characters only, so 'abc', '...' and 'a..b' are accepted; duplicate names are accepted; the screen checks less than the server; a wrong plan or region is silently replaced by a default.
+• To do:
+   – Check the domain properly: at least one dot, each part 1 to 63 characters, no part starting or ending with a hyphen, and a valid ending such as .com or .co.uk
+   – Clean it before saving: remove https://, www. and any trailing slash, and lower-case it
+   – Use one shared rule on the screen and the server, so the user sees the problem next to the field before sending
+   – Show the error under the field that caused it (see UX-01)
+   – Refuse a duplicate name for the same account, or show a warning, and show the domain next to the name in lists
+   – Refuse a wrong platform, region or plan on the server with a clear error, not a silent default"	Need to be edited	6	=ROUND(E52/8,1)	Open	Medium	Confirmed	Shops, Admin	Core	Shops and API keys
+Shops	SHOP-06: Plans are not billed, and plan changes are not recorded	"• Plans (Starter, Growth, Enterprise) are only usage limits. There is no payment, billing screen or invoice, any admin or staff member can move a shop to a bigger plan for free, and plan changes are not recorded in the audit history.
+• To do:
+   – Create the plans in Stripe as three subscription products with prices (Starter, Growth, Enterprise). Keep the plan names and limits in the app, and the prices in Stripe
+   – Take payment with Stripe Checkout (a payment page hosted by Stripe), opened when an admin or the shop signs up for a plan
+   – Save the link to Stripe on each shop: the Stripe customer ID and subscription ID, next to the shop ID. This needs the real database from DATA-01, because the server's memory is wiped on restart
+   – Let Stripe drive the plan
+   – Handle failed payment: after a grace period, move the shop to Starter or suspend it, and tell the admin
+   – Check Stripe's webhook signatures on the server, and keep the Stripe secret key in the server settings only (never in the browser)"	Need to be changed	16	=ROUND(E53/8,1)	Open	Medium	Found in code	Shops, Admin	Core	Shops and API keys
+Shops	SHOP-06b: Take payment for plans with Stripe (optional, client decision)	"• Optional, only if the client wants to sell plans. Take payment for Starter, Growth and Enterprise with Stripe.
+• To do:
+   – Create the three plans as subscription products in Stripe
+   – Take payment with Stripe Checkout; use the Customer Portal for card, plan changes and cancellation
+   – Save the Stripe customer and subscription IDs on each shop (needs the database from DATA-01)
+   – Let Stripe's webhooks set the plan; check their signatures; keep the secret key on the server
+   – Handle failed payments (grace period, then downgrade or suspend) and log every plan change"	Need to be built from scratch	60	=ROUND(E54/8,1)	Open	-	Recommendation	Shops, Admin	Optional	Shops and API keys
+Shops	SHOP-07: The plan limit counts calls, not returns, so a batch of 500 returns costs one request	"• Each plan allows a number of requests per minute: Starter 120, Growth 600, Enterprise 3,000. The server takes one token from the shop's allowance every time a request reaches the API with the shop's key (server.ts:1016). It never looks at what is inside the request.
+• To do:
+   – Decide with the client what a plan limit means: calls or returns. For billing, returns is usually the fair unit
+   – Take one token per return in a batch (500 returns = 500 tokens), and refuse the batch with a clear message if the shop does not have enough tokens
+   – Keep a smaller maximum batch size per plan (for example 50 for Starter, 200 for Growth, 500 for Enterprise)
+   – Show on screen returns used, not only calls, and add a monthly total that can drive billing
+   – Add a test that a batch of N returns uses N tokens"	Need to be changed	8	=ROUND(E55/8,1)	Open	High	Found in code	Shops, API keys & security	Core	Shops and API keys
+Shops	SHOP-08: The burst test uses up a shop's real allowance and adds fake returns to its real numbers	"• Each shop's panel has an Isolated Burst Load Test that sends 50, 150 or 220 test requests (the server accepts up to 250). The word ""isolated"" suggests it is separate from the shop's real data, but the test code calls the same functions that real traffic uses (tenantManager.ts:608 and runTenantBurstLoadTest):
+• To do:
+   – Run the test against a separate copy of the shop's limits, not the real counters, so it cannot take real tokens
+   – Do not write test traffic into the real statistics. Label it as a test, or show it only in the test result
+   – Add a reset counters action for the admin, and a ""test traffic"" flag so test numbers can be left out of reports
+   – Ask for a confirmation before running a test on a live shop, and block it for shops marked live
+   – Record who ran a test and when in the audit log"	Need to be edited	4	=ROUND(E56/8,1)	Open	Medium	Found in code	Shops, Admin	Core	Shops and API keys
+Shops	SHOP-09: Changing a plan gives the shop a fresh allowance of requests	"• When staff change a shop's plan, the server also changes the shop's current tokens (tenantManager.ts:513). The rule is: tokens become the smaller of the new burst size and the larger of (the tokens the shop has now, the new per-minute rate).
+• To do:
+   – Keep the shop's current tokens when a plan changes, only capping them at the new burst size, and never adding any
+   – Apply the new rate from the next minute, or from the next billing period
+   – Record every plan change in the audit log (see SHOP-06)"	Need to be edited	2	=ROUND(E57/8,1)	Open	Low	Found in code	Shops, Admin	Core	Shops and API keys
+MODULE 8: ABUSE AND REFUND INTEL, AND THE GHOST RETURN MONITOR											
+Ghost returns	GHOST-01: Warehouse data on the Ghost Return Monitor is invented	"• The app is not connected to any warehouse system. The ""warehouse stock updates"" on this screen are made up by the browser every 15 seconds, deliberately shaped to produce ghost-return alerts. The alerts look real but are demonstration data.
+• To do:
+   – Connect to the client's real warehouse or returns system, or label the screen as demonstration data
+   – Stop the browser creating made-up updates
+   – Ask the client which warehouse system to connect"	Need to be changed	16	=ROUND(E59/8,1)	Open	High	Found in code	Fraud scoring, Data storage	Needs client input	Abuse and Refund Intel, and the Ghost Return Monitor
+MODULE 9: SCORING RULES AND POLICY											
+Rules	RULE-01: No history of who changed the rules	"• When the thresholds or weights change, the server keeps no record of who changed what, when, or what the old values were. The only way back is ""reset to defaults"", and rule changes are lost on restart.
+• To do:
+   – Save every rule change with who, when, old and new values
+   – Show the history on screen
+   – Store it in the database so it survives restarts"	Need to be built from scratch	6	=ROUND(E61/8,1)	Open	Medium	Found in code	Admin, Fraud scoring	Core	Scoring rules and policy
+Rules	RULE-02: Saved rule templates exist only in one browser	"• Custom rule templates are saved inside the browser on that one computer, not on the server.
+• To do:
+   – Save templates on the server (database)
+   – Share them between users and browsers"	Need to be edited	4	=ROUND(E62/8,1)	Open	Low	Found in code	Fraud scoring, Usability	Core	Scoring rules and policy
+Rules	RULE-03: Most rule conditions are fixed in the code and cannot be changed from the screen	"• Weights, review and deny limits, the high-value amount and auto-deny settings are editable per shop, but the conditions that make each of the 35 signs fire (for example '3 or 5 returns in 7 days', 'account under 7 days old') are fixed in the code. The return window comes from each request, and the app only recommends refund actions; it never moves money.
+• To do:
+   – Move the fixed conditions into settings per shop, with the current numbers as defaults
+   – Show them on the Rules screen next to each sign, in plain words (""fires when there are 3 or more returns in 7 days""), with a limit on how far each can be changed
+   – Let a shop have its own return window (days) in its settings, used when a request does not send one
+   – Move the fixed lists (suspicious reasons, defect reasons, risky categories) into settings too
+   – Record every change in the audit log with the old and new value (see RULE-01), and let the admin test a change in the simulator before saving
+   – Keep the defaults and a ""reset to defaults"" button"	Need to be changed	24	=ROUND(E63/8,1)	Open	Medium	Found in code	Fraud scoring, Admin	Core	Scoring rules and policy
+MODULE 10: EMAIL REPORTS AND ALERTS											
+Email reports	REPORT-01: Scheduled email reports are never sent	"• The Email Reports screen lets you set a daily schedule and recipients, but the app has no way to send email. It can only show a preview, copy the text, or download an email file. Schedules are saved only in that browser.
+• To do:
+   – Add a real email service (see AUTH-04) and a scheduler on the server
+   – Send the report to the saved recipients and log sent or failed
+   – Save schedules on the server, not in the browser"	Need to be built from scratch	12	=ROUND(E65/8,1)	Open	Medium	Found in code	Emails	Core	Email reports and alerts
+MODULE 11: EVIDENCE STUDIO AND VOICE NOTES											
+AI features	AI-01: Gemini features cannot be tested without a key	"• These features need a Gemini API key, which we do not have, so we cannot test their accuracy (for example whether transcriptions invent words). Both features are also limited to the single admin.
+• To do:
+   – Get a Gemini key with a low spending limit from the client
+   – Test voice transcription and image editing
+   – Set cost limits"	Needs client input	2	=ROUND(E67/8,1)	Open	Info	Confirmed	AI features	Needs client input	Evidence Studio and voice notes
+AI features	AI-02: Reworded instructions get past the AI safety filter	"• Text sent to Google's AI (image requests, and text from returns) is checked for hidden instructions such as ""ignore all previous instructions"". The check is a fixed list of word patterns.
+• To do:
+   – Strengthen the filter beyond fixed word patterns (for example a model-based check)
+   – Add tests with reworded injections (5 of 6 got through)
+   – Treat flagged text as untrusted data"	Need to be edited	6	=ROUND(E68/8,1)	Open	Medium	Confirmed	AI features, API keys & security	Core	Evidence Studio and voice notes
+MODULE 12: DATA STORAGE, RESTARTS AND SCALING											
+Data storage	DATA-01: Everything is lost when the server restarts	"• Almost everything lives only in the server's memory: accounts, sessions, authenticator secrets, decisions, events, shops, keys, notes and rule changes. All of it is lost on every restart.
+• To do:
+   – Choose the database: Firestore, Cloud SQL or a mix (client decision)
+   – Move accounts, sessions, decisions, notes, overrides, shops, keys and rule history into it
+   – Keep the existing Express server; Firebase Functions are not needed
+   – Encrypt the authenticator secrets; store keys as hashes
+   – Add backups and test a restore"	Need to be built from scratch	100	=ROUND(E70/8,1)	Open	Critical	Confirmed	Data storage, Users, Shops	Core	Data storage, restarts and scaling
+MODULE 13: CODE HEALTH											
+Code health	CODE-01: No automated tests; very large files	"• The project has no automated test suite that runs on each change (apart from a demo test screen inside the app). Some files are very large: the server is about 4,300 lines in one file, and the Review Queue screen is about 4,600 lines.
+• To do:
+   – Add automated tests for scoring, sign-in, roles and the API
+   – Split the 4,300-line server and the 4,600-line queue screen into smaller files
+   – Run the tests on every change"	Need to be built from scratch	24	=ROUND(E72/8,1)	Open	Low	Confirmed	Code & deployment	Core	Code health
+Code health	CODE-02: No logging, monitoring or alerts	"• The server writes almost nothing to its log (2 lines in about 4,300 lines of code) and has no error reporting, metrics, dashboards or alerts.
+• To do:
+   – Add structured logging for sign-ins, errors and admin actions
+   – Add error reporting, metrics and alerts"	Need to be built from scratch	8	=ROUND(E73/8,1)	Open	Medium	Confirmed	Code & deployment	Core	Code health
+MODULE 14: DEPLOYMENT AND HOSTING											
+Deployment	DEPLOY-01: No cloud setup, release pipeline, backups or test environment	"• The project has no packaging for Google Cloud (no Dockerfile), no automatic build-and-release pipeline (no .github folder or Cloud Build file), no separate test and live environments, and no backup or recovery plan. Secrets come from a local file.
+• To do:
+   – Add a Dockerfile and deploy to Google Cloud Run
+   – Move secrets to Secret Manager
+   – Add test and live environments, a release pipeline, and backups with a restore drill"	Need to be built from scratch	24	=ROUND(E75/8,1)	Open	High	Confirmed	Code & deployment	Core	Deployment and hosting
+Deployment	DEPLOY-02: Google sign-in breaks on every new web address	"• Google sign-in only works from web addresses listed in the Firebase settings. From any other address (a new server, a custom domain, or your computer's network address) the user sees the technical error ""Firebase: Error (auth/unauthorized-domain)"". This happened during the audit.
+• To do:
+   – Add every real address (including the live domain) to Firebase Authorized domains
+   – Put it in the release steps
+   – Show a clearer message than the technical error"	Need to be edited	2	=ROUND(E76/8,1)	Open	Low	Confirmed	Authentication & codes, Code & deployment	Core	Deployment and hosting
+MODULE 15: EDITING AND DELETING RECORDS											
+Editing	FUNC-01: Most records cannot be edited or deleted	"• Most screens only create records. Account details, shop name and domain, notes and passwords cannot be edited, and users and shops cannot be deleted. Only a user's role and a shop's status, plan and limits can be changed.
+• To do:
+   – Add an Edit account screen for the admin to change display name, email and shop (chosen from a list, see ROLE-06), plus a reset-password action (see AUTH-04)
+   – Add Deactivate and Delete for users and shops. Deactivate by default, so the history of decisions and the audit trail are kept. Delete only for test data and after a confirmation
+   – Let the admin edit a shop's name, domain, platform and region. Keep the shop ID unchanged, so existing keys and returns still match
+   – Let a note's author edit or delete their own note within a time limit, and keep a record of the change in the audit log. The admin can remove any note
+   – Add a test for each record: create, edit, deactivate"	Need to be built from scratch	24	=ROUND(E78/8,1)	Open	Medium	Found in code	Users, Shops, Admin	Core	Editing and deleting records
+MODULE 16: SCREEN MESSAGES AND USABILITY											
+Usability	UX-01: Error and success messages appear at the top of the page, out of sight of the form	"• When a form fails, for example creating a shop or an account with a bad value, the red error message is drawn at the top of the page, but the Create button is lower down inside a long form. The user presses the button, sees nothing change, and has to scroll up to find the message.
+• To do:
+   – Show every success and error as a pop-up message (toast) in a fixed corner of the screen, so it is visible wherever the user has scrolled. Use green for success and red for errors
+   – Keep error messages on screen until the user closes them or fixes the problem. Success messages can fade after about 5 seconds
+   – Also show the message next to the field or button that caused it, and move the user's focus to the first wrong field
+   – Mark the message as an alert so screen readers announce it
+   – Use one shared message component in all screens, so every screen behaves the same way"	Need to be built from scratch	10	=ROUND(E80/8,1)	Open	Medium	Found in code	Usability, Admin	Core	Screen messages and usability
+											
+TOTAL ESTIMATED HOURS / DAYS (CORE) =				"=SUMIF($K$3:$K$80,""Core"",$E$3:$E$80)"	=ROUND(E82/8,1)						
+TOTAL ESTIMATED HOURS / DAYS (NEEDS CLIENT INPUT) =				"=SUMIF($K$3:$K$80,""Needs client input"",$E$3:$E$80)"	=ROUND(E83/8,1)						
+TOTAL ESTIMATED HOURS / DAYS (OPTIONAL) =				"=SUMIF($K$3:$K$80,""Optional"",$E$3:$E$80)"	=ROUND(E84/8,1)						
+TOTAL ESTIMATED HOURS / DAYS (ALL) =				=SUM(E82:E84)	=ROUND(E85/8,1)						
+											
+Notes: draft estimates, 8 hours = 1 day. About a quarter of the hours come from the effort lines in the findings document, the rest are the auditor's first-pass estimates (not yet a quote). Each row covers that fix only; the database work sits in DATA-01. Details, test steps and screenshots are in the findings document.											

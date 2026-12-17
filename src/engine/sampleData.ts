@@ -7,6 +7,32 @@ import type { ReturnRequest } from './models.ts';
  * - RET-1002: DENY          risk=100.0  value=$1,999.00
  * - RET-1003: MANUAL_REVIEW risk= 35.0  value=$420.00
  */
+/**
+ * Audit/test switch. Set VITE_DEMO_DATA=false in .env to start the app with no built-in demo
+ * data (no demo returns, merchants, audit entries or warehouse stock). Default: demo data on.
+ */
+export const DEMO_DATA_ENABLED: boolean = import.meta.env.VITE_DEMO_DATA !== 'false';
+
+/** An empty return form, used by the Live Simulator when demo data is off. */
+export const BLANK_RETURN_REQUEST: ReturnRequest = {
+  request_id: '',
+  customer: {
+    customer_id: '',
+    email: '',
+    account_created: '',
+    lifetime_orders: 0,
+    lifetime_returns: 0,
+    prior_fraud_flags: 0,
+  },
+  items: [{ sku: '', name: '', category: 'other', unit_price: 0, quantity: 1 }],
+  order_date: '',
+  return_date: '',
+  reason: '',
+  opened: false,
+  original_packaging: true,
+};
+
+
 export const PROMPT_SAMPLE_RETURNS: ReturnRequest[] = [
   {
     request_id: 'RET-1001',

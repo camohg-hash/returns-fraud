@@ -1,3 +1,5 @@
+import { registerValue } from './db.ts';
+
 export type RateLimitScope = 'ip_and_source' | 'rms_source' | 'ip';
 
 export interface RateLimitConfig {
@@ -451,4 +453,15 @@ export function resetRateLimiter(options?: { bucketsOnly?: boolean }): RateLimit
     activeRateLimitConfig = { ...DEFAULT_RATE_LIMIT_CONFIG };
   }
   return { ...activeRateLimitConfig };
+}
+
+// DATABASE PERSISTENCE (the rate-limit settings; live token buckets are short-lived). See db.ts.
+export function registerRateLimitPersistence(): void {
+  registerValue<RateLimitConfig>({
+    key: 'rate_limit_config',
+    read: () => activeRateLimitConfig,
+    hydrate: (v) => {
+      activeRateLimitConfig = { ...DEFAULT_RATE_LIMIT_CONFIG, ...v };
+    },
+  });
 }

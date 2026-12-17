@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { ReturnRequest } from '../engine/models';
 import { formatCurrency } from '../engine/agent';
+import { DEMO_DATA_ENABLED } from '../engine/sampleData';
 import {
   GHOST_BYPASS_LABELS,
   WMS_STATUS_LABELS,
@@ -42,7 +43,7 @@ export function GhostReturnMonitor({
   outcomesRef.current = outcomes;
 
   const [stockUpdates, setStockUpdates] = useState<WarehouseStockUpdate[]>(() =>
-    buildInitialWarehouseStockFeed(outcomes)
+    DEMO_DATA_ENABLED ? buildInitialWarehouseStockFeed(outcomes) : []
   );
   const [serviceRunning, setServiceRunning] = useState(true);
   const [intervalSec, setIntervalSec] = useState<number>(15);
@@ -60,7 +61,9 @@ export function GhostReturnMonitor({
 
   const runReconciliationSweep = useCallback((ingestNewStockUpdate: boolean) => {
     const now = new Date();
-    if (ingestNewStockUpdate) {
+    // The warehouse stock updates are invented by the browser (no warehouse is connected),
+    // so they are only produced while demo data is on.
+    if (ingestNewStockUpdate && DEMO_DATA_ENABLED) {
       const nextCycle = cycleCounterRef.current;
       cycleCounterRef.current += 1;
       setStockUpdates((prev) => {

@@ -92,9 +92,9 @@ export function EmailReportsView({
   config,
   onInspectInQueue,
 }: EmailReportsViewProps) {
-  const [customTemplates, setCustomTemplates] = useState<EmailReportTemplate[]>(() =>
-    loadCustomEmailTemplates()
-  );
+  const [customTemplates, setCustomTemplates] = useState<EmailReportTemplate[]>([]);
+  // Saved templates and the send log load from the server; nothing is saved until they have loaded.
+  const [storeLoaded, setStoreLoaded] = useState(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     BUILT_IN_EMAIL_TEMPLATES[0].id
   );
@@ -109,9 +109,7 @@ export function EmailReportsView({
   );
   const [dateFilter, setDateFilter] = useState<string>('all');
   const [previewTab, setPreviewTab] = useState<PreviewTab>('formatted');
-  const [dispatchHistory, setDispatchHistory] = useState<ReportDispatchLogEntry[]>(() =>
-    loadReportDispatchHistory()
-  );
+  const [dispatchHistory, setDispatchHistory] = useState<ReportDispatchLogEntry[]>([]);
 
   // Save-as-new-template inline form state
   const [showSaveAsForm, setShowSaveAsForm] = useState(false);
@@ -141,12 +139,29 @@ export function EmailReportsView({
 
   // Persist custom templates & history
   useEffect(() => {
-    saveCustomEmailTemplates(customTemplates);
-  }, [customTemplates]);
+    let cancelled = false;
+    void Promise.all([loadCustomEmailTemplates(), loadReportDispatchHistory()]).then(
+      ([templates, history]) => {
+        if (cancelled) return;
+        setCustomTemplates(templates);
+        setDispatchHistory(history);
+        setStoreLoaded(true);
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
-    saveReportDispatchHistory(dispatchHistory);
-  }, [dispatchHistory]);
+    if (!storeLoaded) return;
+    void saveCustomEmailTemplates(customTemplates);
+  }, [customTemplates, storeLoaded]);
+
+  useEffect(() => {
+    if (!storeLoaded) return;
+    void saveReportDispatchHistory(dispatchHistory);
+  }, [dispatchHistory, storeLoaded]);
 
   const showToast = (kind: 'ok' | 'error', text: string) => {
     setStatusMessage({ kind, text });

@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="992" height="1172" viewBox="0 0 992 1172" font-family="Helvetica, Arial, sans-serif">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b6270"/></marker></defs>
+<rect width="992" height="1172" fill="#ffffff"/>
+<text x="40" y="38" font-size="20" font-weight="700" fill="#1f3a8a">Signing in: accounts, MFA, QR, Google</text>
+<path d="M492.1 103.0 C492.1 129.0 492.1 129.0 492.1 155.0" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M492.1 242.8 C492.1 268.8 118.0 268.8 118.0 294.8" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M118.0 350.8 C118.0 392.0 118.0 392.0 118.0 433.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M118.0 489.2 C118.0 530.3 236.7 530.3 236.7 571.5" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M236.7 688.2 C236.7 714.2 185.0 714.2 185.0 740.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M236.7 688.2 C236.7 714.2 560.2 714.2 560.2 740.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M492.1 242.8 C492.1 273.1 372.2 273.1 372.2 303.3" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M492.1 242.8 C492.1 273.1 621.6 273.1 621.6 303.3" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M621.6 342.3 C621.6 379.2 621.6 379.2 621.6 416.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M621.6 506.2 C621.6 568.0 594.4 568.0 594.4 629.9 C594.4 685.0 560.2 685.0 560.2 740.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M492.1 242.8 C492.1 268.8 856.6 268.8 856.6 294.8" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M856.6 350.8 C856.6 392.0 856.6 392.0 856.6 433.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M856.6 489.2 C856.6 559.5 646.4 559.5 646.4 629.9 C646.4 685.0 560.2 685.0 560.2 740.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M372.2 342.3 C372.2 372.6 372.2 372.6 372.2 402.8" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M372.2 519.5 C372.2 564.9 439.4 564.9 439.4 610.4" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M372.2 519.5 C372.2 574.7 542.4 574.7 542.4 629.9 C542.4 685.0 560.2 685.0 560.2 740.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M560.2 796.2 C560.2 822.2 560.2 822.2 560.2 848.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M560.2 916.2 C560.2 942.2 453.2 942.2 453.2 968.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M560.2 916.2 C560.2 942.2 667.2 942.2 667.2 968.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M453.2 1024.2 C453.2 1050.2 560.2 1050.2 560.2 1076.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<path d="M667.2 1024.2 C667.2 1050.2 560.2 1050.2 560.2 1076.2" fill="none" stroke="#5b6270" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="435.1" y="64.0" width="114.0" height="39.0" rx="4" fill="#dbe9ff" stroke="#4a7bd6" stroke-width="1.4"/>
+<text x="492.1" y="88.0" text-anchor="middle" font-size="13" fill="#1a1a1a">Open the app</text>
+<polygon points="492.1,155.0 567.1,198.9 492.1,242.8 417.1,198.9" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="492.1" y="194.9" text-anchor="middle" font-size="13" fill="#1a1a1a">Have an</text>
+<text x="492.1" y="211.9" text-anchor="middle" font-size="13" fill="#1a1a1a">account?</text>
+<rect x="40.0" y="294.8" width="156.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="118.0" y="318.8" text-anchor="middle" font-size="13" fill="#1a1a1a">Register: user ID,</text>
+<text x="118.0" y="335.8" text-anchor="middle" font-size="13" fill="#1a1a1a">password, role</text>
+<rect x="50.5" y="433.2" width="135.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="118.0" y="457.2" text-anchor="middle" font-size="13" fill="#1a1a1a">Server issues a</text>
+<text x="118.0" y="474.2" text-anchor="middle" font-size="13" fill="#1a1a1a">challenge nonce</text>
+<polygon points="236.7,571.5 340.4,629.9 236.7,688.2 132.9,629.9" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="236.7" y="617.4" text-anchor="middle" font-size="13" fill="#1a1a1a">Admin passcode</text>
+<text x="236.7" y="634.4" text-anchor="middle" font-size="13" fill="#1a1a1a">correct? for</text>
+<text x="236.7" y="651.4" text-anchor="middle" font-size="13" fill="#1a1a1a">admin accounts</text>
+<rect x="89.5" y="740.2" width="191.0" height="56.0" rx="4" fill="#ffc9c9" stroke="#e06666" stroke-width="1.2"/>
+<text x="185.0" y="764.2" text-anchor="middle" font-size="13" fill="#1a1a1a">Rejected, stays pending</text>
+<text x="185.0" y="781.2" text-anchor="middle" font-size="13" fill="#1a1a1a">verification</text>
+<rect x="461.2" y="740.2" width="198.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="560.2" y="764.2" text-anchor="middle" font-size="13" fill="#1a1a1a">Account created, session</text>
+<text x="560.2" y="781.2" text-anchor="middle" font-size="13" fill="#1a1a1a">token issued</text>
+<rect x="287.2" y="303.3" width="170.0" height="39.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="372.2" y="327.3" text-anchor="middle" font-size="13" fill="#1a1a1a">POST /api/auth/login</text>
+<rect x="533.1" y="303.3" width="177.0" height="39.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="621.6" y="327.3" text-anchor="middle" font-size="13" fill="#1a1a1a">Firebase Google popup</text>
+<rect x="526.1" y="416.2" width="191.0" height="90.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="621.6" y="440.2" text-anchor="middle" font-size="13" fill="#1a1a1a">POST</text>
+<text x="621.6" y="457.2" text-anchor="middle" font-size="13" fill="#1a1a1a">/api/auth/verify-google</text>
+<text x="621.6" y="474.2" text-anchor="middle" font-size="13" fill="#1a1a1a">checks the Firebase ID</text>
+<text x="621.6" y="491.2" text-anchor="middle" font-size="13" fill="#1a1a1a">token</text>
+<rect x="768.1" y="294.8" width="177.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="856.6" y="318.8" text-anchor="middle" font-size="13" fill="#1a1a1a">Create QR session and</text>
+<text x="856.6" y="335.8" text-anchor="middle" font-size="13" fill="#1a1a1a">wait</text>
+<rect x="761.1" y="433.2" width="191.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="856.6" y="457.2" text-anchor="middle" font-size="13" fill="#1a1a1a">Signed-in device scans</text>
+<text x="856.6" y="474.2" text-anchor="middle" font-size="13" fill="#1a1a1a">and approves or rejects</text>
+<polygon points="372.2,402.8 482.1,461.2 372.2,519.5 262.4,461.2" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="372.2" y="448.7" text-anchor="middle" font-size="13" fill="#1a1a1a">Login rate</text>
+<text x="372.2" y="465.7" text-anchor="middle" font-size="13" fill="#1a1a1a">limit OK and</text>
+<text x="372.2" y="482.7" text-anchor="middle" font-size="13" fill="#1a1a1a">password valid?</text>
+<rect x="384.4" y="610.4" width="110.0" height="39.0" rx="4" fill="#ffc9c9" stroke="#e06666" stroke-width="1.2"/>
+<text x="439.4" y="634.4" text-anchor="middle" font-size="13" fill="#1a1a1a">401 or 429</text>
+<polygon points="560.2,848.2 645.6,882.2 560.2,916.2 474.8,882.2" fill="#ffffff" stroke="#4a7bd6" stroke-width="1.6"/>
+<text x="560.2" y="886.7" text-anchor="middle" font-size="13" fill="#1a1a1a">MFA set up?</text>
+<rect x="361.2" y="968.2" width="184.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="453.2" y="992.2" text-anchor="middle" font-size="13" fill="#1a1a1a">Enrol: show QR secret,</text>
+<text x="453.2" y="1009.2" text-anchor="middle" font-size="13" fill="#1a1a1a">confirm first code</text>
+<rect x="589.2" y="968.2" width="156.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="667.2" y="992.2" text-anchor="middle" font-size="13" fill="#1a1a1a">Enter 6-digit</text>
+<text x="667.2" y="1009.2" text-anchor="middle" font-size="13" fill="#1a1a1a">authenticator code</text>
+<rect x="482.2" y="1076.2" width="156.0" height="56.0" rx="4" fill="#ffffff" stroke="#8a8f98" stroke-width="1.2"/>
+<text x="560.2" y="1100.2" text-anchor="middle" font-size="13" fill="#1a1a1a">MFA verified: full</text>
+<text x="560.2" y="1117.2" text-anchor="middle" font-size="13" fill="#1a1a1a">access by role</text>
+<text x="218.3" y="279.3" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">No</text>
+<text x="198.8" y="724.7" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">No</text>
+<text x="473.4" y="724.7" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes</text>
+<text x="404.4" y="284.6" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes, password</text>
+<text x="586.9" y="284.6" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes, Google</text>
+<text x="758.9" y="279.3" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes, QR from another device</text>
+<text x="421.4" y="580.2" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">No</text>
+<text x="496.8" y="592.4" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes</text>
+<text x="481.9" y="952.7" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">No</text>
+<text x="638.5" y="952.7" text-anchor="middle" font-size="12" font-weight="600" fill="#3b4252" stroke="#ffffff" stroke-width="5" paint-order="stroke" stroke-linejoin="round">Yes</text>
+</svg>

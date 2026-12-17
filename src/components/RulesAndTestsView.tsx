@@ -150,10 +150,17 @@ export function RulesAndTestsView({
   const [reasonCategoryFilter, setReasonCategoryFilter] = useState<'all' | ReasonCodeCategory>('all');
   const [runCounter, setRunCounter] = useState(1);
 
-  // Fraud Policy Templates (localStorage) state
-  const [customTemplates, setCustomTemplates] = useState<FraudPolicyTemplate[]>(() =>
-    loadCustomPolicyTemplates()
-  );
+  // Fraud Policy Templates (saved on the server) state
+  const [customTemplates, setCustomTemplates] = useState<FraudPolicyTemplate[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    void loadCustomPolicyTemplates().then((loaded) => {
+      if (!cancelled) setCustomTemplates(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [templateFilter, setTemplateFilter] = useState<'all' | 'custom' | 'builtin'>('all');
   const [templateName, setTemplateName] = useState('');
   const [templateDescription, setTemplateDescription] = useState('');
@@ -182,7 +189,7 @@ export function RulesAndTestsView({
     [conflictReport.conflicts]
   );
 
-  const handleSaveTemplate = (e: FormEvent) => {
+  const handleSaveTemplate = async (e: FormEvent) => {
     e.preventDefault();
     setTemplateError(null);
     setTemplateNotice(null);
@@ -231,15 +238,15 @@ export function RulesAndTestsView({
       nextTemplates = [created, ...customTemplates];
     }
 
-    const persisted = saveCustomPolicyTemplates(nextTemplates);
+    const persisted = await saveCustomPolicyTemplates(nextTemplates);
+    if (!persisted) {
+      setTemplateError('Could not save the template on the server. Nothing was changed.');
+      return;
+    }
     setCustomTemplates(nextTemplates);
     setTemplateName('');
     setTemplateDescription('');
-    if (!persisted) {
-      setTemplateError('Saved for this session, but browser localStorage is unavailable.');
-    } else {
-      setTemplateNotice(`${actionVerb} fraud policy template "${trimmedName}" to localStorage.`);
-    }
+    setTemplateNotice(`${actionVerb} fraud policy template "${trimmedName}".`);
   };
 
   const handleLoadTemplate = (tpl: FraudPolicyTemplate) => {
@@ -250,7 +257,7 @@ export function RulesAndTestsView({
     );
   };
 
-  const handleOverwriteTemplate = (tpl: FraudPolicyTemplate) => {
+  const handleOverwriteTemplate = async (tpl: FraudPolicyTemplate) => {
     if (tpl.builtIn) return;
     setTemplateError(null);
     const updated: FraudPolicyTemplate = {
@@ -262,18 +269,24 @@ export function RulesAndTestsView({
       updated,
       ...customTemplates.filter((item) => item.id !== tpl.id),
     ];
-    saveCustomPolicyTemplates(nextTemplates);
+    if (!(await saveCustomPolicyTemplates(nextTemplates))) {
+      setTemplateError('Could not save the template on the server. Nothing was changed.');
+      return;
+    }
     setCustomTemplates(nextTemplates);
     setTemplateNotice(`Overwrote "${tpl.name}" with the current active scoring policy.`);
   };
 
-  const handleDeleteTemplate = (tpl: FraudPolicyTemplate) => {
+  const handleDeleteTemplate = async (tpl: FraudPolicyTemplate) => {
     if (tpl.builtIn) return;
     setTemplateError(null);
     const nextTemplates = customTemplates.filter((item) => item.id !== tpl.id);
-    saveCustomPolicyTemplates(nextTemplates);
+    if (!(await saveCustomPolicyTemplates(nextTemplates))) {
+      setTemplateError('Could not delete the template on the server. Nothing was changed.');
+      return;
+    }
     setCustomTemplates(nextTemplates);
-    setTemplateNotice(`Deleted saved policy template "${tpl.name}" from localStorage.`);
+    setTemplateNotice(`Deleted saved policy template "${tpl.name}".`);
   };
 
   // Automated Mitigation Actions state
@@ -902,7 +915,7 @@ export function RulesAndTestsView({
 
   return (
     <div className="space-y-6">
-      {/* Section 0: Fraud Policy Templates (localStorage) */}
+      {/* Section 0: Fraud Policy Templates (saved on the server) */}
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -913,7 +926,7 @@ export function RulesAndTestsView({
               </h2>
             </div>
             <p className="mt-0.5 text-xs text-neutral-400 font-mono tabular-nums">
-              {customTemplates.length} saved in localStorage · {BUILT_IN_POLICY_TEMPLATES.length} starter presets · Active:{' '}
+              {customTemplates.length} saved on the server · {BUILT_IN_POLICY_TEMPLATES.length} starter presets · Active:{' '}
               <span className="text-neutral-200 font-sans font-medium">
                 {activeTemplateMatch ? activeTemplateMatch.name : 'Unsaved custom policy'}
               </span>
@@ -1030,7 +1043,7 @@ export function RulesAndTestsView({
               {visibleTemplates.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="py-7 px-5 text-center text-neutral-500">
-                    No custom templates saved yet. Tune your thresholds, weights, or mitigation rules below and click &ldquo;Save Current Policy&rdquo; to store a reusable template in localStorage.
+                    No custom templates saved yet. Tune your thresholds, weights, or mitigation rules below and click &ldquo;Save Current Policy&rdquo; to store a reusable template on the server.
                   </td>
                 </tr>
               ) : (

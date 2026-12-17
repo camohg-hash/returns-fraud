@@ -1,3 +1,4 @@
+import { registerCollection } from './db.ts';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
@@ -513,4 +514,28 @@ export function triggerDenyEmailWebhooks(params: {
       signingSecret: params.signingSecret,
     });
   }
+}
+
+// DATABASE PERSISTENCE (alert webhooks and their delivery log). See db.ts.
+export function registerDenyAlertPersistence(): void {
+  registerCollection<DenyEmailWebhook>({
+    table: 'deny_webhooks',
+    id: (w) => w.id,
+    read: () => denyWebhooks,
+    hydrate: (rows) => {
+      denyWebhooks.length = 0;
+      denyWebhooks.push(...rows);
+    },
+  });
+  registerCollection<DenyAlertDelivery>({
+    table: 'alert_deliveries',
+    id: (d) => d.delivery_id,
+    immutable: true,
+    read: () => alertDeliveries,
+    hydrate: (rows) => {
+      alertDeliveries.length = 0;
+      alertDeliveries.push(...rows.slice(0, MAX_ALERT_DELIVERIES));
+    },
+    loadLimit: MAX_ALERT_DELIVERIES,
+  });
 }

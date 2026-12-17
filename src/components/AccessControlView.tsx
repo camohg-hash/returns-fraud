@@ -40,14 +40,6 @@ import type {
   RbacAuditRecord,
   UserRole,
 } from '../engine/rbac';
-import {
-  FIREBASE_PROJECT_ID,
-  createFirestoreMerchantOnboarding,
-  listFirestoreMerchantOnboardings,
-  listFirestoreRbacAudit,
-  listFirestoreUsers,
-  updateFirestoreUserRole,
-} from '../firebase';
 
 import { QrCodeDisplay } from './QrCodeDisplay';
 import { appendInteractionEvent } from '../hooks/useInteractionAnalytics';
@@ -115,7 +107,6 @@ export function AccessControlView({
 }: AccessControlViewProps) {
   const canManageUsers =
     hasPermission(currentUser.role, 'rbac:manage_users') || Boolean(currentUser.isAdmin);
-  const isFirebaseSession = currentUser.authSource !== 'server_password';
 
   const [users, setUsers] = useState<AuthenticatedUser[]>([currentUser]);
   const [onboardings, setOnboardings] = useState<MerchantOnboardingRecord[]>([]);
@@ -181,17 +172,6 @@ export function AccessControlView({
       const mergedUsers = new Map<string, AuthenticatedUser>();
       const mergedMerchants = new Map<string, MerchantOnboardingRecord>();
       const mergedAudits = new Map<string, RbacAuditRecord>();
-
-      if (isFirebaseSession) {
-        const [fbUsers, fbMerchants, fbAudit] = await Promise.all([
-          listFirestoreUsers(currentUser).catch(() => []),
-          listFirestoreMerchantOnboardings(currentUser).catch(() => []),
-          listFirestoreRbacAudit(currentUser).catch(() => []),
-        ]);
-        for (const u of fbUsers) mergedUsers.set(u.userId, u);
-        for (const m of fbMerchants) mergedMerchants.set(m.onboardingId, m);
-        for (const a of fbAudit) mergedAudits.set(a.eventId, a);
-      }
 
       if (authToken) {
         const headers: Record<string, string> = {
@@ -278,7 +258,7 @@ export function AccessControlView({
     } finally {
       setLoading(false);
     }
-  }, [authToken, currentUser, isFirebaseSession]);
+  }, [authToken, currentUser]);
 
   useEffect(() => {
     void loadDirectory();
@@ -298,25 +278,7 @@ export function AccessControlView({
     if (!canManageUsers) return;
     setError(null);
     try {
-      if (isFirebaseSession && target.authSource !== 'server_password') {
-        await updateFirestoreUserRole({
-          targetUid: target.uid,
-          role: nextRole,
-          status: nextStatus,
-        });
-        const updated: AuthenticatedUser = {
-          ...target,
-          role: nextRole,
-          scopes: [...ROLE_DEFINITIONS[nextRole].scopes],
-          status: nextStatus,
-          updatedAt: new Date().toISOString(),
-        };
-        setUsers((prev) => prev.map((u) => (u.uid === target.uid ? updated : u)));
-        if (target.uid === currentUser.uid) {
-          onUserUpdated(updated);
-        }
-        setFeedback(`Updated ${target.userId} to ${ROLE_DEFINITIONS[nextRole].label}.`);
-      } else if (authToken) {
+      if (authToken) {
         const res = await fetch(
           `/api/auth/users/${encodeURIComponent(target.userId)}/role`,
           {
@@ -722,16 +684,6 @@ export function AccessControlView({
       if (!res.ok || !data.ok || !data.onboarding) {
         setError(data.error ?? 'Backend verification rejected merchant onboarding.');
         return;
-      }
-
-      if (isFirebaseSession) {
-        await createFirestoreMerchantOnboarding({
-          actor: currentUser,
-          merchantName,
-          storeDomain,
-          platform,
-          requestedScopes: selectedScopes,
-        }).catch(() => {});
       }
 
       setMerchantName('');
@@ -1266,7 +1218,7 @@ export function AccessControlView({
               <span className="font-mono text-neutral-200">
                 only_request, read_orders, read_customers, read_returns, read_users
               </span>
-              . Write scopes are automatically rejected at both the API and Firestore rules layers.
+              . Write scopes are automatically rejected by the server.
             </p>
           </div>
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md whitespace-nowrap">
@@ -1804,23 +1756,6 @@ export function AccessControlView({
           )}
         </section>
 
-        <section className="lg:col-span-5 bg-neutral-950 border border-neutral-800 rounded-lg p-5 space-y-3">
-          <div className="flex items-center gap-2 text-xs font-medium text-white">
-            <KeyRound size={14} className="text-neutral-300" aria-hidden="true" />
-            <span>Firebase Console Provider Setup</span>
-          </div>
-          <p className="text-xs text-neutral-400 leading-relaxed">
-            Google Sign-In and Firestore RBAC rules (including read-only merchant onboarding scope
-            enforcement) are live for project{' '}
-            <span className="font-mono text-neutral-200">{FIREBASE_PROJECT_ID}</span>. To also
-            enable native Firebase Email/Password auth:
-          </p>
-          <ol className="text-xs text-neutral-300 space-y-1.5 list-decimal list-inside">
-            <li>Open the Firebase Console for project {FIREBASE_PROJECT_ID}.</li>
-            <li>Go to Build &rarr; Authentication &rarr; Sign-in method.</li>
-            <li>Enable the Email/Password provider and click Save.</li>
-          </ol>
-        </section>
       </div>
     </div>
   );

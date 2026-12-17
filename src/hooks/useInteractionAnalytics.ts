@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
+import { deleteWorkspaceMany, listWorkspace, putWorkspace } from '../workspaceApi';
 import type { AuthenticatedUser, UserRole, WorkspaceViewId } from '../engine/rbac';
 
 export type InteractionCategory =
@@ -56,7 +57,6 @@ export interface AnalyticsSummary {
   hourlyBuckets: AnalyticsHourlyBucket[];
 }
 
-const STORAGE_KEY = 'tudu_interaction_analytics_v1';
 const MAX_STORED_EVENTS = 500;
 const SENSITIVE_KEY_PATTERN = /(password|token|secret|key|auth|cookie|totp|recovery)/i;
 
@@ -101,54 +101,49 @@ function sanitizeMetadata(
   return Object.keys(clean).length > 0 ? clean : undefined;
 }
 
+// Usage events are saved on the server (PostgreSQL). The browser only keeps a copy in memory.
 function loadEventsFromStorage(): InteractionEvent[] {
-  if (cachedEvents !== null) return cachedEvents;
-  if (typeof window === 'undefined') {
-    cachedEvents = [];
-    return cachedEvents;
-  }
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      cachedEvents = [];
-      return cachedEvents;
-    }
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      cachedEvents = [];
-      return cachedEvents;
-    }
-    cachedEvents = parsed
-      .filter(
-        (item): item is InteractionEvent =>
-          Boolean(item) &&
-          typeof item === 'object' &&
-          typeof (item as InteractionEvent).id === 'string' &&
-          typeof (item as InteractionEvent).timestamp === 'string' &&
-          typeof (item as InteractionEvent).category === 'string' &&
-          typeof (item as InteractionEvent).action === 'string' &&
-          typeof (item as InteractionEvent).label === 'string'
-      )
-      .slice(0, MAX_STORED_EVENTS);
-    return cachedEvents;
-  } catch {
-    cachedEvents = [];
-    return cachedEvents;
-  }
+  if (cachedEvents === null) cachedEvents = [];
+  return cachedEvents;
+}
+
+function isInteractionEvent(item: unknown): item is InteractionEvent {
+  return (
+    Boolean(item) &&
+    typeof item === 'object' &&
+    typeof (item as InteractionEvent).id === 'string' &&
+    typeof (item as InteractionEvent).timestamp === 'string' &&
+    typeof (item as InteractionEvent).category === 'string' &&
+    typeof (item as InteractionEvent).action === 'string' &&
+    typeof (item as InteractionEvent).label === 'string'
+  );
+}
+
+function notifyListeners(): void {
+  for (const listener of listeners) listener();
+}
+
+/** Load this person's saved usage events from the server. Call after sign-in. */
+export async function hydrateInteractionEvents(): Promise<void> {
+  const records = await listWorkspace<unknown>('analytics_event');
+  const events = records
+    .map((r) => r.data)
+    .filter(isInteractionEvent)
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+    .slice(0, MAX_STORED_EVENTS);
+  cachedEvents = events;
+  notifyListeners();
+}
+
+/** Forget the in-memory copy (used on sign-out). */
+export function resetInteractionEvents(): void {
+  cachedEvents = [];
+  notifyListeners();
 }
 
 function persistAndNotify(nextEvents: InteractionEvent[]): void {
   cachedEvents = nextEvents;
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextEvents));
-    } catch {
-      // Ignore storage quota / privacy mode errors
-    }
-  }
-  for (const listener of listeners) {
-    listener();
-  }
+  notifyListeners();
 }
 
 function subscribe(listener: () => void): () => void {
@@ -186,6 +181,7 @@ export function appendInteractionEvent(input: {
   const current = loadEventsFromStorage();
   const next = [event, ...current].slice(0, MAX_STORED_EVENTS);
   persistAndNotify(next);
+  void putWorkspace('analytics_event', event.id, event);
   return event;
 }
 
@@ -225,6 +221,7 @@ export function clearInteractionAnalytics(): void {
   lastRecordedSearchKey = '';
   lastRecordedSearchAt = 0;
   persistAndNotify([]);
+  void deleteWorkspaceMany('analytics_event');
 }
 
 export function computeAnalyticsSummary(events: InteractionEvent[]): AnalyticsSummary {

@@ -29,7 +29,7 @@ import {
 import { QrCodeDisplay } from './QrCodeDisplay';
 import { TuduLogo } from './TuduLogo';
 
-export const MERCHANT_VERIFICATION_EMAIL = 'camohg@gmail.com';
+export const MERCHANT_VERIFICATION_EMAIL: string = String(import.meta.env.VITE_ADMIN_EMAIL ?? '').trim();
 
 export interface PendingQrAuthRequest {
   sessionId: string;
@@ -518,16 +518,8 @@ export function AuthGateView({
     setNotice(null);
     setGoogleLoading(true);
     try {
-      const fbProfile = await signInWithGoogleFirebase();
-      if (!fbProfile) {
-        // Redirecting to Google Sign-In on mobile browser
-        return;
-      }
-      const currentFbUser = auth.currentUser;
-      if (!currentFbUser) {
-        throw new Error('Unable to verify Google session.');
-      }
-      const verified = await verifyGoogleSessionWithBackend(currentFbUser, fbProfile);
+      const currentFbUser = await signInWithGoogleFirebase();
+      const verified = await verifyGoogleSessionWithBackend(currentFbUser);
       onAuthenticated(verified.user, verified.token);
     } catch (err) {
       // Fail closed if backend verification fails

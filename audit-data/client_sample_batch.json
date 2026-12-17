@@ -1,0 +1,1022 @@
+[
+  {
+    "request_id": "R0001",
+    "customer": {
+      "customer_id": "C1001",
+      "email": "c1001@example.test",
+      "account_created": "2024-08-13",
+      "lifetime_orders": 10,
+      "lifetime_returns": 1,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 1
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0001",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 59.99,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-28",
+    "return_date": "2026-11-03",
+    "reason": "wrong_size",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S01",
+    "return_store_id": "S01"
+  },
+  {
+    "request_id": "R0002",
+    "customer": {
+      "customer_id": "C1002",
+      "email": "c1002@example.test",
+      "account_created": "2025-08-30",
+      "lifetime_orders": 0,
+      "lifetime_returns": 0,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 0
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0002",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 249,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-20",
+    "return_date": "2026-11-03",
+    "reason": "defective",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S02",
+    "return_store_id": "S02"
+  },
+  {
+    "request_id": "R0003",
+    "customer": {
+      "customer_id": "C1003",
+      "email": "c1003@example.test",
+      "account_created": "2026-09-20",
+      "lifetime_orders": 11,
+      "lifetime_returns": 9,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 9
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0003",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 129,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-02",
+    "return_date": "2026-11-04",
+    "reason": "wrong_size",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "store_credit",
+    "purchase_store_id": "S01",
+    "return_store_id": "S01"
+  },
+  {
+    "request_id": "R0004",
+    "customer": {
+      "customer_id": "C1004",
+      "email": "c1004@example.test",
+      "account_created": "2026-10-15",
+      "lifetime_orders": 7,
+      "lifetime_returns": 5,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 5
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0004",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 899,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-01",
+    "return_date": "2026-11-04",
+    "reason": "changed_mind",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": true,
+    "receipt_tampered": false,
+    "refund_method": "gift_card",
+    "purchase_store_id": "S03",
+    "return_store_id": "S03"
+  },
+  {
+    "request_id": "R0005",
+    "customer": {
+      "customer_id": "C1005",
+      "email": "c1005@example.test",
+      "account_created": "2023-07-24",
+      "lifetime_orders": 13,
+      "lifetime_returns": 2,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 2
+    },
+    "items": [
+      {
+        "sku": "HOME-R0005",
+        "name": "Home",
+        "category": "home",
+        "unit_price": 45.5,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-01",
+    "return_date": "2026-11-05",
+    "reason": "not_as_described",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S02",
+    "return_store_id": "S02"
+  },
+  {
+    "request_id": "R0006",
+    "customer": {
+      "customer_id": "C1006",
+      "email": "c1006@example.test",
+      "account_created": "2026-10-21",
+      "lifetime_orders": 11,
+      "lifetime_returns": 7,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 7
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0006",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 599,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-30",
+    "return_date": "2026-11-05",
+    "reason": "empty_box",
+    "opened": false,
+    "original_packaging": false,
+    "wear_detected": false,
+    "empty_box_confirmed": true,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S04",
+    "return_store_id": "S04"
+  },
+  {
+    "request_id": "R0007",
+    "customer": {
+      "customer_id": "C1007",
+      "email": "c1007@example.test",
+      "account_created": "2025-02-04",
+      "lifetime_orders": 20,
+      "lifetime_returns": 1,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 1
+    },
+    "items": [
+      {
+        "sku": "BEAUTY-R0007",
+        "name": "Beauty",
+        "category": "beauty",
+        "unit_price": 32,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-03",
+    "return_date": "2026-11-06",
+    "reason": "not_as_described",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S01",
+    "return_store_id": "S01"
+  },
+  {
+    "request_id": "R0008",
+    "customer": {
+      "customer_id": "C1008",
+      "email": "c1008@example.test",
+      "account_created": "2026-09-07",
+      "lifetime_orders": 11,
+      "lifetime_returns": 6,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 6
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0008",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 89,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-25",
+    "return_date": "2026-11-06",
+    "reason": "wrong_size",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": true,
+    "refund_method": "store_credit",
+    "purchase_store_id": "S05",
+    "return_store_id": "S05"
+  },
+  {
+    "request_id": "R0009",
+    "customer": {
+      "customer_id": "C1009",
+      "email": "c1009@example.test",
+      "account_created": "2026-01-11",
+      "lifetime_orders": 0,
+      "lifetime_returns": 0,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 0
+    },
+    "items": [
+      {
+        "sku": "TOYS-R0009",
+        "name": "Toys",
+        "category": "toys",
+        "unit_price": 24.99,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-05",
+    "return_date": "2026-11-07",
+    "reason": "changed_mind",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": true,
+    "receipt_tampered": false,
+    "refund_method": "store_credit",
+    "purchase_store_id": "S03",
+    "return_store_id": "S03"
+  },
+  {
+    "request_id": "R0010",
+    "customer": {
+      "customer_id": "C1010",
+      "email": "c1010@example.test",
+      "account_created": "2026-10-03",
+      "lifetime_orders": 6,
+      "lifetime_returns": 4,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 4
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0010",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 1299,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-10",
+    "return_date": "2026-11-07",
+    "reason": "defective",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": true,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S02",
+    "return_store_id": "S02"
+  },
+  {
+    "request_id": "R0011",
+    "customer": {
+      "customer_id": "C1011",
+      "email": "c1011@example.test",
+      "account_created": "2024-04-02",
+      "lifetime_orders": 15,
+      "lifetime_returns": 3,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 3
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0011",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 74,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-06",
+    "return_date": "2026-11-08",
+    "reason": "changed_mind",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S04",
+    "return_store_id": "S04"
+  },
+  {
+    "request_id": "R0012",
+    "customer": {
+      "customer_id": "C1012",
+      "email": "c1012@example.test",
+      "account_created": "2026-08-10",
+      "lifetime_orders": 13,
+      "lifetime_returns": 11,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 11
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0012",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 159,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-01",
+    "return_date": "2026-11-08",
+    "reason": "changed_mind",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": true,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S01",
+    "return_store_id": "S01"
+  },
+  {
+    "request_id": "R0013",
+    "customer": {
+      "customer_id": "C1013",
+      "email": "c1013@example.test",
+      "account_created": "2024-12-09",
+      "lifetime_orders": 13,
+      "lifetime_returns": 1,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 1
+    },
+    "items": [
+      {
+        "sku": "HOME-R0013",
+        "name": "Home",
+        "category": "home",
+        "unit_price": 210,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-29",
+    "return_date": "2026-11-09",
+    "reason": "damaged",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S05",
+    "return_store_id": "S05"
+  },
+  {
+    "request_id": "R0014",
+    "customer": {
+      "customer_id": "C1014",
+      "email": "c1014@example.test",
+      "account_created": "2026-10-15",
+      "lifetime_orders": 10,
+      "lifetime_returns": 8,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 8
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0014",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 349,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-08",
+    "return_date": "2026-11-09",
+    "reason": "changed_mind",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "gift_card",
+    "purchase_store_id": "S03",
+    "return_store_id": "S03"
+  },
+  {
+    "request_id": "R0015",
+    "customer": {
+      "customer_id": "C1015",
+      "email": "c1015@example.test",
+      "account_created": "2025-06-08",
+      "lifetime_orders": 17,
+      "lifetime_returns": 2,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 2
+    },
+    "items": [
+      {
+        "sku": "BEAUTY-R0015",
+        "name": "Beauty",
+        "category": "beauty",
+        "unit_price": 48,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-02",
+    "return_date": "2026-11-10",
+    "reason": "not_as_described",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S02",
+    "return_store_id": "S02"
+  },
+  {
+    "request_id": "R0016",
+    "customer": {
+      "customer_id": "C1016",
+      "email": "c1016@example.test",
+      "account_created": "2026-10-29",
+      "lifetime_orders": 10,
+      "lifetime_returns": 6,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 6
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0016",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 479,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-15",
+    "return_date": "2026-11-10",
+    "reason": "empty_box",
+    "opened": false,
+    "original_packaging": false,
+    "wear_detected": false,
+    "empty_box_confirmed": true,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S04",
+    "return_store_id": "S04"
+  },
+  {
+    "request_id": "R0017",
+    "customer": {
+      "customer_id": "C1017",
+      "email": "c1017@example.test",
+      "account_created": "2022-10-03",
+      "lifetime_orders": 11,
+      "lifetime_returns": 1,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 1
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0017",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 99,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-07",
+    "return_date": "2026-11-11",
+    "reason": "wrong_size",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S01",
+    "return_store_id": "S01"
+  },
+  {
+    "request_id": "R0018",
+    "customer": {
+      "customer_id": "C1018",
+      "email": "c1018@example.test",
+      "account_created": "2026-04-15",
+      "lifetime_orders": 0,
+      "lifetime_returns": 0,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 0
+    },
+    "items": [
+      {
+        "sku": "HOME-R0018",
+        "name": "Home",
+        "category": "home",
+        "unit_price": 65,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-09",
+    "return_date": "2026-11-11",
+    "reason": "defective",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S05",
+    "return_store_id": "S05"
+  },
+  {
+    "request_id": "R0019",
+    "customer": {
+      "customer_id": "C1019",
+      "email": "c1019@example.test",
+      "account_created": "2026-09-03",
+      "lifetime_orders": 13,
+      "lifetime_returns": 10,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 10
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0019",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 139,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-04",
+    "return_date": "2026-11-12",
+    "reason": "changed_mind",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": true,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "store_credit",
+    "purchase_store_id": "S03",
+    "return_store_id": "S03"
+  },
+  {
+    "request_id": "R0020",
+    "customer": {
+      "customer_id": "C1020",
+      "email": "c1020@example.test",
+      "account_created": "2026-10-25",
+      "lifetime_orders": 6,
+      "lifetime_returns": 3,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 3
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0020",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 729,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-10-22",
+    "return_date": "2026-11-12",
+    "reason": "changed_mind",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": true,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S02",
+    "return_store_id": "S02"
+  },
+  {
+    "request_id": "R0021",
+    "customer": {
+      "customer_id": "C1021",
+      "email": "c1021@example.test",
+      "account_created": "2023-11-09",
+      "lifetime_orders": 11,
+      "lifetime_returns": 7,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 7
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0021",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 110,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-10",
+    "return_date": "2026-11-13",
+    "reason": "wrong_size",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S01",
+    "return_store_id": "S01"
+  },
+  {
+    "request_id": "R0022",
+    "customer": {
+      "customer_id": "C1022",
+      "email": "c1022@example.test",
+      "account_created": "2024-05-27",
+      "lifetime_orders": 17,
+      "lifetime_returns": 1,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 1
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0022",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 319,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-05",
+    "return_date": "2026-11-13",
+    "reason": "defective",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S04",
+    "return_store_id": "S04"
+  },
+  {
+    "request_id": "R0023",
+    "customer": {
+      "customer_id": "C1023",
+      "email": "c1023@example.test",
+      "account_created": "2025-02-12",
+      "lifetime_orders": 11,
+      "lifetime_returns": 2,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 2
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0023",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 1099,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-02",
+    "return_date": "2026-11-14",
+    "reason": "changed_mind",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": true,
+    "receipt_tampered": false,
+    "refund_method": "gift_card",
+    "purchase_store_id": "S02",
+    "return_store_id": "S02"
+  },
+  {
+    "request_id": "R0024",
+    "customer": {
+      "customer_id": "C1024",
+      "email": "c1024@example.test",
+      "account_created": "2026-02-27",
+      "lifetime_orders": 0,
+      "lifetime_returns": 0,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 0
+    },
+    "items": [
+      {
+        "sku": "HOME-R0024",
+        "name": "Home",
+        "category": "home",
+        "unit_price": 38,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-12",
+    "return_date": "2026-11-14",
+    "reason": "not_as_described",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S03",
+    "return_store_id": "S03"
+  },
+  {
+    "request_id": "R0025",
+    "customer": {
+      "customer_id": "C1025",
+      "email": "c1025@example.test",
+      "account_created": "2026-09-21",
+      "lifetime_orders": 10,
+      "lifetime_returns": 5,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 5
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0025",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 92,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-08",
+    "return_date": "2026-11-15",
+    "reason": "wrong_size",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": true,
+    "refund_method": "store_credit",
+    "purchase_store_id": "S05",
+    "return_store_id": "S05"
+  },
+  {
+    "request_id": "R0026",
+    "customer": {
+      "customer_id": "C1026",
+      "email": "c1026@example.test",
+      "account_created": "2024-11-15",
+      "lifetime_orders": 14,
+      "lifetime_returns": 2,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 2
+    },
+    "items": [
+      {
+        "sku": "BEAUTY-R0026",
+        "name": "Beauty",
+        "category": "beauty",
+        "unit_price": 56,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-13",
+    "return_date": "2026-11-15",
+    "reason": "not_as_described",
+    "opened": true,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S01",
+    "return_store_id": "S01"
+  },
+  {
+    "request_id": "R0027",
+    "customer": {
+      "customer_id": "C1027",
+      "email": "c1027@example.test",
+      "account_created": "2026-10-25",
+      "lifetime_orders": 8,
+      "lifetime_returns": 4,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 4
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0027",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 689,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-04",
+    "return_date": "2026-11-16",
+    "reason": "empty_box",
+    "opened": false,
+    "original_packaging": false,
+    "wear_detected": false,
+    "empty_box_confirmed": true,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S04",
+    "return_store_id": "S04"
+  },
+  {
+    "request_id": "R0028",
+    "customer": {
+      "customer_id": "C1028",
+      "email": "c1028@example.test",
+      "account_created": "2025-10-02",
+      "lifetime_orders": 10,
+      "lifetime_returns": 3,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 3
+    },
+    "items": [
+      {
+        "sku": "TOYS-R0028",
+        "name": "Toys",
+        "category": "toys",
+        "unit_price": 49,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-14",
+    "return_date": "2026-11-16",
+    "reason": "changed_mind",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": true,
+    "receipt_tampered": false,
+    "refund_method": "store_credit",
+    "purchase_store_id": "S02",
+    "return_store_id": "S02"
+  },
+  {
+    "request_id": "R0029",
+    "customer": {
+      "customer_id": "C1029",
+      "email": "c1029@example.test",
+      "account_created": "2026-09-30",
+      "lifetime_orders": 10,
+      "lifetime_returns": 6,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 6
+    },
+    "items": [
+      {
+        "sku": "ELECTRONICS-R0029",
+        "name": "Electronics",
+        "category": "electronics",
+        "unit_price": 849,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-10",
+    "return_date": "2026-11-17",
+    "reason": "defective",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": true,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S03",
+    "return_store_id": "S03"
+  },
+  {
+    "request_id": "R0030",
+    "customer": {
+      "customer_id": "C1030",
+      "email": "c1030@example.test",
+      "account_created": "2023-03-08",
+      "lifetime_orders": 14,
+      "lifetime_returns": 1,
+      "prior_fraud_flags": 0,
+      "returns_last_90_days": 1
+    },
+    "items": [
+      {
+        "sku": "APPAREL-R0030",
+        "name": "Apparel",
+        "category": "apparel",
+        "unit_price": 68,
+        "quantity": 1
+      }
+    ],
+    "order_date": "2026-11-15",
+    "return_date": "2026-11-17",
+    "reason": "changed_mind",
+    "opened": false,
+    "original_packaging": true,
+    "wear_detected": false,
+    "empty_box_confirmed": false,
+    "serial_mismatch": false,
+    "no_receipt_return": false,
+    "receipt_tampered": false,
+    "refund_method": "original_payment",
+    "purchase_store_id": "S05",
+    "return_store_id": "S05"
+  }
+]

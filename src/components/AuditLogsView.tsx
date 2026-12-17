@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listWorkspace, putWorkspaceBulk } from '../workspaceApi';
 import { recordSearchInteraction } from '../hooks/useInteractionAnalytics';
 import {
   ArrowUpDown,
@@ -84,20 +85,6 @@ type ReviewFilter = 'all' | ReviewStatus;
 type InspectorTab = 'request_json' | 'structured' | 'full_record';
 type CaseReviewRecord = AuditCaseReviewRecord;
 
-const REVIEW_STORAGE_KEY = 'returns_fraud_audit_reviews_v1';
-
-function loadStoredReviews(): Record<string, CaseReviewRecord> {
-  try {
-    const raw = window.localStorage.getItem(REVIEW_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, CaseReviewRecord>;
-    if (!parsed || typeof parsed !== 'object') return {};
-    return parsed;
-  } catch {
-    return {};
-  }
-}
-
 function formatUtcTimestamp(iso: string): { date: string; time: string; full: string } {
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) {
@@ -148,9 +135,10 @@ export function AuditLogsView({
     null
   );
   const [clearingServer, setClearingServer] = useState(false);
-  const [reviews, setReviews] = useState<Record<string, CaseReviewRecord>>(() =>
-    loadStoredReviews()
-  );
+  const [reviews, setReviews] = useState<Record<string, CaseReviewRecord>>({});
+  // Case reviews are saved on the server (PostgreSQL). `savedReviews` remembers what the server has.
+  const savedReviews = useRef<Record<string, string>>({});
+  const [reviewsLoaded, setReviewsLoaded] = useState(false);
 
   const dossierRef = useRef<HTMLElement | null>(null);
   const globalSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -169,12 +157,41 @@ export function AuditLogsView({
   }, []);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(REVIEW_STORAGE_KEY, JSON.stringify(reviews));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [reviews]);
+    let cancelled = false;
+    void listWorkspace<CaseReviewRecord>('case_review').then((records) => {
+      if (cancelled) return;
+      const loaded: Record<string, CaseReviewRecord> = {};
+      const known: Record<string, string> = {};
+      for (const rec of records) {
+        if (rec.data && typeof rec.data === 'object') {
+          loaded[rec.id] = rec.data;
+          known[rec.id] = JSON.stringify(rec.data);
+        }
+      }
+      savedReviews.current = known;
+      setReviews(loaded);
+      setReviewsLoaded(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!reviewsLoaded) return;
+    const changed = Object.entries(reviews).filter(
+      ([id, rec]) => savedReviews.current[id] !== JSON.stringify(rec)
+    );
+    if (changed.length === 0) return;
+    void putWorkspaceBulk(
+      'case_review',
+      changed.map(([id, data]) => ({ id, data }))
+    ).then((res) => {
+      if (res.ok) {
+        for (const [id, data] of changed) savedReviews.current[id] = JSON.stringify(data);
+      }
+    });
+  }, [reviews, reviewsLoaded]);
 
   const fetchServerDecisions = useCallback(async () => {
     setLoadingServer(true);
