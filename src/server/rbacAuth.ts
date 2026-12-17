@@ -128,8 +128,7 @@ if (!BOOTSTRAPPED_ADMIN_EMAIL) {
   console.warn('[auth] ADMIN_EMAIL is not set: nobody can sign in as the platform administrator.');
 }
 export const VERIFICATION_ADMIN_EMAIL = BOOTSTRAPPED_ADMIN_EMAIL;
-const GOOGLE_SECURETOKEN_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v1/certs';
 
 const ALLOWED_MERCHANT_PLATFORMS = new Set<MerchantOnboardingRecord['platform']>([
   'shopify',
@@ -139,10 +138,8 @@ const ALLOWED_MERCHANT_PLATFORMS = new Set<MerchantOnboardingRecord['platform']>
   'custom',
 ]);
 
-// Firebase project ID (public) used to verify Google sign-in tokens. Set FIREBASE_PROJECT_ID in .env.
-const FIREBASE_PROJECT_ID: string = (
-  process.env.FIREBASE_PROJECT_ID ?? process.env.VITE_FIREBASE_PROJECT_ID ?? ''
-).trim();
+// Our Google OAuth Client ID (public). Google ID tokens must be issued for this exact ID.
+const GOOGLE_CLIENT_ID: string = (process.env.GOOGLE_CLIENT_ID ?? process.env.VITE_GOOGLE_CLIENT_ID ?? '').trim();
 
 // Signing secret: AUTH_SESSION_SECRET if set. Otherwise a random 256-bit key that is
 // generated once and saved in the database (see registerAuthPersistence), so sessions
@@ -171,7 +168,7 @@ let claimedAdminKeySalt: string | null = null;
 let claimedAdminKeyHash: string | null = null;
 let claimedAdminKeyAt: string | null = null;
 
-// Cached Google public X.509 certificates for Firebase ID token verification
+// Cached Google public X.509 certificates for Google ID token verification
 let googleCertCache: GoogleCertCache | null = null;
 
 // =========================================================================
@@ -1386,16 +1383,16 @@ async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<stri
     return googleCertCache.certs;
   }
 
-  const response = await fetch(GOOGLE_SECURETOKEN_CERTS_URL, {
+  const response = await fetch(GOOGLE_CERTS_URL, {
     method: 'GET',
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) {
-    throw new Error('Unable to retrieve Google Firebase signing certificates.');
+    throw new Error('Unable to retrieve Google signing certificates.');
   }
   const certs = (await response.json()) as Record<string, string>;
   if (!certs || typeof certs !== 'object' || Object.keys(certs).length === 0) {
-    throw new Error('Received empty Google Firebase certificate set.');
+    throw new Error('Received empty Google certificate set.');
   }
 
   const cacheControl = response.headers.get('cache-control') ?? '';
@@ -1447,7 +1444,7 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
 > {
   const rawToken = (params.idToken ?? '').trim();
   if (!rawToken) {
-    return { ok: false, status: 401, error: 'Missing Google Firebase ID token for backend verification.' };
+    return { ok: false, status: 401, error: 'Missing Google ID token for backend verification.' };
   }
 
   let verifiedClaims: {
@@ -1471,11 +1468,11 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
   } else {
     const parts = rawToken.split('.');
     if (parts.length !== 3) {
-      return { ok: false, status: 401, error: 'Malformed Firebase ID token.' };
+      return { ok: false, status: 401, error: 'Malformed Google ID token.' };
     }
     const [encodedHeader, encodedPayload, encodedSig] = parts;
     if (!encodedHeader || !encodedPayload || !encodedSig) {
-      return { ok: false, status: 401, error: 'Malformed Firebase ID token.' };
+      return { ok: false, status: 401, error: 'Malformed Google ID token.' };
     }
 
     let header: { alg?: unknown; kid?: unknown };
@@ -1490,7 +1487,6 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
       exp?: unknown;
       iat?: unknown;
       auth_time?: unknown;
-      firebase?: { sign_in_provider?: unknown };
     };
     try {
       header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf8')) as {
@@ -1499,15 +1495,15 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
       };
       payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as typeof payload;
     } catch {
-      return { ok: false, status: 401, error: 'Unable to decode Firebase ID token.' };
+      return { ok: false, status: 401, error: 'Unable to decode Google ID token.' };
     }
 
     if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
-      return { ok: false, status: 401, error: 'Unsupported Firebase ID token algorithm or missing key ID.' };
+      return { ok: false, status: 401, error: 'Unsupported Google ID token algorithm or missing key ID.' };
     }
 
-    if (!FIREBASE_PROJECT_ID) {
-      return { ok: false, status: 503, error: 'Firebase project configuration is unavailable on the server.' };
+    if (!GOOGLE_CLIENT_ID) {
+      return { ok: false, status: 503, error: 'Google sign-in is not configured on the server (GOOGLE_CLIENT_ID).' };
     }
 
     let certPem: string | undefined;
@@ -1527,7 +1523,7 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     }
 
     if (!certPem) {
-      return { ok: false, status: 401, error: 'Firebase ID token key ID is unrecognized.' };
+      return { ok: false, status: 401, error: 'Google ID token key ID is unrecognized.' };
     }
 
     try {
@@ -1536,28 +1532,27 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
       verifier.end();
       const sigBuf = Buffer.from(encodedSig, 'base64url');
       if (!verifier.verify(certPem, sigBuf)) {
-        return { ok: false, status: 401, error: 'Invalid Firebase ID token cryptographic signature.' };
+        return { ok: false, status: 401, error: 'Invalid Google ID token cryptographic signature.' };
       }
     } catch {
-      return { ok: false, status: 401, error: 'Failed to verify Firebase ID token signature.' };
+      return { ok: false, status: 401, error: 'Failed to verify Google ID token signature.' };
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
-    if (payload.aud !== FIREBASE_PROJECT_ID) {
-      return { ok: false, status: 401, error: 'Firebase ID token audience mismatch.' };
+    if (payload.aud !== GOOGLE_CLIENT_ID) {
+      return { ok: false, status: 401, error: 'Google ID token audience mismatch.' };
     }
-    if (payload.iss !== expectedIssuer) {
-      return { ok: false, status: 401, error: 'Firebase ID token issuer mismatch.' };
+    if (payload.iss !== 'https://accounts.google.com' && payload.iss !== 'accounts.google.com') {
+      return { ok: false, status: 401, error: 'Google ID token issuer mismatch.' };
     }
     if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-      return { ok: false, status: 401, error: 'Firebase ID token has expired.' };
+      return { ok: false, status: 401, error: 'Google ID token has expired.' };
     }
     if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
-      return { ok: false, status: 401, error: 'Firebase ID token issued-at timestamp is invalid.' };
+      return { ok: false, status: 401, error: 'Google ID token issued-at timestamp is invalid.' };
     }
     if (typeof payload.sub !== 'string' || payload.sub.length === 0 || payload.sub.length > 128) {
-      return { ok: false, status: 401, error: 'Firebase ID token subject is invalid.' };
+      return { ok: false, status: 401, error: 'Google ID token subject is invalid.' };
     }
     if (typeof payload.email !== 'string' || !payload.email.includes('@')) {
       return { ok: false, status: 403, error: 'Verified email address is required for Google sign-in.' };
@@ -1565,20 +1560,14 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     if (payload.email_verified !== true) {
       return { ok: false, status: 403, error: 'Google account email must be verified before access is granted.' };
     }
-    const provider =
-      typeof payload.firebase?.sign_in_provider === 'string'
-        ? payload.firebase.sign_in_provider
-        : '';
-    if (provider && provider !== 'google.com') {
-      return { ok: false, status: 403, error: 'Only Google SSO tokens are accepted on this endpoint.' };
-    }
+    const provider = 'google.com';
 
     verifiedClaims = {
       uid: payload.sub,
       email: payload.email,
       emailVerified: true,
       name: typeof payload.name === 'string' ? payload.name : undefined,
-      provider: provider || 'google.com',
+      provider,
     };
   }
 
@@ -1614,7 +1603,7 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
       scopes: getScopesForRole(role),
       storeId: '',
       status: 'active',
-      authSource: 'firebase_google',
+      authSource: 'google',
       email: verifiedClaims.email,
       isAdmin: isBootstrappedAdmin,
       verificationStatus: isBootstrappedAdmin ? 'verified' : 'pending_verification',
@@ -1633,7 +1622,7 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     accountsByUserId.set(userId, account);
   } else {
     account.uid = verifiedClaims.uid;
-    account.authSource = 'firebase_google';
+    account.authSource = 'google';
     account.email = verifiedClaims.email;
     account.isAdmin = isBootstrappedAdmin || account.isAdmin;
     if (isBootstrappedAdmin) {

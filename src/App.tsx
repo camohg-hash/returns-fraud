@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentType } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
 import {
   BarChart3,
   ClipboardList,
@@ -55,13 +54,7 @@ import {
   type FleetScaleSummary,
   type MerchantTenant,
 } from './engine/tenants';
-import {
-  VerificationRequiredError,
-  auth,
-  resolveGoogleRedirectResult,
-  signOutFirebase,
-  verifyGoogleSessionWithBackend,
-} from './firebase';
+import { disableGoogleAutoSignIn } from './googleSignIn';
 import {
   AuthGateView,
   buildVerificationMailtoHref,
@@ -1507,60 +1500,9 @@ function AuthGatedApp() {
 
   const qrSessionActiveRef = useRef(false);
 
+  // Nothing is restored from the browser: the person signs in each visit, so the app is ready at once.
   useEffect(() => {
-    void resolveGoogleRedirectResult();
-    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
-      if (!fbUser) {
-        setAuthUser((prev) =>
-          prev && (prev.authSource === 'server_password' || qrSessionActiveRef.current)
-            ? prev
-            : null
-        );
-        setAuthReady(true);
-        return;
-      }
-      const isGoogleProvider = fbUser.providerData.some(
-        (p) => p.providerId === 'google.com'
-      );
-      if (!isGoogleProvider) {
-        setAuthReady(true);
-        return;
-      }
-      void verifyGoogleSessionWithBackend(fbUser)
-        .then(({ user: verifiedUser, token: backendToken }) => {
-          setInitialVerificationRedirect(null);
-          setAuthUser((prev) =>
-            prev && (prev.authSource === 'server_password' || qrSessionActiveRef.current)
-              ? prev
-              : verifiedUser
-          );
-          setAuthToken((prev) => prev ?? backendToken);
-        })
-        .catch((err) => {
-          // Fail closed: revoke unverified client Firebase session
-          void signOutFirebase().catch(() => {});
-          if (err instanceof VerificationRequiredError) {
-            setInitialVerificationRedirect({
-              accountIdentifier: err.accountIdentifier,
-              displayName: err.displayName,
-              method: 'google',
-              message: err.message,
-            });
-          }
-          setAuthUser((prev) =>
-            prev && (prev.authSource === 'server_password' || qrSessionActiveRef.current)
-              ? prev
-              : null
-          );
-          if (!qrSessionActiveRef.current) {
-            setAuthToken(null);
-          }
-        })
-        .finally(() => {
-          setAuthReady(true);
-        });
-    });
-    return () => unsubscribe();
+    setAuthReady(true);
   }, []);
 
   const handleAuthenticated = useCallback(
@@ -1579,7 +1521,6 @@ function AuthGatedApp() {
     if (signingOut) return;
     setSigningOut(true);
     const tokenToRevoke = authToken;
-    const isFirebase = authUser?.authSource !== 'server_password';
     qrSessionActiveRef.current = false;
     setAuthUser(null);
     setAuthToken(null);
@@ -1593,13 +1534,11 @@ function AuthGatedApp() {
           },
         }).catch(() => {});
       }
-      if (isFirebase && auth.currentUser) {
-        await signOutFirebase().catch(() => {});
-      }
+      disableGoogleAutoSignIn();
     } finally {
       setSigningOut(false);
     }
-  }, [authToken, authUser, signingOut]);
+  }, [authToken, signingOut]);
 
   const handleDismissQrRequest = useCallback(() => {
     setPendingQrRequest(null);
@@ -1909,7 +1848,7 @@ function AuthGatedApp() {
   // Signing in with Google + passing backend & MFA verification grants full access to the platform
   // AUDIT TEST CHANGE (AUTH-09): original only admitted Google sign-ins; verified password accounts are admitted too.
   if (
-    (authUser.authSource === 'firebase_google' || authUser.authSource === 'server_password') &&
+    (authUser.authSource === 'google' || authUser.authSource === 'server_password') &&
     authUser.backendVerified === true
   ) {
     return (

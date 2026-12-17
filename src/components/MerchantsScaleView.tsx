@@ -265,7 +265,7 @@ export function MerchantsScaleView({
         }
         setStatusBanner(`Provisioned isolated tenant "${data.tenant.name}" (${data.tenant.merchantId}).`);
       } else {
-        // Local session fallback when authenticated via Firebase without server Bearer token
+        // Local session fallback when there is no server Bearer token
         const slug = slugifyMerchantName(cleanName);
         const merchantId = `mch_${slug.slice(0, 18)}_${Math.random().toString(16).slice(2, 8)}`;
         const nowIso = new Date().toISOString();
@@ -550,7 +550,7 @@ export function MerchantsScaleView({
           `Burst test completed for ${tenant.name}: ${data.result.acceptedCalls} accepted, ${data.result.throttledCalls} throttled (0 sibling tenants affected).`
         );
       } else {
-        // Real engine execution fallback for client-only Firebase session
+        // Real engine execution fallback for client-only session
         const agent = new ReturnsFraudAgent(tenant.policy);
         let tokens = tenant.metrics.remainingTokens;
         let acceptedCalls = 0;
