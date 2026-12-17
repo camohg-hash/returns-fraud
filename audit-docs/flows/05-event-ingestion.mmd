@@ -1,0 +1,14 @@
+flowchart TD
+  A["System sends POST /api/v1/events or /events/batch"] --> B["Authenticate key and rate limit"]
+  B --> C["resolveSourceSystemId identifies the sending system"]
+  C --> D{"Event type"}
+  D -->|"Return"| E["Normalise to a return request"]
+  D -->|"Gift card load"| F["normalizeGiftcardLoadPayload"]
+  D -->|"Money order"| G["normalizeMoneyOrderEventPayload"]
+  E --> H["Score with the fraud agent"]
+  F --> H
+  G --> H
+  H --> I["Gift card or money order alert attached if triggered"]
+  I --> J["Store in event log and decision ledger"]
+  J --> K["Push to live stream /events/stream"]
+  K --> L["Event Hub screen updates"]

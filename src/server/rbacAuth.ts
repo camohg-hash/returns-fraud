@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import { registerCollection, registerValue } from './db.ts';
+import { decryptField, encryptField } from './dataCrypto.ts';
 import type {
   AccountStatus,
   AuthSource,
@@ -122,7 +122,11 @@ const MAX_CONSUMED_CHALLENGES = 2000;
 const SCRYPT_KEYLEN = 64;
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_MAX_REQUESTS = 30;
-const BOOTSTRAPPED_ADMIN_EMAIL = 'camohg@gmail.com';
+// The one platform administrator's Google email, set in .env (ADMIN_EMAIL).
+const BOOTSTRAPPED_ADMIN_EMAIL = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+if (!BOOTSTRAPPED_ADMIN_EMAIL) {
+  console.warn('[auth] ADMIN_EMAIL is not set: nobody can sign in as the platform administrator.');
+}
 export const VERIFICATION_ADMIN_EMAIL = BOOTSTRAPPED_ADMIN_EMAIL;
 const GOOGLE_SECURETOKEN_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -135,33 +139,26 @@ const ALLOWED_MERCHANT_PLATFORMS = new Set<MerchantOnboardingRecord['platform']>
   'custom',
 ]);
 
-// Read public Firebase project ID from provisioned config for aud/iss verification
-const FIREBASE_PROJECT_ID: string = (() => {
-  try {
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    const raw = fs.readFileSync(configPath, 'utf8');
-    const parsed = JSON.parse(raw) as { projectId?: unknown };
-    if (typeof parsed.projectId === 'string' && parsed.projectId.trim().length > 0) {
-      return parsed.projectId.trim();
-    }
-  } catch {
-    // Fallback to environment variable if config file is absent in custom test environments
-  }
-  return (process.env.FIREBASE_PROJECT_ID ?? '').trim();
-})();
+// Firebase project ID (public) used to verify Google sign-in tokens. Set FIREBASE_PROJECT_ID in .env.
+const FIREBASE_PROJECT_ID: string = (
+  process.env.FIREBASE_PROJECT_ID ?? process.env.VITE_FIREBASE_PROJECT_ID ?? ''
+).trim();
 
-// Signing secret from environment or ephemeral 256-bit runtime key (never hardcoded)
-const SESSION_SIGNING_SECRET: Buffer = (() => {
+// Signing secret: AUTH_SESSION_SECRET if set. Otherwise a random 256-bit key that is
+// generated once and saved in the database (see registerAuthPersistence), so sessions
+// survive a restart and are shared by every server instance.
+const CONFIGURED_SESSION_SECRET: Buffer | null = (() => {
   const configured = process.env.AUTH_SESSION_SECRET?.trim();
   if (configured && configured.length >= 16) {
     return crypto.createHash('sha256').update(configured).digest();
   }
-  return crypto.randomBytes(32);
+  return null;
 })();
+let SESSION_SIGNING_SECRET: Buffer = CONFIGURED_SESSION_SECRET ?? crypto.randomBytes(32);
 
 const accountsByUserId = new Map<string, StoredAccount>();
 const merchantOnboardings: MerchantOnboardingRecord[] = [];
-const revokedTokenIds = new Set<string>();
+const revokedTokenIds = new Map<string, number>(); // session id (jti) -> expiry (ms)
 const issuedChallengeNonces = new Map<string, number>(); // nonce -> expMs
 const consumedChallengeNonces = new Set<string>();
 const qrAuthSessions = new Map<string, QrAuthSession>();
@@ -1651,7 +1648,7 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     account.updatedAt = nowIso;
   }
 
-  // Non-admin merchants and users must be explicitly verified by camohg@gmail.com before sign-in
+  // Non-admin merchants and users must be explicitly verified by muqadaskhan.dev@gmail.com before sign-in
   if (!isBootstrappedAdmin && account.verificationStatus !== 'verified') {
     recordRbacAudit({
       actorUid: account.uid,
@@ -1719,7 +1716,7 @@ export function revokeBearerToken(token: string | null): boolean {
   if (!token) return false;
   const payload = verifySessionToken(token);
   if (!payload) return false;
-  revokedTokenIds.add(payload.jti);
+  revokedTokenIds.set(payload.jti, payload.exp);
   return true;
 }
 
@@ -2237,4 +2234,102 @@ export function resetRbacStoreForTests(): void {
   claimedAdminKeyHash = null;
   claimedAdminKeyAt = null;
   googleCertCache = null;
+}
+
+// =========================================================================
+// DATABASE PERSISTENCE (accounts, sessions, audit trail). See db.ts.
+// =========================================================================
+export function registerAuthPersistence(): void {
+  registerCollection<StoredAccount>({
+    table: 'accounts',
+    id: (a) => a.userId,
+    extraColumns: ['uid', 'email', 'role', 'status'],
+    extra: (a) => [a.uid, a.email ?? null, a.role, a.status],
+    serialize: (a) => ({
+      ...a,
+      mfaSecret: encryptField(a.mfaSecret),
+      mfaPendingSecret: encryptField(a.mfaPendingSecret),
+    }),
+    deserialize: (d: StoredAccount) => ({
+      ...d,
+      mfaSecret: decryptField(d.mfaSecret),
+      mfaPendingSecret: decryptField(d.mfaPendingSecret),
+    }),
+    read: () => Array.from(accountsByUserId.values()),
+    hydrate: (rows) => {
+      accountsByUserId.clear();
+      for (const a of rows) accountsByUserId.set(a.userId, a);
+    },
+    orderBy: 'seq ASC',
+  });
+
+  registerCollection<MerchantOnboardingRecord>({
+    table: 'merchant_onboardings',
+    id: (m) => m.onboardingId,
+    read: () => merchantOnboardings,
+    hydrate: (rows) => {
+      merchantOnboardings.length = 0;
+      merchantOnboardings.push(...rows);
+    },
+  });
+
+  registerCollection<RbacAuditRecord>({
+    table: 'rbac_audit',
+    id: (r) => r.eventId,
+    extraColumns: ['actor_user_id', 'action'],
+    extra: (r) => [r.actorUserId, r.action],
+    immutable: true,
+    read: () => rbacAuditLog,
+    hydrate: (rows) => {
+      rbacAuditLog.length = 0;
+      rbacAuditLog.push(...rows.slice(0, MAX_RBAC_AUDIT_EVENTS));
+      auditSeq = rows.length;
+    },
+    loadLimit: MAX_RBAC_AUDIT_EVENTS,
+  });
+
+  // Signed-out sessions stay refused after a restart, until they would have expired.
+  registerCollection<{ jti: string; exp: number }>({
+    table: 'revoked_tokens',
+    id: (t) => t.jti,
+    extraColumns: ['expires_at'],
+    extra: (t) => [new Date(t.exp).toISOString()],
+    immutable: true,
+    read: () => {
+      const now = Date.now();
+      for (const [jti, exp] of revokedTokenIds) if (exp < now) revokedTokenIds.delete(jti);
+      return Array.from(revokedTokenIds, ([jti, exp]) => ({ jti, exp }));
+    },
+    hydrate: (rows) => {
+      revokedTokenIds.clear();
+      const now = Date.now();
+      for (const t of rows) if (t.exp >= now) revokedTokenIds.set(t.jti, t.exp);
+    },
+  });
+
+  registerValue<{ salt: string; hash: string; at: string | null }>({
+    key: 'claimed_admin_key',
+    read: () =>
+      claimedAdminKeySalt && claimedAdminKeyHash
+        ? { salt: claimedAdminKeySalt, hash: claimedAdminKeyHash, at: claimedAdminKeyAt }
+        : null,
+    hydrate: (v) => {
+      claimedAdminKeySalt = v.salt;
+      claimedAdminKeyHash = v.hash;
+      claimedAdminKeyAt = v.at;
+    },
+  });
+
+  // Session signing secret: generated once and kept in the database unless
+  // AUTH_SESSION_SECRET is set.
+  registerValue<{ secretHex: string }>({
+    key: 'session_secret',
+    read: () =>
+      CONFIGURED_SESSION_SECRET ? null : { secretHex: SESSION_SIGNING_SECRET.toString('hex') },
+    hydrate: (v) => {
+      if (!CONFIGURED_SESSION_SECRET && /^[0-9a-f]{64}$/.test(v.secretHex)) {
+        SESSION_SIGNING_SECRET = Buffer.from(v.secretHex, 'hex');
+      }
+    },
+  });
 }

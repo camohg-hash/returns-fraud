@@ -1,0 +1,199 @@
+/**
+ * Database schema, as ordered migrations. Each migration runs once, inside a
+ * transaction, and is recorded in `schema_migrations`. Never edit a migration
+ * that has been applied: add a new one instead.
+ */
+export interface Migration {
+  id: string;
+  sql: string;
+}
+
+export const MIGRATIONS: Migration[] = [
+  {
+    id: '001_initial_schema',
+    sql: `
+      -- Single configuration values (active policy, rate limit, sandbox rules ...)
+      CREATE TABLE app_state (
+        key        text PRIMARY KEY,
+        data       jsonb NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      -- Accounts (password hashes and authenticator secrets live here, never in the browser)
+      CREATE TABLE accounts (
+        id         text PRIMARY KEY,           -- user_id
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        uid        text,
+        email      text,
+        role       text,
+        status     text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX accounts_uid_idx ON accounts (uid);
+      CREATE INDEX accounts_email_idx ON accounts (lower(email));
+
+      CREATE TABLE merchant_onboardings (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      -- Signed-out sessions, kept until they would have expired anyway
+      CREATE TABLE revoked_tokens (
+        id         text PRIMARY KEY,           -- session id (jti)
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        expires_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE rbac_audit (
+        id            text PRIMARY KEY,        -- event id
+        seq           bigserial,
+        data          jsonb NOT NULL,
+        actor_user_id text,
+        action        text,
+        created_at    timestamptz NOT NULL DEFAULT now(),
+        updated_at    timestamptz NOT NULL DEFAULT now()
+      );
+
+      -- Shops and their API keys (key hashes only; the plain key is shown once)
+      CREATE TABLE tenants (
+        id         text PRIMARY KEY,           -- merchant id
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        slug       text,
+        status     text,
+        plan_tier  text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX tenants_slug_idx ON tenants (slug);
+
+      -- Decision ledger: one row per scored return
+      CREATE TABLE decisions (
+        id          text PRIMARY KEY,          -- decision id
+        seq         bigserial,
+        data        jsonb NOT NULL,
+        request_id  text,
+        merchant_id text,
+        source      text,
+        action      text,
+        risk_score  numeric,
+        scored_at   timestamptz,
+        created_at  timestamptz NOT NULL DEFAULT now(),
+        updated_at  timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX decisions_request_idx ON decisions (request_id);
+      CREATE INDEX decisions_merchant_idx ON decisions (merchant_id, scored_at DESC);
+      CREATE INDEX decisions_scored_idx ON decisions (scored_at DESC);
+
+      CREATE TABLE return_events (
+        id            text PRIMARY KEY,        -- event id
+        seq           bigserial,
+        data          jsonb NOT NULL,
+        source_system text,
+        decision_id   text,
+        received_at   timestamptz,
+        created_at    timestamptz NOT NULL DEFAULT now(),
+        updated_at    timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX return_events_received_idx ON return_events (received_at DESC);
+
+      CREATE TABLE webhook_logs (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      -- Saved answers for repeated requests (Idempotency-Key)
+      CREATE TABLE idempotency_keys (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        expires_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      -- Cross-system return history per customer (used by the velocity rules)
+      CREATE TABLE customer_history (
+        id         text PRIMARY KEY,           -- normalised email / customer id
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE deny_webhooks (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE alert_deliveries (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE routed_alerts (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE sandbox_violations (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+    `,
+  },
+  {
+    id: '002_notes_and_workspace_items',
+    sql: `
+      -- Analyst investigation notes (were in Firebase and in server memory)
+      CREATE TABLE return_notes (
+        id          text PRIMARY KEY,          -- note id
+        seq         bigserial,
+        data        jsonb NOT NULL,
+        request_id  text,
+        author_user_id text,
+        created_at  timestamptz NOT NULL DEFAULT now(),
+        updated_at  timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX return_notes_request_idx ON return_notes (request_id);
+
+      -- Everything the screens used to keep in the browser's localStorage:
+      -- rule templates, email report templates and send log, case reviews,
+      -- queue overrides and flags, returns added to the queue, usage analytics.
+      CREATE TABLE workspace_items (
+        id            text PRIMARY KEY,        -- "<kind>:<item id>"
+        seq           bigserial,
+        data          jsonb NOT NULL,
+        kind          text NOT NULL,
+        item_id       text NOT NULL,
+        owner_user_id text,
+        created_at    timestamptz NOT NULL DEFAULT now(),
+        updated_at    timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX workspace_items_kind_idx ON workspace_items (kind, updated_at DESC);
+    `,
+  },
+];

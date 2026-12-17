@@ -1,0 +1,13 @@
+flowchart TD
+  A["Scored return lands in Review Queue"] --> B["Analyst filters or searches the queue"]
+  B --> C["Open the return: signals, score, customer profile, history"]
+  C --> D{"Decision"}
+  D -->|"Agree"| E["Leave decision as is"]
+  D -->|"Disagree"| F["Override approve or deny"]
+  D -->|"Needs more info"| G["Escalate or flag"]
+  F --> H["Add a note: type, or dictate by voice"]
+  G --> H
+  H --> I["POST /api/notes checks permission queue:add_note"]
+  I --> J["Note saved and shown to the team"]
+  J --> K["Action written to audit log"]
+  K --> L["Reports and trend charts update"]

@@ -1,4 +1,20 @@
 import 'dotenv/config';
+import type { AuthenticatedUser } from './src/engine/rbac.ts';
+import { assertEncryptionConfigured } from './src/server/dataCrypto.ts';
+import {
+  closeDatabase,
+  flush as flushDatabase,
+  initDatabase,
+  purgeExpired,
+  registerCollection,
+  registerValue,
+} from './src/server/db.ts';
+import { registerAuthPersistence } from './src/server/rbacAuth.ts';
+import { registerTenantPersistence } from './src/server/tenantManager.ts';
+import { registerDenyAlertPersistence } from './src/server/denyAlerts.ts';
+import { registerAbuseAlertPersistence } from './src/server/abuseAlerts.ts';
+import { registerSandboxPersistence } from './src/server/sandboxRules.ts';
+import { registerRateLimitPersistence } from './src/server/rateLimiter.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -230,6 +246,143 @@ const seenEventIds = new Map<string, ReturnEventEnvelope>();
 const customerEventHistory = new Map<string, ReturnRequest[]>();
 const sseClients = new Set<Response>();
 const idempotencyCache = new Map<string, CachedIdempotencyResponse>();
+const MAX_NOTES = 5000;
+const collaborativeNotes: ReturnRequestNote[] = [];
+
+// Screen data that used to live in the browser (see /api/workspace/*).
+interface WorkspaceItem {
+  key: string; // "<kind>:<id>"
+  kind: string;
+  id: string;
+  ownerUserId: string;
+  data: unknown;
+  createdAt: string;
+  updatedAt: string;
+}
+const workspaceItems = new Map<string, WorkspaceItem>();
+
+// =========================================================================
+// DATABASE PERSISTENCE for the stores defined in this file. See src/server/db.ts.
+// =========================================================================
+function registerServerPersistence(): void {
+  registerCollection<DecisionLedgerRecord>({
+    table: 'decisions',
+    id: (r) => r.decision_id,
+    extraColumns: ['request_id', 'merchant_id', 'source', 'action', 'risk_score', 'scored_at'],
+    extra: (r) => [
+      r.request_id,
+      r.request?.merchant_id ?? null,
+      r.source,
+      r.decision?.action ?? null,
+      r.decision?.risk_score ?? null,
+      r.scored_at,
+    ],
+    immutable: true,
+    read: () => decisionLedger,
+    hydrate: (rows) => {
+      decisionLedger.length = 0;
+      decisionLedger.push(...rows.slice(0, MAX_DECISION_LEDGER));
+    },
+    loadLimit: MAX_DECISION_LEDGER,
+  });
+
+  registerCollection<ReturnEventEnvelope>({
+    table: 'return_events',
+    id: (e) => e.event_id,
+    extraColumns: ['source_system', 'decision_id', 'received_at'],
+    extra: (e) => [e.source_system, e.decision_id, e.received_at],
+    immutable: true,
+    read: () => eventStreamLog,
+    hydrate: (rows) => {
+      eventStreamLog.length = 0;
+      seenEventIds.clear();
+      for (const e of rows.slice(0, MAX_EVENT_STREAM)) {
+        eventStreamLog.push(e);
+        seenEventIds.set(e.event_id, e);
+      }
+    },
+    loadLimit: MAX_EVENT_STREAM,
+  });
+
+  registerCollection<WebhookDeliveryLog>({
+    table: 'webhook_logs',
+    id: (l) => l.id,
+    immutable: true,
+    read: () => webhookLogs,
+    hydrate: (rows) => {
+      webhookLogs.length = 0;
+      webhookLogs.push(...rows.slice(0, MAX_WEBHOOK_LOGS));
+    },
+    loadLimit: MAX_WEBHOOK_LOGS,
+  });
+
+  registerCollection<CachedIdempotencyResponse & { key: string }>({
+    table: 'idempotency_keys',
+    id: (e) => e.key,
+    extraColumns: ['expires_at'],
+    extra: (e) => [new Date(e.expiresAt).toISOString()],
+    immutable: true,
+    read: () => {
+      const now = Date.now();
+      for (const [k, v] of idempotencyCache) if (v.expiresAt < now) idempotencyCache.delete(k);
+      return Array.from(idempotencyCache, ([key, v]) => ({ key, ...v }));
+    },
+    hydrate: (rows) => {
+      idempotencyCache.clear();
+      const now = Date.now();
+      for (const { key, ...entry } of rows) {
+        if (entry.expiresAt >= now) idempotencyCache.set(key, entry);
+      }
+    },
+    orderBy: 'seq ASC',
+  });
+
+  registerCollection<{ key: string; requests: ReturnRequest[] }>({
+    table: 'customer_history',
+    id: (e) => e.key,
+    read: () => Array.from(customerEventHistory, ([key, requests]) => ({ key, requests })),
+    hydrate: (rows) => {
+      customerEventHistory.clear();
+      for (const e of rows) customerEventHistory.set(e.key, e.requests);
+    },
+    orderBy: 'seq ASC',
+  });
+
+  registerCollection<ReturnRequestNote>({
+    table: 'return_notes',
+    id: (n) => n.noteId,
+    extraColumns: ['request_id', 'author_user_id'],
+    extra: (n) => [n.requestId, n.authorUserId],
+    immutable: true,
+    read: () => collaborativeNotes,
+    hydrate: (rows) => {
+      collaborativeNotes.length = 0;
+      collaborativeNotes.push(...rows.slice(0, MAX_NOTES));
+    },
+    loadLimit: MAX_NOTES,
+  });
+
+  registerCollection<WorkspaceItem>({
+    table: 'workspace_items',
+    id: (w) => w.key,
+    extraColumns: ['kind', 'item_id', 'owner_user_id'],
+    extra: (w) => [w.kind, w.id, w.ownerUserId],
+    read: () => Array.from(workspaceItems.values()),
+    hydrate: (rows) => {
+      workspaceItems.clear();
+      for (const w of rows) workspaceItems.set(w.key, w);
+    },
+    orderBy: 'seq ASC',
+  });
+
+  registerValue<RuleConfig>({
+    key: 'active_policy',
+    read: () => activePolicy,
+    hydrate: (v) => {
+      activePolicy = { ...DEFAULT_RULE_CONFIG, ...v };
+    },
+  });
+}
 
 function buildSystemStats(): SystemIngestionStats[] {
   const counts = new Map<
@@ -388,6 +541,7 @@ function createGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      apiVersion: 'v1beta', // AUDIT TEST PATCH (AI-04): revert before sharing code
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -890,8 +1044,46 @@ function recordDecision(params: {
 }
 
 async function startServer() {
+  // Database first: everything below reads from the stores it loads.
+  assertEncryptionConfigured();
+  registerAuthPersistence();
+  registerTenantPersistence();
+  registerDenyAlertPersistence();
+  registerAbuseAlertPersistence();
+  registerSandboxPersistence();
+  registerRateLimitPersistence();
+  registerServerPersistence();
+  await initDatabase();
+
   const app = express();
   const port = Number(process.env.PORT) || 3000;
+
+  // A write request is only answered after its changes are saved to PostgreSQL.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    const originalEnd = res.end.bind(res) as (...args: unknown[]) => Response;
+    let ended = false;
+    res.end = ((...args: unknown[]) => {
+      if (ended) return res;
+      ended = true;
+      void flushDatabase().finally(() => originalEnd(...args));
+      return res;
+    }) as typeof res.end;
+    next();
+  });
+
+  // Also save changes made by read requests (for example "last used" and usage counters).
+  setInterval(() => void flushDatabase(), 2000).unref();
+  setInterval(() => void purgeExpired(), 10 * 60 * 1000).unref();
+  const shutdown = (signal: string) => {
+    console.log(`${signal} received: saving and closing the database.`);
+    closeDatabase().finally(() => process.exit(0));
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 
   // 1. REST API Correlation ID, CORS Allowlist, and Sliding-Window Rate Limiter
   app.use('/api/v1', (req: ApiRequest, res: Response, next: NextFunction) => {
@@ -1805,7 +1997,6 @@ async function startServer() {
   // Allows operational roles (Fraud Analyst, Store Manager, Support Agent) to
   // collaborate and document decision override reasoning per return request.
   // =========================================================================
-  const collaborativeNotes: ReturnRequestNote[] = [];
   const transcribeRateBuckets = new Map<string, number[]>();
   const TRANSCRIBE_RATE_WINDOW_MS = 60_000;
   const TRANSCRIBE_RATE_MAX_REQUESTS = 20;
@@ -1985,6 +2176,11 @@ async function startServer() {
   });
 
   app.get('/api/notes', (req: Request, res: Response) => {
+    const reader = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!reader) {
+      res.status(401).json({ ok: false, error: 'Authentication required to read analyst notes.' });
+      return;
+    }
     const requestIdFilter =
       typeof req.query.requestId === 'string' ? req.query.requestId.trim() : '';
     const notes = requestIdFilter
@@ -2036,10 +2232,219 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     collaborativeNotes.unshift(note);
-    if (collaborativeNotes.length > 500) {
-      collaborativeNotes.length = 500;
+    if (collaborativeNotes.length > MAX_NOTES) {
+      collaborativeNotes.length = MAX_NOTES;
     }
     res.status(201).json({ ok: true, note });
+  });
+
+  // =========================================================================
+  // WORKSPACE ITEMS (/api/workspace/:kind): everything the screens used to keep in
+  // the browser (rule templates, email report templates and send log, case reviews,
+  // queue overrides and flags, returns added to the queue, usage analytics).
+  // Saved in PostgreSQL; the browser keeps nothing.
+  // =========================================================================
+  const WORKSPACE_KINDS: Record<
+    string,
+    { adminWrite: boolean; maxItems: number; maxBytes: number; perOwner?: boolean; audit?: 'queue_override' | 'flag_updated' | 'policy_updated' }
+  > = {
+    policy_template: { adminWrite: true, maxItems: 200, maxBytes: 80_000, audit: 'policy_updated' },
+    email_report_template: { adminWrite: true, maxItems: 200, maxBytes: 80_000 },
+    email_dispatch_log: { adminWrite: true, maxItems: 500, maxBytes: 20_000 },
+    case_review: { adminWrite: true, maxItems: 5000, maxBytes: 8_000 },
+    queue_override: { adminWrite: true, maxItems: 10_000, maxBytes: 1_000, audit: 'queue_override' },
+    queue_flag: { adminWrite: true, maxItems: 10_000, maxBytes: 1_000, audit: 'flag_updated' },
+    queue_return: { adminWrite: true, maxItems: 5000, maxBytes: 60_000 },
+    analytics_event: { adminWrite: false, maxItems: 2000, maxBytes: 4_000, perOwner: true },
+  };
+  const WORKSPACE_ID_REGEX = /^[A-Za-z0-9_.:@-]{1,128}$/;
+
+  app.use('/api/workspace', express.json({ limit: '512kb' }));
+  app.use('/api/workspace', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const host = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase();
+    const origin = req.header('origin');
+    const secFetchSite = req.header('sec-fetch-site');
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin workspace access is forbidden.' });
+      return;
+    }
+    if (origin && host) {
+      try {
+        if (new URL(origin).host.toLowerCase() !== host) {
+          res.status(403).json({ ok: false, error: 'Origin mismatch on workspace route.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+        return;
+      }
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Missing required console request header.' });
+      return;
+    }
+    next();
+  });
+
+  const workspaceActor = (req: Request, res: Response, kind: string, write: boolean) => {
+    const spec = WORKSPACE_KINDS[kind];
+    if (!spec) {
+      res.status(404).json({ ok: false, error: 'Unknown workspace item type.' });
+      return null;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return null;
+    }
+    if (write && spec.adminWrite && !authorizePermission(actor, 'queue:add_note')) {
+      res.status(403).json({
+        ok: false,
+        error: 'Read-only mode: Only the Platform Administrator can change this.',
+      });
+      return null;
+    }
+    return { actor, spec };
+  };
+
+  const workspaceTrim = (kind: string, ownerUserId: string) => {
+    const spec = WORKSPACE_KINDS[kind];
+    const mine = Array.from(workspaceItems.values())
+      .filter((w) => w.kind === kind && (!spec.perOwner || w.ownerUserId === ownerUserId))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    for (const extra of mine.slice(spec.maxItems)) workspaceItems.delete(extra.key);
+  };
+
+  const workspaceUpsert = (
+    kind: string,
+    id: string,
+    data: unknown,
+    actor: AuthenticatedUser
+  ): { ok: true; item: WorkspaceItem } | { ok: false; error: string } => {
+    const spec = WORKSPACE_KINDS[kind];
+    if (!WORKSPACE_ID_REGEX.test(id)) return { ok: false, error: 'Invalid item id.' };
+    if (data === undefined || data === null || typeof data !== 'object') {
+      return { ok: false, error: 'data must be an object.' };
+    }
+    if (JSON.stringify(data).length > spec.maxBytes) {
+      return { ok: false, error: `Item is too large (limit ${spec.maxBytes} characters).` };
+    }
+    const key = spec.perOwner ? `${kind}:${actor.userId}:${id}` : `${kind}:${id}`;
+    const now = new Date().toISOString();
+    const existing = workspaceItems.get(key);
+    const item: WorkspaceItem = {
+      key,
+      kind,
+      id,
+      ownerUserId: actor.userId,
+      data,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    workspaceItems.set(key, item);
+    return { ok: true, item };
+  };
+
+  const workspaceAudit = (kind: string, actor: AuthenticatedUser, ids: string[], verb: string) => {
+    const action = WORKSPACE_KINDS[kind].audit;
+    if (!action || ids.length === 0) return;
+    recordRbacAudit({
+      actorUid: actor.uid,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action,
+      targetId: ids[0].replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128) || 'workspace',
+      summary: `${verb} ${kind.replace(/_/g, ' ')}${ids.length > 1 ? ` (${ids.length} items)` : ''}`.slice(0, 240),
+    });
+  };
+
+  const publicWorkspaceItem = (w: WorkspaceItem) => ({
+    id: w.id,
+    data: w.data,
+    ownerUserId: w.ownerUserId,
+    createdAt: w.createdAt,
+    updatedAt: w.updatedAt,
+  });
+
+  app.get('/api/workspace/:kind', (req: Request, res: Response) => {
+    const kind = String(req.params.kind);
+    const ctx = workspaceActor(req, res, kind, false);
+    if (!ctx) return;
+    const items = Array.from(workspaceItems.values())
+      .filter((w) => w.kind === kind && (!ctx.spec.perOwner || w.ownerUserId === ctx.actor.userId))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, ctx.spec.maxItems)
+      .map(publicWorkspaceItem);
+    res.json({ ok: true, items });
+  });
+
+  app.put('/api/workspace/:kind/:id', (req: Request, res: Response) => {
+    const kind = String(req.params.kind);
+    const ctx = workspaceActor(req, res, kind, true);
+    if (!ctx) return;
+    const result = workspaceUpsert(kind, String(req.params.id), (req.body as { data?: unknown })?.data, ctx.actor);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    workspaceTrim(kind, ctx.actor.userId);
+    workspaceAudit(kind, ctx.actor, [result.item.id], 'Saved');
+    res.json({ ok: true, item: publicWorkspaceItem(result.item) });
+  });
+
+  // Save several items at once (for example "mark 12 returns as denied").
+  app.post('/api/workspace/:kind/bulk', (req: Request, res: Response) => {
+    const kind = String(req.params.kind);
+    const ctx = workspaceActor(req, res, kind, true);
+    if (!ctx) return;
+    const list = (req.body as { items?: unknown })?.items;
+    if (!Array.isArray(list) || list.length === 0 || list.length > 500) {
+      res.status(400).json({ ok: false, error: 'items must be a list of 1 to 500 entries.' });
+      return;
+    }
+    const saved: WorkspaceItem[] = [];
+    for (const entry of list as Array<{ id?: unknown; data?: unknown }>) {
+      const result = workspaceUpsert(kind, String(entry?.id ?? ''), entry?.data, ctx.actor);
+      if (!result.ok) {
+        res.status(400).json({ ok: false, error: result.error });
+        return;
+      }
+      saved.push(result.item);
+    }
+    workspaceTrim(kind, ctx.actor.userId);
+    workspaceAudit(kind, ctx.actor, saved.map((i) => i.id), 'Saved');
+    res.json({ ok: true, items: saved.map(publicWorkspaceItem) });
+  });
+
+  app.delete('/api/workspace/:kind/:id', (req: Request, res: Response) => {
+    const kind = String(req.params.kind);
+    const ctx = workspaceActor(req, res, kind, true);
+    if (!ctx) return;
+    const id = String(req.params.id);
+    const key = ctx.spec.perOwner ? `${kind}:${ctx.actor.userId}:${id}` : `${kind}:${id}`;
+    const removed = workspaceItems.delete(key);
+    if (removed) workspaceAudit(kind, ctx.actor, [id], 'Removed');
+    res.json({ ok: true, removed });
+  });
+
+  // Remove several items, or (no body) every item of this type (own items only for analytics).
+  app.delete('/api/workspace/:kind', (req: Request, res: Response) => {
+    const kind = String(req.params.kind);
+    const ctx = workspaceActor(req, res, kind, true);
+    if (!ctx) return;
+    const ids = (req.body as { ids?: unknown } | undefined)?.ids;
+    const wanted = Array.isArray(ids) ? new Set(ids.map(String)) : null;
+    const removedIds: string[] = [];
+    for (const w of Array.from(workspaceItems.values())) {
+      if (w.kind !== kind) continue;
+      if (ctx.spec.perOwner && w.ownerUserId !== ctx.actor.userId) continue;
+      if (wanted && !wanted.has(w.id)) continue;
+      workspaceItems.delete(w.key);
+      removedIds.push(w.id);
+    }
+    workspaceAudit(kind, ctx.actor, removedIds, 'Removed');
+    res.json({ ok: true, removed: removedIds.length });
   });
 
   // =========================================================================

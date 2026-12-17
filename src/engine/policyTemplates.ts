@@ -1,3 +1,4 @@
+import { deleteWorkspaceMany, listWorkspace, putWorkspaceBulk } from '../workspaceApi';
 import {
   DEFAULT_ABUSE_ALERT_ROUTING,
   DEFAULT_MITIGATION_RULES,
@@ -14,7 +15,6 @@ export interface FraudPolicyTemplate {
   config: RuleConfig;
 }
 
-export const POLICY_TEMPLATES_STORAGE_KEY = 'returns_fraud_agent_policy_templates_v1';
 
 export function deepCloneRuleConfig(config: RuleConfig): RuleConfig {
   return {
@@ -309,58 +309,58 @@ export const BUILT_IN_POLICY_TEMPLATES: FraudPolicyTemplate[] = [
   },
 ];
 
-export function loadCustomPolicyTemplates(): FraudPolicyTemplate[] {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return [];
-  }
-  try {
-    const raw = window.localStorage.getItem(POLICY_TEMPLATES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const results: FraudPolicyTemplate[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-      const obj = item as Record<string, unknown>;
-      if (typeof obj.id !== 'string' || !obj.id.trim()) continue;
-      if (typeof obj.name !== 'string' || !obj.name.trim()) continue;
-      results.push({
-        id: obj.id.trim().slice(0, 80),
-        name: obj.name.trim().slice(0, 80),
-        description:
-          typeof obj.description === 'string' ? obj.description.trim().slice(0, 200) : '',
-        builtIn: false,
-        savedAt:
-          typeof obj.savedAt === 'string' && obj.savedAt.trim()
-            ? obj.savedAt
-            : new Date().toISOString(),
-        config: normalizeStoredRuleConfig(obj.config),
-      });
-    }
-    return results;
-  } catch {
-    return [];
-  }
+// Saved templates live on the server (PostgreSQL), not in the browser.
+let knownTemplateIds = new Set<string>();
+
+function normalizeStoredTemplate(item: unknown): FraudPolicyTemplate | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const obj = item as Record<string, unknown>;
+  if (typeof obj.id !== 'string' || !obj.id.trim()) return null;
+  if (typeof obj.name !== 'string' || !obj.name.trim()) return null;
+  return {
+    id: obj.id.trim().slice(0, 80),
+    name: obj.name.trim().slice(0, 80),
+    description:
+      typeof obj.description === 'string' ? obj.description.trim().slice(0, 200) : '',
+    builtIn: false,
+    savedAt:
+      typeof obj.savedAt === 'string' && obj.savedAt.trim()
+        ? obj.savedAt
+        : new Date().toISOString(),
+    config: normalizeStoredRuleConfig(obj.config),
+  };
 }
 
-export function saveCustomPolicyTemplates(templates: FraudPolicyTemplate[]): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return false;
+export async function loadCustomPolicyTemplates(): Promise<FraudPolicyTemplate[]> {
+  const records = await listWorkspace<unknown>('policy_template');
+  const results: FraudPolicyTemplate[] = [];
+  for (const rec of records) {
+    const tpl = normalizeStoredTemplate(rec.data);
+    if (tpl) results.push(tpl);
   }
-  try {
-    const customOnly = templates
-      .filter((t) => !t.builtIn)
-      .map((t) => ({
-        id: t.id,
-        name: t.name,
-        description: t.description,
-        builtIn: false,
-        savedAt: t.savedAt,
-        config: deepCloneRuleConfig(t.config),
-      }));
-    window.localStorage.setItem(POLICY_TEMPLATES_STORAGE_KEY, JSON.stringify(customOnly));
-    return true;
-  } catch {
-    return false;
-  }
+  results.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  knownTemplateIds = new Set(results.map((t) => t.id));
+  return results;
+}
+
+/** Make the server's saved templates match `templates` (saves new/changed, removes deleted). */
+export async function saveCustomPolicyTemplates(templates: FraudPolicyTemplate[]): Promise<boolean> {
+  const customOnly = templates.filter((t) => !t.builtIn);
+  const items = customOnly.map((t) => ({
+    id: t.id,
+    data: {
+      id: t.id,
+      name: t.name,
+      description: t.description,
+      builtIn: false,
+      savedAt: t.savedAt,
+      config: deepCloneRuleConfig(t.config),
+    },
+  }));
+  const saved = await putWorkspaceBulk('policy_template', items);
+  const keep = new Set(customOnly.map((t) => t.id));
+  const removed = [...knownTemplateIds].filter((id) => !keep.has(id));
+  const deleted = removed.length === 0 ? true : await deleteWorkspaceMany('policy_template', removed);
+  if (saved.ok && deleted) knownTemplateIds = keep;
+  return saved.ok && deleted;
 }

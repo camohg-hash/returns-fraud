@@ -1,3 +1,4 @@
+import { registerCollection } from './db.ts';
 import crypto from 'node:crypto';
 import { ReturnsFraudAgent } from '../engine/agent.ts';
 import { DEFAULT_RULE_CONFIG } from '../engine/models.ts';
@@ -197,7 +198,8 @@ function toPublicTenant(tenant: StoredMerchantTenant, nowMs = Date.now()): Merch
 }
 
 function seedDefaultTenants(): void {
-  if (tenantsById.size > 0) return;
+  // Audit/test switch: SEED_DEMO_MERCHANTS=false starts with no demo shops.
+  if (tenantsById.size > 0 || process.env.SEED_DEMO_MERCHANTS === 'false') return;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
@@ -825,4 +827,41 @@ export function runTenantBurstLoadTest(
 export function resetTenantManagerForTests(): void {
   tenantsById.clear();
   seedDefaultTenants();
+}
+
+// =========================================================================
+// DATABASE PERSISTENCE (shops, plans, key hashes, counters). See db.ts.
+// The live request-rate bucket is short-lived and rebuilt fresh at start-up.
+// =========================================================================
+export function registerTenantPersistence(): void {
+  registerCollection<StoredMerchantTenant>({
+    table: 'tenants',
+    id: (t) => t.merchantId,
+    extraColumns: ['slug', 'status', 'plan_tier'],
+    extra: (t) => [t.slug, t.status, t.planTier],
+    serialize: (t) => {
+      const { bucket: _bucket, ...rest } = t;
+      return rest;
+    },
+    deserialize: (d: Omit<StoredMerchantTenant, 'bucket'>) => {
+      const nowMs = Date.now();
+      return {
+        ...d,
+        bucket: {
+          tokens: d.quota.burstCapacity,
+          lastRefillMs: nowMs,
+          windowStartedMs: nowMs,
+          requestsInWindow: 0,
+          totalRequests: 0,
+          throttledRequests: 0,
+        },
+      } as StoredMerchantTenant;
+    },
+    read: () => Array.from(tenantsById.values()),
+    hydrate: (rows) => {
+      tenantsById.clear();
+      for (const t of rows) tenantsById.set(t.merchantId, t);
+    },
+    orderBy: 'seq ASC',
+  });
 }

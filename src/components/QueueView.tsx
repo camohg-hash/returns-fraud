@@ -695,23 +695,9 @@ export function QueueView({
   const [actionFilter, setActionFilter] = useState<'all' | 'flagged' | DecisionAction>('all');
   const [domainFilter, setDomainFilter] = useState<'all' | 'return_abuse' | 'refund_fraud'>('all');
   const [sortBy, setSortBy] = useState<SortKey>('priority_desc');
-  const [heatmapMode, setHeatmapMode] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('rfa_queue_heatmap_mode') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [heatmapMode, setHeatmapMode] = useState<boolean>(false);
   const toggleHeatmapMode = useCallback(() => {
-    setHeatmapMode((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem('rfa_queue_heatmap_mode', String(next));
-      } catch {
-        // Ignore storage restrictions in private browsing
-      }
-      return next;
-    });
+    setHeatmapMode((prev) => !prev);
   }, []);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedSummaryId, setCopiedSummaryId] = useState<string | null>(null);
@@ -743,16 +729,9 @@ export function QueueView({
   } | null>(null);
 
   // Auto-refresh & live incoming return feed state (default 30s polling + SSE)
-  const [autoRefresh, setAutoRefresh] = useState<QueueAutoRefreshState>(() => {
-    let initialEnabled = true;
-    try {
-      const stored = window.localStorage.getItem('rfa_queue_auto_refresh_enabled');
-      if (stored === 'false') initialEnabled = false;
-    } catch {
-      // Ignore storage restrictions in private browsing
-    }
-    return createInitialAutoRefreshState(AUTO_REFRESH_DEFAULT_INTERVAL_SEC, initialEnabled);
-  });
+  const [autoRefresh, setAutoRefresh] = useState<QueueAutoRefreshState>(() =>
+    createInitialAutoRefreshState(AUTO_REFRESH_DEFAULT_INTERVAL_SEC, true)
+  );
   const autoRefreshRef = useRef<QueueAutoRefreshState>(autoRefresh);
   autoRefreshRef.current = autoRefresh;
 
@@ -911,11 +890,6 @@ export function QueueView({
     if (!next.enabled) {
       setAutoStreamDemo(false);
     }
-    try {
-      window.localStorage.setItem('rfa_queue_auto_refresh_enabled', String(next.enabled));
-    } catch {
-      // Ignore storage restrictions
-    }
   }, []);
 
   const handleToggleAutoRefreshPause = useCallback(() => {
@@ -924,11 +898,6 @@ export function QueueView({
       const enabledState = toggleAutoRefreshEnabled(current);
       autoRefreshRef.current = enabledState;
       setAutoRefresh(enabledState);
-      try {
-        window.localStorage.setItem('rfa_queue_auto_refresh_enabled', 'true');
-      } catch {
-        // Ignore storage restrictions
-      }
       return;
     }
     const next = toggleAutoRefreshPaused(current);

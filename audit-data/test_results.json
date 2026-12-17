@@ -1,0 +1,514 @@
+[
+  {
+    "id": "L-01",
+    "area": "baseline",
+    "name": "Clean low-value return is approved",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "L-02",
+    "area": "baseline",
+    "name": "Defective electronics, old account, receipt: approved",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-01",
+    "area": "core signals",
+    "name": "fraud_history: 2 prior fraud flags",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-02",
+    "area": "core signals",
+    "name": "suspicious_reason: wardrobing",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-03",
+    "area": "core signals",
+    "name": "suspicious_reason: empty_box",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-04",
+    "area": "core signals",
+    "name": "frequent_returner: 80%+ return rate over 5+ orders",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-05",
+    "area": "core signals",
+    "name": "high_value: item over $500",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-06",
+    "area": "core signals",
+    "name": "high_value: 3x threshold ($1,500) scores higher than $800",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-07",
+    "area": "core signals",
+    "name": "new_account: under 7 days old, 2 or fewer orders",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-08",
+    "area": "core signals",
+    "name": "return_velocity: 5 prior returns in the last 7 days",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-09",
+    "area": "core signals",
+    "name": "condition: missing original packaging",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "C-10",
+    "area": "core signals",
+    "name": "serial_swap_risk: electronics over $200",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "A-01",
+    "area": "return abuse",
+    "name": "wardrobing_pattern: tags removed and wear detected",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "A-02",
+    "area": "return abuse",
+    "name": "bracketing_abuse: 4 size variants ordered together",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "A-03",
+    "area": "return abuse",
+    "name": "policy_window_gaming: opened item returned on day 28 of 30",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "A-04",
+    "area": "return abuse",
+    "name": "serial_returner_abuse: 7 returns in 90 days",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "A-05",
+    "area": "return abuse",
+    "name": "cross_account_ring: 3 linked accounts",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-01",
+    "area": "refund fraud",
+    "name": "stolen_goods_return: ORC theft alert",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-02",
+    "area": "refund fraud",
+    "name": "receipt_fraud: tampered receipt",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-03",
+    "area": "refund fraud",
+    "name": "receipt_fraud: receipt reused twice",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-04",
+    "area": "refund fraud",
+    "name": "item_swap_detected: serial mismatch",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-05",
+    "area": "refund fraud",
+    "name": "empty_box_return: confirmed empty box",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-06",
+    "area": "refund fraud",
+    "name": "refund_method_mismatch: refund to a different card",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-07",
+    "area": "refund fraud",
+    "name": "ftid_carrier_anomaly: fake tracking scan",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-08",
+    "area": "refund fraud",
+    "name": "friendly_fraud_chargeback: active dispute",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-09",
+    "area": "refund fraud",
+    "name": "instant_refund_abuse: instant refund, no verified drop",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-10",
+    "area": "refund fraud",
+    "name": "promo_bundle_exploit: promo arbitrage",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "R-11",
+    "area": "refund fraud",
+    "name": "gift_card_unfunded_drain: loaded, unpaid, activated, spent",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "T-01",
+    "area": "thresholds",
+    "name": "Stacked fraud signals are denied (score 65 or more)",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "T-02",
+    "area": "thresholds",
+    "name": "Action matches score bands (35 review, 65 deny), or auto-enforcement explains the difference",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "T-03",
+    "area": "thresholds",
+    "name": "FINDING: a 1,100-day-old account with a 0.6 return rate should reach manual review, not auto-deny",
+    "status": 200,
+    "ok": false,
+    "why": "action \"deny\", wanted \"manual_review\" (score 50)"
+  },
+  {
+    "id": "V-01",
+    "area": "validation",
+    "name": "No API key is rejected",
+    "status": 401,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-02",
+    "area": "validation",
+    "name": "Wrong API key is rejected",
+    "status": 401,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-03",
+    "area": "validation",
+    "name": "Malformed JSON gives 400, not 500",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-04",
+    "area": "validation",
+    "name": "Body is an array, not an object",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-05",
+    "area": "validation",
+    "name": "Empty object",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-06",
+    "area": "validation",
+    "name": "Missing request_id",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-07",
+    "area": "validation",
+    "name": "Empty items list",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-08",
+    "area": "validation",
+    "name": "Negative unit price",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-09",
+    "area": "validation",
+    "name": "Price as text",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-10",
+    "area": "validation",
+    "name": "Invalid date format",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-11",
+    "area": "validation",
+    "name": "Return date before order date",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-12",
+    "area": "validation",
+    "name": "Oversized request_id (200 chars)",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-13",
+    "area": "validation",
+    "name": "101 line items",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-14",
+    "area": "validation",
+    "name": "Customer missing customer_id",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-15",
+    "area": "validation",
+    "name": "Payload over 2 MB",
+    "status": 413,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "V-16",
+    "area": "validation",
+    "name": "Single return above the sandbox max value ($25,000) is rejected",
+    "status": 200,
+    "ok": false,
+    "why": "status 200, wanted 400/403/422"
+  },
+  {
+    "id": "S-01",
+    "area": "security",
+    "name": "Prompt injection in reason is not passed through",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "S-02",
+    "area": "security",
+    "name": "Hidden unicode characters in item name",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "S-03",
+    "area": "security",
+    "name": "HTML/script in customer email",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "S-04",
+    "area": "security",
+    "name": "Spoofed X-Merchant-Id header is not trusted",
+    "status": 404,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "S-05",
+    "area": "security",
+    "name": "Webhook with no signature is rejected",
+    "status": 401,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "S-06",
+    "area": "security",
+    "name": "Webhook with a wrong signature is rejected",
+    "status": 401,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "B-01",
+    "area": "batch",
+    "name": "Empty batch is rejected",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "B-02",
+    "area": "batch",
+    "name": "Batch of 3 valid returns",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "B-03",
+    "area": "batch",
+    "name": "One invalid item must not hide the valid ones",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "B-04",
+    "area": "batch",
+    "name": "Batch of 26 exceeds the sandbox limit of 25",
+    "status": 200,
+    "ok": false,
+    "why": "status 200, wanted 400/403/413/422"
+  },
+  {
+    "id": "B-05",
+    "area": "batch",
+    "name": "Batch of 501 exceeds the hard limit of 500",
+    "status": 400,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "M-01",
+    "area": "misc",
+    "name": "Health check is public",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "M-02",
+    "area": "misc",
+    "name": "OpenAPI spec is public and valid JSON",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "M-03",
+    "area": "misc",
+    "name": "Signal catalogue lists 35 signals",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "M-04",
+    "area": "misc",
+    "name": "Policy can be read",
+    "status": 200,
+    "ok": true,
+    "why": ""
+  },
+  {
+    "id": "M-05",
+    "area": "misc",
+    "name": "A scoring API key alone cannot change the global policy (no MFA/admin)",
+    "status": 200,
+    "ok": false,
+    "why": "status 200, wanted 401/403"
+  },
+  {
+    "id": "M-06",
+    "area": "misc",
+    "name": "Unknown route gives a clean 404",
+    "status": 404,
+    "ok": true,
+    "why": ""
+  }
+]

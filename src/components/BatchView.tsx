@@ -14,7 +14,7 @@ import {
   formatCliBatch,
   formatCurrency,
 } from '../engine/agent';
-import { EXTENDED_SAMPLE_RETURNS, PROMPT_SAMPLE_RETURNS } from '../engine/sampleData';
+import { DEMO_DATA_ENABLED, EXTENDED_SAMPLE_RETURNS, PROMPT_SAMPLE_RETURNS } from '../engine/sampleData';
 import { DecisionLabel } from './RiskRuler';
 
 interface BatchViewProps {
@@ -55,7 +55,7 @@ function validateAndParseRequests(raw: string): {
 
 export function BatchView({ config, onImportToQueue }: BatchViewProps) {
   const [jsonInput, setJsonInput] = useState<string>(() =>
-    JSON.stringify(PROMPT_SAMPLE_RETURNS, null, 2)
+    DEMO_DATA_ENABLED ? JSON.stringify(PROMPT_SAMPLE_RETURNS, null, 2) : ''
   );
   const [copiedCli, setCopiedCli] = useState(false);
   const [importFeedback, setImportFeedback] = useState<string | null>(null);

@@ -1,0 +1,14 @@
+flowchart TD
+  A["Open Rules and Tests"] --> B["Choose a built-in template or edit weights and thresholds"]
+  B --> C["detectRuleConflicts checks for contradictions"]
+  C --> D{"Conflicts found?"}
+  D -->|"Yes"| E["Show errors and warnings, option to auto-resolve"]
+  E --> F["Run built-in test suite of about 150 scenarios"]
+  D -->|"No"| F
+  F --> G{"All pass?"}
+  G -->|"No"| H["Fix settings and re-run"]
+  H --> C
+  G -->|"Yes"| I["PUT /api/v1/policy applies the new rules"]
+  I --> J{"Sandbox allows policy changes?"}
+  J -->|"No, default"| X["Blocked and logged as sandbox violation"]
+  J -->|"Yes"| K["New policy used for later scoring"]

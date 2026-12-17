@@ -1,0 +1,12 @@
+flowchart TD
+  A["Returns platform POSTs to /api/v1/webhooks/rms"] --> B{"X-Webhook-Signature valid? HMAC-SHA256"}
+  B -->|"No"| X1["401 Invalid signature"]
+  B -->|"Yes"| C{"Body is a JSON object?"}
+  C -->|"No"| X2["400 Invalid body"]
+  C -->|"Yes"| D["Normalise payload using the platform mapping"]
+  D --> E["Sanitise and scan text"]
+  E --> F["Score with the fraud agent"]
+  F --> G["Save delivery in webhook log, newest first"]
+  G --> H["Record decision in ledger"]
+  H --> I["Emit event to Event Hub"]
+  I --> J["Return decision and routing action to the platform"]

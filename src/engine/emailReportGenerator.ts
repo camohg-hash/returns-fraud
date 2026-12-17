@@ -1,3 +1,4 @@
+import { deleteWorkspaceMany, listWorkspace, putWorkspaceBulk } from '../workspaceApi';
 import {
   SIGNAL_METADATA,
 } from './models.ts';
@@ -121,11 +122,7 @@ export interface ReportDispatchLogEntry {
   deliveryAction: 'generated' | 'copied' | 'downloaded_eml' | 'downloaded_html';
 }
 
-export const EMAIL_REPORT_TEMPLATES_STORAGE_KEY =
-  'returns_fraud_email_report_templates_v1';
 
-export const EMAIL_REPORT_DISPATCH_LOG_KEY =
-  'returns_fraud_email_dispatch_log_v1';
 
 export const REPORT_SECTION_META: Array<{
   id: EmailReportSectionId;
@@ -929,58 +926,59 @@ export function generateEmailReport(
   };
 }
 
-export function loadCustomEmailTemplates(): EmailReportTemplate[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(EMAIL_REPORT_TEMPLATES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+// Saved email templates and the send log live on the server (PostgreSQL), not in the browser.
+let knownEmailTemplateIds = new Set<string>();
+let knownDispatchIds = new Set<string>();
+
+export async function loadCustomEmailTemplates(): Promise<EmailReportTemplate[]> {
+  const records = await listWorkspace<unknown>('email_report_template');
+  const templates = records
+    .map((r) => r.data)
+    .filter(
       (item): item is EmailReportTemplate =>
         Boolean(item) &&
         typeof item === 'object' &&
-        typeof item.id === 'string' &&
-        typeof item.name === 'string' &&
-        typeof item.subjectTemplate === 'string'
+        typeof (item as EmailReportTemplate).id === 'string' &&
+        typeof (item as EmailReportTemplate).name === 'string' &&
+        typeof (item as EmailReportTemplate).subjectTemplate === 'string'
     );
-  } catch {
-    return [];
-  }
+  knownEmailTemplateIds = new Set(templates.map((t) => t.id));
+  return templates;
 }
 
-export function saveCustomEmailTemplates(templates: EmailReportTemplate[]): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(
-      EMAIL_REPORT_TEMPLATES_STORAGE_KEY,
-      JSON.stringify(templates)
-    );
-  } catch {
-    // Ignore storage quota errors
-  }
+/** Make the server's saved templates match `templates`. */
+export async function saveCustomEmailTemplates(templates: EmailReportTemplate[]): Promise<boolean> {
+  const custom = templates.filter((t) => !t.builtIn);
+  const saved = await putWorkspaceBulk(
+    'email_report_template',
+    custom.map((t) => ({ id: t.id, data: t }))
+  );
+  const keep = new Set(custom.map((t) => t.id));
+  const removed = [...knownEmailTemplateIds].filter((id) => !keep.has(id));
+  const deleted = removed.length === 0 ? true : await deleteWorkspaceMany('email_report_template', removed);
+  if (saved.ok && deleted) knownEmailTemplateIds = keep;
+  return saved.ok && deleted;
 }
 
-export function loadReportDispatchHistory(): ReportDispatchLogEntry[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(EMAIL_REPORT_DISPATCH_LOG_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ReportDispatchLogEntry[]).slice(0, 40) : [];
-  } catch {
-    return [];
-  }
+function dispatchEntryId(entry: ReportDispatchLogEntry, index: number): string {
+  const raw = (entry as { id?: unknown }).id;
+  return typeof raw === 'string' && raw ? raw : `dispatch_${index}`;
 }
 
-export function saveReportDispatchHistory(entries: ReportDispatchLogEntry[]): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(
-      EMAIL_REPORT_DISPATCH_LOG_KEY,
-      JSON.stringify(entries.slice(0, 40))
-    );
-  } catch {
-    // Ignore storage quota errors
-  }
+export async function loadReportDispatchHistory(): Promise<ReportDispatchLogEntry[]> {
+  const records = await listWorkspace<ReportDispatchLogEntry>('email_dispatch_log');
+  const entries = records.map((r) => r.data).filter((d) => d && typeof d === 'object');
+  knownDispatchIds = new Set(records.map((r) => r.id));
+  return entries.slice(0, 40);
+}
+
+export async function saveReportDispatchHistory(entries: ReportDispatchLogEntry[]): Promise<boolean> {
+  const trimmed = entries.slice(0, 40);
+  const items = trimmed.map((e, i) => ({ id: dispatchEntryId(e, i), data: e as object }));
+  const saved = await putWorkspaceBulk('email_dispatch_log', items);
+  const keep = new Set(items.map((i) => i.id));
+  const removed = [...knownDispatchIds].filter((id) => !keep.has(id));
+  const deleted = removed.length === 0 ? true : await deleteWorkspaceMany('email_dispatch_log', removed);
+  if (saved.ok && deleted) knownDispatchIds = keep;
+  return saved.ok && deleted;
 }
