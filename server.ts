@@ -218,6 +218,8 @@ interface DecisionLedgerRecord {
   cli: string;
   decision: Decision;
   request: ReturnRequest;
+  /** Which shop's API key sent this return (null for the platform key). */
+  merchant_id?: string | null;
 }
 
 interface CachedIdempotencyResponse {
@@ -997,6 +999,7 @@ function recordDecision(params: {
   routingAction: string;
   decision: Decision;
   request: ReturnRequest;
+  merchantId?: string | null;
 }): DecisionLedgerRecord {
   const entry: DecisionLedgerRecord = {
     decision_id: `dec_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
@@ -1010,6 +1013,7 @@ function recordDecision(params: {
     cli: formatCliLine(params.decision),
     decision: params.decision,
     request: params.request,
+    merchant_id: params.merchantId ?? null,
   };
   decisionLedger.unshift(entry);
   if (decisionLedger.length > MAX_DECISION_LEDGER) {
@@ -1057,6 +1061,43 @@ async function startServer() {
 
   const app = express();
   const port = Number(process.env.PORT) || 3000;
+  app.disable('x-powered-by');
+  const isProduction = process.env.NODE_ENV === 'production';
+
+  // Browser security headers on every response.
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY'); // nobody can embed this app in a frame (clickjacking)
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=(), microphone=(self)');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups'); // Google sign-in pop-up still works
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    if (isProduction) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      // Only our own files plus Google sign-in and Google Fonts may load or connect.
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self' https://accounts.google.com/gsi/",
+          "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style https://fonts.googleapis.com",
+          "font-src 'self' https://fonts.gstatic.com data:",
+          "img-src 'self' data: blob: https:",
+          "media-src 'self' blob:",
+          "connect-src 'self' https://accounts.google.com/gsi/",
+          "frame-src https://accounts.google.com/gsi/",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+          "frame-ancestors 'none'",
+        ].join('; ')
+      );
+    }
+    if (_req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store'); // API answers (data) are never cached
+    }
+    next();
+  });
 
   // A write request is only answered after its changes are saved to PostgreSQL.
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -2485,6 +2526,10 @@ async function startServer() {
   app.get('/api/tenants', (req: Request, res: Response) => {
     const token = extractBearerToken(req.header('authorization'));
     const actor = authenticateBearerToken(token);
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required to view merchant tenants.' });
+      return;
+    }
     const requestedFilter =
       typeof req.query.merchantId === 'string' && MERCHANT_ID_REGEX.test(req.query.merchantId.trim().toLowerCase())
         ? req.query.merchantId.trim().toLowerCase()
@@ -2492,7 +2537,7 @@ async function startServer() {
 
     // Non-exempt merchant accounts stay scoped to their own merchant if matched, or read-only directory summary
     let merchantIdFilter = requestedFilter;
-    if (actor && !isExemptOperationalRole(actor.role)) {
+    if (!isExemptOperationalRole(actor.role)) {
       const allSnapshot = listMerchantTenants();
       const storeHint = (actor.storeId || '').toLowerCase();
       const nameHint = (actor.displayName || '').toLowerCase();
@@ -2504,9 +2549,8 @@ async function startServer() {
           t.domain.toLowerCase() === storeHint ||
           (storeHint.length >= 3 && storeHint.includes(t.slug))
       );
-      if (ownMatch) {
-        merchantIdFilter = ownMatch.merchantId;
-      }
+      // A merchant account sees only its own shop. No match means no shops at all.
+      merchantIdFilter = ownMatch ? ownMatch.merchantId : '__no_access__';
     }
 
     const { tenants, fleet } = listMerchantTenants({ merchantIdFilter });
@@ -2778,7 +2822,44 @@ async function startServer() {
   }
 
   // Console SSE Stream (same-origin browser EventSource)
+  // The live stream is opened by the browser's EventSource, which cannot send an
+  // Authorization header. So a signed-in person first asks for a one-time ticket (valid
+  // 60 seconds, bound to one session), then opens the stream with that ticket.
+  const streamTickets = new Map<string, { expiresAtMs: number }>();
+  app.post('/api/console/events/ticket', (req: Request, res: Response) => {
+    if (req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Missing required X-Requested-With header.' });
+      return;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    // The stream carries every shop's returns, so only operational staff may open it (not merchant accounts).
+    if (
+      !actor ||
+      !isExemptOperationalRole(actor.role) ||
+      !(authorizePermission(actor, 'queue:view') || authorizePermission(actor, 'events_hub:view'))
+    ) {
+      res.status(actor ? 403 : 401).json({ ok: false, error: 'Sign in with access to the queue or Event Hub.' });
+      return;
+    }
+    const now = Date.now();
+    for (const [t, v] of streamTickets) if (v.expiresAtMs <= now) streamTickets.delete(t);
+    if (streamTickets.size > 1000) {
+      res.status(429).json({ ok: false, error: 'Too many pending stream requests.' });
+      return;
+    }
+    const ticket = crypto.randomBytes(24).toString('base64url');
+    streamTickets.set(ticket, { expiresAtMs: now + 60_000 });
+    res.json({ ok: true, ticket, expiresInSec: 60 });
+  });
+
   app.get('/api/console/events/stream', (req: Request, res: Response) => {
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+    const found = ticket ? streamTickets.get(ticket) : undefined;
+    if (ticket) streamTickets.delete(ticket);
+    if (!found || found.expiresAtMs <= Date.now()) {
+      res.status(401).json({ ok: false, error: 'A valid stream ticket is required.' });
+      return;
+    }
     if (sseClients.size >= MAX_SSE_CLIENTS) {
       res.status(503).json({ error: 'Maximum live stream subscribers reached.' });
       return;
@@ -3009,6 +3090,31 @@ async function startServer() {
   // =========================================================================
   // REST API v1 ROUTES
   // =========================================================================
+
+  // Shop API keys may only send returns/events and read their own decisions. Everything else
+  // (policy, alerts, rules, rate limits, logs, deleting data) needs the platform API key.
+  const SHOP_KEY_ALLOWED = new Set([
+    'POST /returns/score',
+    'POST /returns/batch',
+    'POST /events',
+    'POST /events/batch',
+    'POST /webhooks/rms',
+    'GET /health',
+    'GET /openapi.json',
+    'GET /decisions',
+  ]);
+  app.use('/api/v1', (req: ApiRequest, res: Response, next: NextFunction) => {
+    if (!req.tenantKeyId) {
+      next();
+      return;
+    }
+    const route = `${req.method} ${req.path.replace(/\/+$/, '')}`;
+    if (SHOP_KEY_ALLOWED.has(route) || /^GET \/decisions\/[^/]+$/.test(route)) {
+      next();
+      return;
+    }
+    sendApiError(req, res, 403, 'FORBIDDEN', 'This route is not available to a shop API key. Use the platform key.');
+  });
 
   // Discovery: Health & Runtime Capabilities
   app.get('/api/v1/health', (req: ApiRequest, res: Response) => {
@@ -3684,6 +3790,7 @@ async function startServer() {
       const latencyMs = Number((performance.now() - start).toFixed(2));
 
       const ledgerEntry = recordDecision({
+        merchantId: req.merchantId ?? null,
         source: sourceName,
         endpoint: 'POST /api/v1/events',
         latencyMs,
@@ -3803,6 +3910,7 @@ async function startServer() {
         const itemLatency = Number((performance.now() - itemStart).toFixed(2));
 
         const ledgerEntry = recordDecision({
+          merchantId: req.merchantId ?? null,
           source: sourceName,
           endpoint: 'POST /api/v1/events/batch',
           latencyMs: itemLatency,
@@ -4018,6 +4126,7 @@ async function startServer() {
           : req.header('x-rms-source')?.trim().slice(0, 60) || 'rest-api';
 
       const ledgerEntry = recordDecision({
+        merchantId: req.merchantId ?? null,
         source,
         endpoint: 'POST /api/v1/returns/score',
         latencyMs,
@@ -4186,6 +4295,7 @@ async function startServer() {
       decisions.forEach((dec, idx) => {
         const routingAction = resolveRoutingInstruction(dec, routingPolicyObj);
         const entry = recordDecision({
+          merchantId: req.merchantId ?? null,
           source,
           endpoint: 'POST /api/v1/returns/batch',
           latencyMs: perItemLatency,
@@ -4240,7 +4350,10 @@ async function startServer() {
       return;
     }
 
-    let filtered = decisionLedger;
+    // A shop key sees only the decisions its own key created.
+    let filtered = req.tenantKeyId
+      ? decisionLedger.filter((entry) => entry.merchant_id === req.merchantId)
+      : decisionLedger;
     if (actionParam) {
       filtered = filtered.filter((entry) => entry.decision.action === actionParam);
     }
@@ -4268,7 +4381,9 @@ async function startServer() {
       return;
     }
     const found = decisionLedger.find(
-      (entry) => entry.decision_id === id || entry.request_id === id
+      (entry) =>
+        (entry.decision_id === id || entry.request_id === id) &&
+        (!req.tenantKeyId || entry.merchant_id === req.merchantId)
     );
     if (!found) {
       sendApiError(
@@ -4363,6 +4478,7 @@ async function startServer() {
       }
 
       const ledgerEntry = recordDecision({
+        merchantId: req.merchantId ?? null,
         source,
         endpoint: 'POST /api/v1/webhooks/rms',
         latencyMs,
@@ -4588,12 +4704,48 @@ async function startServer() {
     }
   });
 
+  // File access policy: only the web app itself may be fetched by URL. Server code,
+  // configuration, documents, test data, version history and secrets are never served,
+  // however the path is written (encoded dots, double slashes, upper case ...).
+  const BLOCKED_PATH =
+    /^\/(server\.ts|package(-lock)?\.json|tsconfig[^/]*|vite\.config\.[^/]*|eslint\.config\.[^/]*|\.[^/]*|audit-[^/]*|src\/server(\/|$)|node_modules\/(?!\.vite\/)|dist\/[^?]*\.map)/i;
+  const BLOCKED_EXT = /\.(md|mdx|docx?|xlsx?|tsv|csv|mjs|cjs|sql|log|pem|key|crt|p12|bak|env|ya?ml|toml|lock)$/i;
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    let decoded = req.path;
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        const next2 = decodeURIComponent(decoded);
+        if (next2 === decoded) break;
+        decoded = next2;
+      }
+    } catch {
+      res.status(400).send('Bad request');
+      return;
+    }
+    const normalized = path.posix.normalize(decoded.replace(/\\/g, '/').replace(/\/{2,}/g, '/'));
+    if (
+      decoded.includes('\0') ||
+      normalized.split('/').includes('..') ||
+      BLOCKED_PATH.test(normalized) ||
+      (!normalized.startsWith('/api/') && BLOCKED_EXT.test(normalized))
+    ) {
+      res.status(404).send('Not found');
+      return;
+    }
+    next();
+  });
+
   // Frontend serving: Vite middleware in development, static dist in production
   if (process.env.NODE_ENV !== 'production') {
     process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        fs: { strict: true, deny: ['.env', '.env.*', '*.{crt,pem,key}', '**/.git/**', 'server.ts', 'src/server/**', 'audit-*/**', 'package*.json'] },
+      },
       appType: 'spa',
     });
     // HMR WebSockets are disabled in this environment; serve a WebSocket-free
@@ -4674,6 +4826,29 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
       }
     });
   }
+
+  // Last-resort error handler: never show stack traces or file paths to the caller.
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 500;
+    const safeStatus = status >= 400 && status < 600 ? status : 500;
+    if (safeStatus >= 500) console.error('[server] unhandled error:', err);
+    res.status(safeStatus).json({
+      ok: false,
+      error:
+        safeStatus === 400
+          ? 'Malformed request.'
+          : safeStatus === 413
+            ? 'Request body is too large.'
+            : safeStatus >= 500
+              ? 'Internal server error.'
+              : 'Request failed.',
+    });
+  });
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`Returns Fraud Agent server listening on http://0.0.0.0:${port}`);

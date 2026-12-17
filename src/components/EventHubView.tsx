@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { subscribeConsoleEvents } from '../workspaceApi';
 import {
   ArrowRight,
   Check,
@@ -137,13 +138,7 @@ export function EventHubView({
   // Live Server-Sent Events (SSE) subscription with auto-reconnect state sync
   useEffect(() => {
     let closed = false;
-    const source = new EventSource('/api/console/events/stream');
-
-    source.onopen = () => {
-      if (!closed) setStreamStatus('live');
-    };
-
-    source.addEventListener('init', (ev) => {
+    const onInit = (ev: MessageEvent) => {
       if (closed) return;
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as {
@@ -161,9 +156,9 @@ export function EventHubView({
       } catch {
         // ignore malformed frame
       }
-    });
+    };
 
-    source.addEventListener('return_event:scored', (ev) => {
+    const onScored = (ev: MessageEvent) => {
       if (closed) return;
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as {
@@ -179,9 +174,9 @@ export function EventHubView({
       } catch {
         // ignore malformed frame
       }
-    });
+    };
 
-    source.addEventListener('events:cleared', (ev) => {
+    const onCleared = (ev: MessageEvent) => {
       if (closed) return;
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as {
@@ -196,17 +191,25 @@ export function EventHubView({
         setEvents([]);
         setSelectedEventId(null);
       }
-    });
-
-    source.onerror = () => {
-      if (!closed) {
-        setStreamStatus('reconnecting');
-      }
     };
+
+    const unsubscribe = subscribeConsoleEvents({
+      listeners: {
+        init: onInit,
+        'return_event:scored': onScored,
+        'events:cleared': onCleared,
+      },
+      onOpen: () => {
+        if (!closed) setStreamStatus('live');
+      },
+      onError: () => {
+        if (!closed) setStreamStatus('reconnecting');
+      },
+    });
 
     return () => {
       closed = true;
-      source.close();
+      unsubscribe();
     };
   }, [mergeIncomingEvent]);
 

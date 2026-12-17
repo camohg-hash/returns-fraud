@@ -116,3 +116,68 @@ export async function deleteWorkspaceMany(kind: WorkspaceKind, ids?: string[]): 
     return false;
   }
 }
+
+/**
+ * Subscribes to the live event stream. The stream is protected: each connection first asks
+ * for a one-time ticket with the sign-in token. If the connection drops, a new ticket is
+ * requested and it reconnects. Returns a function that stops the subscription.
+ */
+export function subscribeConsoleEvents(options: {
+  listeners: Record<string, (event: MessageEvent) => void>;
+  onOpen?: () => void;
+  onError?: () => void;
+}): () => void {
+  let stopped = false;
+  let source: EventSource | null = null;
+  let retryTimer: number | undefined;
+  let delayMs = 2000;
+
+  const scheduleRetry = () => {
+    if (stopped) return;
+    options.onError?.();
+    retryTimer = window.setTimeout(() => void connect(), delayMs);
+    delayMs = Math.min(delayMs * 2, 30_000);
+  };
+
+  const connect = async () => {
+    if (stopped) return;
+    let ticket: string | null = null;
+    if (sessionToken) {
+      try {
+        const res = await fetch('/api/console/events/ticket', { method: 'POST', headers: headers() });
+        const body = await readJson<{ ticket?: string }>(res);
+        if (res.ok && body.ok && body.ticket) ticket = body.ticket;
+      } catch {
+        ticket = null;
+      }
+    }
+    if (stopped) return;
+    if (!ticket) {
+      scheduleRetry();
+      return;
+    }
+    const es = new EventSource(`/api/console/events/stream?ticket=${encodeURIComponent(ticket)}`);
+    source = es;
+    es.onopen = () => {
+      delayMs = 2000;
+      options.onOpen?.();
+    };
+    es.onerror = () => {
+      // A used ticket cannot be reused, so close and start again with a new one.
+      es.close();
+      if (source === es) source = null;
+      scheduleRetry();
+    };
+    for (const [name, handler] of Object.entries(options.listeners)) {
+      es.addEventListener(name, handler as EventListener);
+    }
+  };
+
+  void connect();
+  return () => {
+    stopped = true;
+    if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    source?.close();
+    source = null;
+  };
+}

@@ -62,6 +62,9 @@ interface StoredAccount {
   mfaRecoveryHashes: StoredRecoveryHash[];
   passwordSalt: string;
   passwordHash: string;
+  /** Wrong passwords in a row; after MAX_FAILED_LOGINS the account is locked for a while. */
+  failedLogins?: number;
+  lockedUntilMs?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -120,6 +123,8 @@ const MAX_MERCHANT_ONBOARDINGS = 200;
 const MAX_RBAC_AUDIT_EVENTS = 300;
 const MAX_CONSUMED_CHALLENGES = 2000;
 const SCRYPT_KEYLEN = 64;
+const MAX_FAILED_LOGINS = 5;
+const LOGIN_LOCK_MS = 15 * 60_000;
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_MAX_REQUESTS = 30;
 // The one platform administrator's Google email, set in .env (ADMIN_EMAIL).
@@ -982,8 +987,37 @@ export function loginAccount(input: {
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
   }
 
+  // Lock-out: after repeated wrong passwords the account refuses sign-in for a while,
+  // even with the right password, so passwords cannot be guessed one after another.
+  const nowMs = Date.now();
+  if (account.lockedUntilMs && account.lockedUntilMs > nowMs) {
+    const minutes = Math.max(1, Math.ceil((account.lockedUntilMs - nowMs) / 60_000));
+    return {
+      ok: false,
+      status: 429,
+      error: `Too many failed sign-in attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`,
+    };
+  }
+
   if (!verifyPassword(password, account.passwordSalt, account.passwordHash)) {
+    account.failedLogins = (account.failedLogins ?? 0) + 1;
+    if (account.failedLogins >= MAX_FAILED_LOGINS) {
+      account.failedLogins = 0;
+      account.lockedUntilMs = nowMs + LOGIN_LOCK_MS;
+      recordRbacAudit({
+        actorUid: account.uid,
+        actorUserId: account.userId,
+        actorRole: account.role,
+        action: 'verification_denied',
+        targetId: account.userId,
+        summary: `Account locked for 15 minutes after ${MAX_FAILED_LOGINS} wrong passwords (${account.userId})`,
+      });
+    }
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
+  }
+  if (account.failedLogins || account.lockedUntilMs) {
+    account.failedLogins = 0;
+    account.lockedUntilMs = undefined;
   }
 
   if (account.status !== 'active') {
@@ -1710,7 +1744,8 @@ export function revokeBearerToken(token: string | null): boolean {
 }
 
 export function listVisibleAccounts(actor: AuthenticatedUser): AuthenticatedUser[] {
-  if (hasPermission(actor.role, 'rbac:manage_users') || actor.scopes.includes('read_users')) {
+  // Only operational staff (or people who manage users) see the whole team. A merchant account sees only itself.
+  if (hasPermission(actor.role, 'rbac:manage_users') || isExemptOperationalRole(actor.role)) {
     return Array.from(accountsByUserId.values())
       .map((acc) => toPublicUser(acc, acc.userId === actor.userId ? Boolean(actor.mfaVerified) : false))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
