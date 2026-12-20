@@ -187,6 +187,12 @@ export type ReturnReason =
   | 'gift_card_fraud'
   | 'money_order_fraud';
 
+/** Every reason a return may give. Anything else is refused with a clear error (API-15). */
+export const RETURN_REASONS: readonly ReturnReason[] = [
+  'changed_mind', 'not_as_described', 'defective', 'damaged', 'wrong_size', 'wardrobing', 'empty_box',
+  'counterfeit_swap', 'stolen_merchandise', 'forged_receipt', 'gift_card_fraud', 'money_order_fraud',
+];
+
 export interface Customer {
   customer_id: string;
   email: string;
