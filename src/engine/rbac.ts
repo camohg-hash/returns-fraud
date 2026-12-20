@@ -252,9 +252,7 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'queue:export_csv',
       'queue:simulate_incoming',
       'risk_overview:view',
-      'tenants:view',
       'tenants:manage',
-      'email_reports:view',
       'audit_logs:view',
       'audit_logs:export_csv',
       'events_hub:view',
@@ -262,8 +260,6 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'evaluator:view',
       'evaluator:add_to_queue',
       'images:use',
-      'rules:view',
-      'analytics:view',
     ],
     allowedViews: [
       'queue',
@@ -309,9 +305,7 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'queue:export_csv',
       'queue:simulate_incoming',
       'risk_overview:view',
-      'tenants:view',
       'tenants:manage',
-      'email_reports:view',
       'email_reports:manage_templates',
       'audit_logs:view',
       'audit_logs:export_csv',
@@ -320,13 +314,8 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'abuse_refund:view',
       'evaluator:view',
       'evaluator:add_to_queue',
-      'batch:execute',
-      'rest_api:access',
-      'integration:manage',
       'images:use',
-      'rules:view',
       'rules:edit',
-      'analytics:view',
     ],
     allowedViews: [
       'queue',
@@ -369,7 +358,6 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'queue:add_note',
       'queue:export_csv',
       'risk_overview:view',
-      'tenants:view',
       'evaluator:view',
       'images:use',
     ],
@@ -400,8 +388,6 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'audit_logs:export_csv',
       'events_hub:view',
       'abuse_refund:view',
-      'rules:view',
-      'analytics:view',
     ],
     allowedViews: [
       'queue',
@@ -429,7 +415,6 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'queue:view',
       'queue:export_csv',
       'risk_overview:view',
-      'tenants:view',
       'evaluator:view',
     ],
     allowedViews: ['queue', 'risk_overview', 'evaluator', 'access_control'],
@@ -715,7 +700,7 @@ const VIEW_PERMISSION: Record<WorkspaceViewId, RbacPermission | null> = {
   images: 'images:use',
   rules: 'rules:view',
   analytics_dashboard: 'analytics:view',
-  access_control: null, // everyone sees their own profile here
+  access_control: 'rbac:manage_users', // Platform Administrator only
   admin_panel: 'admin:panel',
 };
 
