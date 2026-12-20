@@ -1,4 +1,5 @@
 import { toast } from './toast';
+import { setRolePermissionOverrides } from './engine/rbac';
 /**
  * Client for /api/workspace/:kind. Everything the screens used to save in the browser
  * (rule templates, email report templates and send log, case reviews, queue overrides
@@ -194,4 +195,24 @@ export function subscribeConsoleEvents(options: {
     source?.close();
     source = null;
   };
+}
+
+/** What each role may do. Loaded after sign-in, and again whenever the administrator changes it. */
+export interface PermissionMatrix {
+  roles: Record<string, string[]>;
+  defaults: Record<string, string[]>;
+  locked: string[];
+}
+
+export async function loadPermissionMatrix(): Promise<PermissionMatrix | null> {
+  if (!sessionToken) return null;
+  try {
+    const res = await fetch('/api/auth/permissions', { headers: headers() });
+    const body = await readJson<Partial<PermissionMatrix>>(res);
+    if (!res.ok || !body.ok || !body.roles) return null;
+    setRolePermissionOverrides(body.roles);
+    return { roles: body.roles, defaults: body.defaults ?? {}, locked: body.locked ?? [] };
+  } catch {
+    return null;
+  }
 }

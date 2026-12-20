@@ -17,7 +17,15 @@ import type {
 import {
   MERCHANT_NAME_MAX_LEN,
   MERCHANT_NAME_MIN_LEN,
+  ALL_USER_ROLES,
   MUTATION_PERMISSIONS,
+  NEVER_GRANTED_PERMISSIONS,
+  PERMISSION_CATALOG,
+  getDefaultRolePermissions,
+  getRolePermissionOverrides,
+  getRolePermissions,
+  isEditablePermission,
+  setRolePermissionOverrides,
   PASSWORD_MAX_LEN,
   PASSWORD_MIN_LEN,
   ROLE_DEFINITIONS,
@@ -740,6 +748,32 @@ function notifyAdmin(kind: string, subject: string, lines: string[]): void {
   });
 }
 
+// ---- Shop link (ROLE-05, ROLE-06) ------------------------------------------------------------
+// An account is linked to a shop by the shop's real ID, picked by the administrator. server.ts
+// tells this file how to check that a shop exists.
+let shopExists: (shopId: string) => boolean = () => true;
+
+export function registerShopLookup(fn: (shopId: string) => boolean): void {
+  shopExists = fn;
+}
+
+/** Checks the shop link for a role. A merchant user must have a real shop; others may have none. */
+export function validateShopLink(
+  role: UserRole,
+  storeIdRaw: unknown
+): { ok: true; storeId: string } | { ok: false; error: string } {
+  const storeId = (typeof storeIdRaw === 'string' ? storeIdRaw : '').trim().toLowerCase();
+  if (!storeId) {
+    return role === 'merchant_user'
+      ? { ok: false, error: 'Choose the shop this merchant user belongs to.' }
+      : { ok: true, storeId: '' };
+  }
+  if (!/^[a-z0-9_-]{1,64}$/.test(storeId) || !shopExists(storeId)) {
+    return { ok: false, error: 'That shop does not exist. Pick one from the list.' };
+  }
+  return { ok: true, storeId };
+}
+
 function newStoredAccount(params: {
   userId: string;
   displayName: string;
@@ -916,13 +950,21 @@ export function registerAccount(input: {
     return { ok: false, status: 409, error: 'An account with this email already exists.' };
   }
 
+  // Only the administrator links an account to a shop. A self-registered account has none until it is approved.
+  let linkedShop = '';
+  if (actorIsVerifiedAdmin) {
+    const link = validateShopLink(validated.role, validated.cleanStoreId);
+    if (!link.ok) return { ok: false, status: 400, error: link.error };
+    linkedShop = link.storeId;
+  }
+
   const verifiedBy = actorIsVerifiedAdmin ? input.actor!.userId : null;
   const account = newStoredAccount({
     userId: validated.normalizedUserId,
     displayName: validated.cleanDisplayName,
     role: validated.role,
     scopes: validated.scopes,
-    storeId: validated.cleanStoreId,
+    storeId: linkedShop,
     email: validated.cleanEmail,
     password: input.password,
     verified: backendVerifiedOnCreate,
@@ -1462,6 +1504,7 @@ export function verifyAccountByAdmin(params: {
   targetUserId: string;
   decision: unknown;
   role?: unknown;
+  storeId?: unknown;
 }):
   | { ok: true; user: AuthenticatedUser }
   | { ok: false; status: number; error: string } {
@@ -1499,6 +1542,21 @@ export function verifyAccountByAdmin(params: {
 
   const nowIso = new Date().toISOString();
   if (params.decision === 'approve') {
+    // A merchant user must be linked to a real shop before being approved (ROLE-05).
+    const approvedRole: UserRole = params.role !== undefined && isValidRole(params.role) ? params.role : target.role;
+    const link = validateShopLink(approvedRole, params.storeId !== undefined ? params.storeId : target.storeId);
+    if (!link.ok) return { ok: false, status: 400, error: link.error };
+    if (link.storeId !== target.storeId) {
+      recordRbacAudit({
+        actorUid: params.actor.uid,
+        actorUserId: params.actor.userId,
+        actorRole: params.actor.role,
+        action: 'shop_link_updated',
+        targetId: target.userId,
+        summary: `${params.actor.userId} linked ${target.userId} to shop "${link.storeId || 'none'}" (was "${target.storeId || 'none'}")`,
+      });
+    }
+    target.storeId = link.storeId;
     target.verificationStatus = 'verified';
     target.verifiedAt = nowIso;
     target.verifiedBy = params.actor.userId;
@@ -1871,8 +1929,8 @@ export function revokeBearerToken(token: string | null): boolean {
 }
 
 export function listVisibleAccounts(actor: AuthenticatedUser): AuthenticatedUser[] {
-  // Only operational staff (or people who manage users) see the whole team. A merchant account sees only itself.
-  if (hasPermission(actor.role, 'rbac:manage_users') || isExemptOperationalRole(actor.role)) {
+  // Only the Platform Administrator sees everyone (with email addresses). Everyone else sees only their own profile (ROLE-02).
+  if (isPlatformAdminActor(actor)) {
     return Array.from(accountsByUserId.values())
       .map((acc) => toPublicUser(acc, acc.userId === actor.userId ? Boolean(actor.mfaVerified) : false))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -1886,6 +1944,7 @@ export function updateAccountRoleOrStatus(params: {
   targetUserId: string;
   role?: unknown;
   status?: unknown;
+  storeId?: unknown;
 }):
   | { ok: true; user: AuthenticatedUser }
   | { ok: false; status: number; error: string } {
@@ -1928,6 +1987,20 @@ export function updateAccountRoleOrStatus(params: {
 
   if (target.userId === params.actor.userId && nextStatus === 'suspended') {
     return { ok: false, status: 400, error: 'You cannot suspend your own active account.' };
+  }
+
+  const link = validateShopLink(nextRole, params.storeId !== undefined ? params.storeId : target.storeId);
+  if (!link.ok) return { ok: false, status: 400, error: link.error };
+  if (link.storeId !== target.storeId) {
+    recordRbacAudit({
+      actorUid: params.actor.uid,
+      actorUserId: params.actor.userId,
+      actorRole: params.actor.role,
+      action: 'shop_link_updated',
+      targetId: target.userId,
+      summary: `${params.actor.userId} linked ${target.userId} to shop "${link.storeId || 'none'}" (was "${target.storeId || 'none'}")`,
+    });
+    target.storeId = link.storeId;
   }
 
   const previousRole = target.role;
@@ -2075,6 +2148,103 @@ export function listMerchantOnboardings(actor: AuthenticatedUser): MerchantOnboa
     return [...merchantOnboardings];
   }
   return merchantOnboardings.filter((m) => m.createdByUserId === actor.userId);
+}
+
+// =========================================================================
+// Editable role permissions (ROLE-07)
+// =========================================================================
+
+export function getPermissionMatrix(): {
+  roles: Record<string, RbacPermission[]>;
+  defaults: Record<string, RbacPermission[]>;
+  locked: RbacPermission[];
+} {
+  const roles: Record<string, RbacPermission[]> = {};
+  const defaults: Record<string, RbacPermission[]> = {};
+  for (const role of ALL_USER_ROLES) {
+    roles[role] = getRolePermissions(role);
+    defaults[role] = getDefaultRolePermissions(role);
+  }
+  return {
+    roles,
+    defaults,
+    locked: PERMISSION_CATALOG.map((p) => p.id).filter((id) => !isEditablePermission(id)),
+  };
+}
+
+/** The administrator changes what one role may do. Takes effect on the very next request. */
+export function updateRolePermissions(params: {
+  actor: AuthenticatedUser;
+  role: unknown;
+  permissions: unknown;
+}):
+  | { ok: true; matrix: ReturnType<typeof getPermissionMatrix> }
+  | { ok: false; status: number; error: string } {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can change role permissions.' };
+  }
+  if (!isValidRole(params.role)) return { ok: false, status: 400, error: 'Choose a valid role.' };
+  if (!Array.isArray(params.permissions)) {
+    return { ok: false, status: 400, error: 'permissions must be a list.' };
+  }
+  const known = new Map(PERMISSION_CATALOG.map((p) => [p.id as string, p.id]));
+  const requested: RbacPermission[] = [];
+  for (const raw of params.permissions) {
+    const id = typeof raw === 'string' ? known.get(raw) : undefined;
+    if (!id) return { ok: false, status: 400, error: `Unknown permission "${String(raw).slice(0, 60)}".` };
+    if (!isEditablePermission(id)) {
+      return { ok: false, status: 400, error: `"${id}" is locked and cannot be given to a role.` };
+    }
+    if (!requested.includes(id)) requested.push(id);
+  }
+  // The Auditor role stays read-only whatever is ticked.
+  if (params.role === 'auditor') {
+    const writes = requested.filter((p) => MUTATION_PERMISSIONS.has(p));
+    if (writes.length > 0) {
+      return { ok: false, status: 400, error: `The Auditor role is read-only and cannot get: ${writes.join(', ')}.` };
+    }
+  }
+
+  const before = getRolePermissions(params.role);
+  const overrides = getRolePermissionOverrides();
+  overrides[params.role] = requested;
+  setRolePermissionOverrides(overrides);
+  const added = requested.filter((p) => !before.includes(p));
+  const removed = before.filter((p) => !requested.includes(p));
+  if (added.length || removed.length) {
+    recordRbacAudit({
+      actorUid: params.actor.uid,
+      actorUserId: params.actor.userId,
+      actorRole: params.actor.role,
+      action: 'permissions_updated',
+      targetId: params.role,
+      summary: `${params.actor.userId} changed ${ROLE_DEFINITIONS[params.role].label} permissions: +[${added.join(', ') || 'none'}] -[${removed.join(', ') || 'none'}]`,
+    });
+  }
+  return { ok: true, matrix: getPermissionMatrix() };
+}
+
+/** Puts one role back to the built-in permissions. */
+export function resetRolePermissions(params: {
+  actor: AuthenticatedUser;
+  role: unknown;
+}): ReturnType<typeof updateRolePermissions> {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can change role permissions.' };
+  }
+  if (!isValidRole(params.role)) return { ok: false, status: 400, error: 'Choose a valid role.' };
+  const overrides = getRolePermissionOverrides();
+  delete overrides[params.role];
+  setRolePermissionOverrides(overrides);
+  recordRbacAudit({
+    actorUid: params.actor.uid,
+    actorUserId: params.actor.userId,
+    actorRole: params.actor.role,
+    action: 'permissions_updated',
+    targetId: params.role,
+    summary: `${params.actor.userId} reset ${ROLE_DEFINITIONS[params.role].label} permissions to the defaults`,
+  });
+  return { ok: true, matrix: getPermissionMatrix() };
 }
 
 export function listVisibleRbacAudit(actor: AuthenticatedUser): RbacAuditRecord[] {
@@ -2303,8 +2473,9 @@ export async function createInvitation(params: {
   const email = normalizeEmail(typeof params.email === 'string' ? params.email : '');
   if (!isValidEmail(email)) return { ok: false, status: 400, error: 'Enter a valid email address.' };
   if (!isValidRole(params.role)) return { ok: false, status: 400, error: 'Choose a valid role.' };
-  const storeId = (typeof params.storeId === 'string' ? params.storeId : '').trim().toUpperCase().slice(0, 32);
-  if (!/^[A-Z0-9_-]*$/.test(storeId)) return { ok: false, status: 400, error: 'Store ID may only contain letters, numbers, _ and -.' };
+  const shopCheck = validateShopLink(params.role as UserRole, params.storeId);
+  if (!shopCheck.ok) return { ok: false, status: 400, error: shopCheck.error };
+  const storeId = shopCheck.storeId;
   const displayName = (typeof params.displayName === 'string' ? params.displayName : '').trim().slice(0, 60);
 
   if (isSuperAdminEmail(email)) {
@@ -2486,6 +2657,8 @@ export function acceptInvitation(params: {
     email: invite.email,
   });
   if (policyError) return failAttempt(400, policyError);
+  const inviteShop = validateShopLink(invite.role, invite.storeId);
+  if (!inviteShop.ok) return failAttempt(400, 'The shop for this invitation no longer exists. Ask the administrator for a new invitation.');
   if (accountsByUserId.has(validated.normalizedUserId)) {
     return failAttempt(409, `User ID "${validated.normalizedUserId}" is already taken. Choose another.`);
   }
@@ -2501,7 +2674,7 @@ export function acceptInvitation(params: {
     displayName: validated.cleanDisplayName,
     role: validated.role,
     scopes: validated.scopes,
-    storeId: validated.cleanStoreId,
+    storeId: inviteShop.storeId,
     email: invite.email,
     password: params.password,
     verified: true,
@@ -2560,10 +2733,11 @@ export function authorizePermission(
   permission: RbacPermission
 ): boolean {
   if (!isMfaVerifiedActor(user)) return false;
-  if (MUTATION_PERMISSIONS.has(permission)) {
-    return isPlatformAdminActor(user);
-  }
-  return hasPermission(user!.role, permission);
+  if (NEVER_GRANTED_PERMISSIONS.has(permission)) return false;
+  // The administrator may do everything that is allowed at all. Everyone else gets exactly what
+  // their role was given in the permission matrix.
+  if (isPlatformAdminActor(user)) return true;
+  return user!.status === 'active' && hasPermission(user!.role, permission);
 }
 
 function hashPollSecret(secret: string): string {
@@ -2955,6 +3129,13 @@ export function registerAuthPersistence(): void {
       for (const r of rows) if (r.expiresAtMs >= now - 86_400_000) passwordResets.set(r.id, r);
     },
     orderBy: 'seq ASC',
+  });
+
+  // Role permissions edited by the administrator (empty until something is changed).
+  registerValue<Record<string, unknown>>({
+    key: 'role_permissions',
+    read: () => getRolePermissionOverrides() as Record<string, unknown>,
+    hydrate: (v) => setRolePermissionOverrides(v),
   });
 
   // Session signing secret: generated once and kept in the database unless

@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import type { AuthenticatedUser } from './src/engine/rbac.ts';
+import type { AuthenticatedUser, RbacPermission } from './src/engine/rbac.ts';
 import { assertEncryptionConfigured } from './src/server/dataCrypto.ts';
 import {
   closeDatabase,
@@ -101,6 +101,10 @@ import {
   authenticateBearerToken,
   authorizePermission,
   checkAuthRateLimit,
+  getPermissionMatrix,
+  registerShopLookup,
+  resetRolePermissions,
+  updateRolePermissions,
   acceptInvitation,
   adminCreatePasswordReset,
   checkPasswordResetToken,
@@ -142,6 +146,8 @@ import {
 import {
   ONBOARDING_READ_ONLY_SCOPES,
   ROLE_DEFINITIONS,
+  canPerformMutation,
+  hasPermission,
   isExemptOperationalRole,
 } from './src/engine/rbac.ts';
 import { MERCHANT_ID_REGEX } from './src/engine/tenants.ts';
@@ -166,6 +172,9 @@ import {
   sanitizeSingleLineText,
   sanitizeUpstreamErrorMessage,
 } from './src/engine/promptSecurity.ts';
+
+// A shop link on an account must point at a real shop.
+registerShopLookup((id) => Boolean(getMerchantTenantById(id)));
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2148,12 +2157,13 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
       return;
     }
-    const body = req.body as { decision?: unknown; role?: unknown };
+    const body = req.body as { decision?: unknown; role?: unknown; storeId?: unknown };
     const result = verifyAccountByAdmin({
       actor,
       targetUserId: req.params.userId ?? '',
       decision: body?.decision,
       role: body?.role,
+      storeId: body?.storeId,
     });
     if (!result.ok) {
       res.status(result.status).json({ ok: false, error: result.error });
@@ -2169,18 +2179,61 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
       return;
     }
-    const body = req.body as { role?: unknown; status?: unknown };
+    const body = req.body as { role?: unknown; status?: unknown; storeId?: unknown };
     const result = updateAccountRoleOrStatus({
       actor,
       targetUserId: req.params.userId ?? '',
       role: body?.role,
       status: body?.status,
+      storeId: body?.storeId,
     });
     if (!result.ok) {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
     res.json({ ok: true, user: result.user });
+  });
+
+  // Role permissions: anyone signed in can read the matrix (it decides what their screens show); only the administrator edits it.
+  app.get('/api/auth/permissions', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')), { allowPendingMfa: true });
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({ ok: true, ...getPermissionMatrix() });
+  });
+
+  app.put('/api/auth/permissions/:role', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = updateRolePermissions({
+      actor,
+      role: req.params.role,
+      permissions: (req.body as { permissions?: unknown })?.permissions,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, ...result.matrix });
+  });
+
+  app.post('/api/auth/permissions/:role/reset', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = resetRolePermissions({ actor, role: req.params.role });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, ...result.matrix });
   });
 
   app.get('/api/auth/audit', (req: Request, res: Response) => {
@@ -2457,6 +2510,11 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required to read analyst notes.' });
       return;
     }
+    // Internal analyst notes are for staff only. A merchant user gets none.
+    if (!isExemptOperationalRole(reader.role) && !isPlatformAdminActor(reader)) {
+      res.json({ ok: true, notes: [] });
+      return;
+    }
     const requestIdFilter =
       typeof req.query.requestId === 'string' ? req.query.requestId.trim() : '';
     const notes = requestIdFilter
@@ -2520,18 +2578,34 @@ async function startServer() {
   // queue overrides and flags, returns added to the queue, usage analytics).
   // Saved in PostgreSQL; the browser keeps nothing.
   // =========================================================================
+  // read / write = the permissions that allow it (any one is enough). null = no extra check.
+  // shopScoped = a merchant user gets only the items that belong to their own shop; other kinds are hidden from them.
   const WORKSPACE_KINDS: Record<
     string,
-    { adminWrite: boolean; maxItems: number; maxBytes: number; perOwner?: boolean; audit?: 'queue_override' | 'flag_updated' | 'policy_updated' }
+    {
+      read: RbacPermission[] | null;
+      write: RbacPermission[] | null;
+      shopScoped?: boolean;
+      maxItems: number;
+      maxBytes: number;
+      perOwner?: boolean;
+      audit?: 'queue_override' | 'flag_updated' | 'policy_updated';
+    }
   > = {
-    policy_template: { adminWrite: true, maxItems: 200, maxBytes: 80_000, audit: 'policy_updated' },
-    email_report_template: { adminWrite: true, maxItems: 200, maxBytes: 80_000 },
-    email_dispatch_log: { adminWrite: true, maxItems: 500, maxBytes: 20_000 },
-    case_review: { adminWrite: true, maxItems: 5000, maxBytes: 8_000 },
-    queue_override: { adminWrite: true, maxItems: 10_000, maxBytes: 1_000, audit: 'queue_override' },
-    queue_flag: { adminWrite: true, maxItems: 10_000, maxBytes: 1_000, audit: 'flag_updated' },
-    queue_return: { adminWrite: true, maxItems: 5000, maxBytes: 60_000 },
-    analytics_event: { adminWrite: false, maxItems: 2000, maxBytes: 4_000, perOwner: true },
+    policy_template: { read: ['rules:view'], write: ['rules:edit'], maxItems: 200, maxBytes: 80_000, audit: 'policy_updated' },
+    email_report_template: { read: ['email_reports:view'], write: ['email_reports:manage_templates'], maxItems: 200, maxBytes: 80_000 },
+    email_dispatch_log: { read: ['email_reports:view'], write: ['email_reports:manage_templates'], maxItems: 500, maxBytes: 20_000 },
+    case_review: { read: ['audit_logs:view', 'queue:view'], write: ['queue:add_note', 'queue:override_decision'], maxItems: 5000, maxBytes: 8_000 },
+    queue_override: { read: ['queue:view'], write: ['queue:override_decision'], shopScoped: true, maxItems: 10_000, maxBytes: 1_000, audit: 'queue_override' },
+    queue_flag: { read: ['queue:view'], write: ['queue:flag'], shopScoped: true, maxItems: 10_000, maxBytes: 1_000, audit: 'flag_updated' },
+    queue_return: {
+      read: ['queue:view'],
+      write: ['queue:simulate_incoming', 'evaluator:add_to_queue', 'events_hub:ingest', 'queue:remove'],
+      shopScoped: true,
+      maxItems: 5000,
+      maxBytes: 60_000,
+    },
+    analytics_event: { read: null, write: null, maxItems: 2000, maxBytes: 4_000, perOwner: true },
   };
   const WORKSPACE_ID_REGEX = /^[A-Za-z0-9_.:@-]{1,128}$/;
 
@@ -2574,12 +2648,20 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
       return null;
     }
-    if (write && spec.adminWrite && !authorizePermission(actor, 'queue:add_note')) {
-      res.status(403).json({
-        ok: false,
-        error: 'Read-only mode: Only the Platform Administrator can change this.',
-      });
-      return null;
+    const needed = write ? spec.write : spec.read;
+    if (needed) {
+      const allowed = write
+        ? needed.some((perm) => authorizePermission(actor, perm))
+        : isPlatformAdminActor(actor) || needed.some((perm) => canPerformMutation(actor, perm) || hasPermission(actor.role, perm));
+      if (!allowed) {
+        res.status(403).json({
+          ok: false,
+          error: write
+            ? 'Read-only mode: your role does not have permission to change this.'
+            : 'Your role does not have permission to see this.',
+        });
+        return null;
+      }
     }
     return { actor, spec };
   };
@@ -2647,8 +2729,22 @@ async function startServer() {
     const kind = String(req.params.kind);
     const ctx = workspaceActor(req, res, kind, false);
     if (!ctx) return;
+    const shopOnly = ctx.spec.shopScoped && !isExemptOperationalRole(ctx.actor.role) && !isPlatformAdminActor(ctx.actor);
+    const myShop = (ctx.actor.storeId || '').trim().toLowerCase();
+    // Returns of the merchant's own shop, so overrides and flags (keyed by return id) can be matched to them too.
+    const myReturnIds = new Set<string>();
+    if (shopOnly) {
+      for (const w of workspaceItems.values()) {
+        if (w.kind !== 'queue_return') continue;
+        const merchant = String(
+          (w.data as { request?: { merchant_id?: unknown } })?.request?.merchant_id ?? ''
+        ).trim().toLowerCase();
+        if (myShop && merchant === myShop) myReturnIds.add(w.id);
+      }
+    }
     const items = Array.from(workspaceItems.values())
       .filter((w) => w.kind === kind && (!ctx.spec.perOwner || w.ownerUserId === ctx.actor.userId))
+      .filter((w) => !shopOnly || myReturnIds.has(w.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, ctx.spec.maxItems)
       .map(publicWorkspaceItem);
@@ -2770,22 +2866,14 @@ async function startServer() {
         ? req.query.merchantId.trim().toLowerCase()
         : undefined;
 
-    // Non-exempt merchant accounts stay scoped to their own merchant if matched, or read-only directory summary
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    // A merchant user sees only the shop linked to their account (matched by its exact ID). No shop = nothing.
     let merchantIdFilter = requestedFilter;
-    if (!isExemptOperationalRole(actor.role)) {
-      const allSnapshot = listMerchantTenants();
-      const storeHint = (actor.storeId || '').toLowerCase();
-      const nameHint = (actor.displayName || '').toLowerCase();
-      const ownMatch = allSnapshot.tenants.find(
-        (t) =>
-          t.merchantId === storeHint ||
-          t.slug === storeHint ||
-          t.name.toLowerCase() === nameHint ||
-          t.domain.toLowerCase() === storeHint ||
-          (storeHint.length >= 3 && storeHint.includes(t.slug))
-      );
-      // A merchant account sees only its own shop. No match means no shops at all.
-      merchantIdFilter = ownMatch ? ownMatch.merchantId : '__no_access__';
+    if (!isExemptOperationalRole(actor.role) && !isPlatformAdminActor(actor)) {
+      merchantIdFilter = (actor.storeId || '').trim().toLowerCase() || '__no_access__';
     }
 
     const { tenants, fleet } = listMerchantTenants({ merchantIdFilter });
@@ -2988,6 +3076,41 @@ async function startServer() {
     next();
   });
 
+  // Which permission a console call needs. 'any' = any signed-in user, 'blocked' = never from the console.
+  function consolePermissionFor(
+    method: string,
+    fullPath: string,
+    isMerchantAccount: boolean
+  ): 'any' | 'blocked' | RbacPermission[] {
+    const path = fullPath.split('?')[0].replace(/^\/api\/v1/, '') || '/';
+    if (method === 'DELETE' && path === '/decisions') return 'blocked';
+    if (isMerchantAccount) {
+      // Merchant users: their own decisions, health, and scoring a return. Nothing else.
+      if (method === 'GET' && (path === '/health' || path === '/openapi.json')) return 'any';
+      if (method === 'GET' && (path === '/decisions' || /^\/decisions\/[^/]+$/.test(path))) {
+        return ['queue:view', 'audit_logs:view'];
+      }
+      if (method === 'POST' && path === '/returns/score') return ['evaluator:view'];
+      return 'blocked';
+    }
+    if (method === 'GET') {
+      if (path === '/health' || path === '/openapi.json') return 'any';
+      if (path === '/decisions' || path.startsWith('/decisions/')) return ['queue:view', 'audit_logs:view', 'rest_api:access'];
+      if (path.startsWith('/events') || path === '/systems') return ['events_hub:view', 'rest_api:access'];
+      if (path === '/policy' || path === '/signals') return ['rules:view', 'queue:view', 'evaluator:view', 'rest_api:access'];
+      if (path.startsWith('/alerts') || path.startsWith('/webhooks')) {
+        return ['rules:view', 'abuse_refund:view', 'integration:manage', 'rest_api:access', 'events_hub:view'];
+      }
+      return ['rest_api:access', 'admin:panel'];
+    }
+    if (method === 'POST' && path === '/returns/score') return ['evaluator:view'];
+    if (path.startsWith('/policy') || path.startsWith('/alerts')) return ['rules:edit'];
+    if (path === '/returns/batch') return ['batch:execute'];
+    if (path.startsWith('/events')) return ['events_hub:ingest'];
+    if (path.startsWith('/webhooks')) return ['integration:manage', 'events_hub:ingest'];
+    return ['admin:panel']; // sandbox rules, rate limits and anything else: administrator only
+  }
+
   // Helper that forwards a verified console request internally to /api/v1/* with server-side secrets
   async function proxyToLocalV1(params: {
     method: string;
@@ -2996,6 +3119,7 @@ async function startServer() {
     idempotencyKey?: string;
     sourceHeader?: string;
     operatorToken?: string | null;
+    merchantId?: string | null;
   }): Promise<{
     status: number;
     headers: Record<string, string | null>;
@@ -3018,6 +3142,9 @@ async function startServer() {
     }
     if (params.operatorToken) {
       headers['X-Operator-Token'] = params.operatorToken;
+    }
+    if (params.merchantId) {
+      headers['X-Merchant-Id'] = params.merchantId;
     }
 
     const apiKey = getConfiguredSecret('FRAUD_AGENT_API_KEY');
@@ -3154,47 +3281,44 @@ async function startServer() {
         return;
       }
 
-      // Enforce MFA + RBAC permissions on /api/console/try
+      // Every console call needs a signed-in user. What they may do depends on the permissions of their role.
       const rbacToken = extractBearerToken(req.header('authorization'));
-      const isReadOnlyConsolePath =
-        method === 'GET' ||
-        (method === 'POST' && targetPath.startsWith('/api/v1/returns/score'));
-      let authenticatedOperatorToken: string | null = null;
-
-      if (!isReadOnlyConsolePath) {
-        if (!rbacToken) {
-          res.status(401).json({
-            error:
-              'MFA-verified Platform Administrator authentication is required for mutating console requests.',
-          });
+      if (!rbacToken) {
+        res.status(401).json({ error: 'Sign in to use the API console.' });
+        return;
+      }
+      const pendingUser = authenticateBearerToken(rbacToken, { allowPendingMfa: true });
+      if (!pendingUser) {
+        res.status(401).json({ error: 'Session expired. Please sign in again.' });
+        return;
+      }
+      const consoleUser = authenticateBearerToken(rbacToken);
+      if (!consoleUser) {
+        res.status(403).json({
+          error: 'MFA verification is required before using the API console.',
+          mfa_required: true,
+        });
+        return;
+      }
+      const rule = consolePermissionFor(method, targetPath, !isExemptOperationalRole(consoleUser.role));
+      if (rule === 'blocked') {
+        res.status(403).json({ error: 'This action is not allowed from the console.' });
+        return;
+      }
+      if (rule !== 'any' && !rule.some((perm) => authorizePermission(consoleUser, perm))) {
+        res.status(403).json({
+          error: 'Forbidden: your role does not have permission for this action.',
+        });
+        return;
+      }
+      const authenticatedOperatorToken: string | null = rbacToken;
+      // A merchant user is pinned to their own shop. With no shop assigned they see nothing.
+      let consoleMerchantId: string | null = null;
+      if (!isExemptOperationalRole(consoleUser.role) && !isPlatformAdminActor(consoleUser)) {
+        consoleMerchantId = (consoleUser.storeId || '').trim().toLowerCase() || null;
+        if (!consoleMerchantId || !getMerchantTenantById(consoleMerchantId)) {
+          res.status(403).json({ error: 'No shop is assigned to your account yet. Ask the administrator.' });
           return;
-        }
-        const pendingUser = authenticateBearerToken(rbacToken, { allowPendingMfa: true });
-        if (!pendingUser) {
-          res.status(401).json({ error: 'Session expired. Please sign in again.' });
-          return;
-        }
-        const rbacUser = authenticateBearerToken(rbacToken);
-        if (!rbacUser || !isMfaVerifiedActor(rbacUser) || rbacUser.mfaVerified !== true) {
-          res.status(403).json({
-            error:
-              'MFA verification is required before executing mutating API console actions.',
-            mfa_required: true,
-          });
-          return;
-        }
-        if (!isPlatformAdminActor(rbacUser)) {
-          res.status(403).json({
-            error:
-              'Forbidden: Only the MFA-verified Platform Administrator can make changes via the API console.',
-          });
-          return;
-        }
-        authenticatedOperatorToken = rbacToken;
-      } else if (rbacToken) {
-        const rbacUser = authenticateBearerToken(rbacToken);
-        if (rbacUser && isPlatformAdminActor(rbacUser)) {
-          authenticatedOperatorToken = rbacToken;
         }
       }
 
@@ -3211,6 +3335,7 @@ async function startServer() {
             ? payload.sourceHeader.trim().slice(0, 60)
             : 'api-explorer',
         operatorToken: authenticatedOperatorToken,
+        merchantId: consoleMerchantId,
       });
 
       if (result.headers['x-request-id']) {
@@ -4586,7 +4711,7 @@ async function startServer() {
     }
 
     // A shop key sees only the decisions its own key created.
-    let filtered = req.tenantKeyId
+    let filtered = req.merchantId
       ? decisionLedger.filter((entry) => entry.merchant_id === req.merchantId)
       : decisionLedger;
     if (actionParam) {
@@ -4618,7 +4743,7 @@ async function startServer() {
     const found = decisionLedger.find(
       (entry) =>
         (entry.decision_id === id || entry.request_id === id) &&
-        (!req.tenantKeyId || entry.merchant_id === req.merchantId)
+        (!req.merchantId || entry.merchant_id === req.merchantId)
     );
     if (!found) {
       sendApiError(
@@ -4634,9 +4759,17 @@ async function startServer() {
   });
 
   // Decisions Audit Ledger: Clear
-  app.delete('/api/v1/decisions', (_req: ApiRequest, res: Response) => {
-    decisionLedger.length = 0;
-    res.json({ ok: true, cleared: true });
+  app.delete('/api/v1/decisions', (req: ApiRequest, res: Response) => {
+    // Audit history cannot be cleared by anyone. The attempt is recorded.
+    recordRbacAudit({
+      actorUid: 'api',
+      actorUserId: req.merchantId ?? 'api_caller',
+      actorRole: 'merchant_user',
+      action: 'audit_clear_blocked',
+      targetId: 'decision_ledger',
+      summary: 'Blocked an attempt to clear the decision audit history.',
+    });
+    sendApiError(req, res, 403, 'AUDIT_HISTORY_PROTECTED', 'The audit history cannot be cleared.');
   });
 
   // Universal RMS Webhook Receiver

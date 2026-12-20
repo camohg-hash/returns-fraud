@@ -2,12 +2,14 @@ export type UserRole =
   | 'merchant_user'
   | 'store_manager'
   | 'fraud_analyst'
-  | 'support_agent';
+  | 'support_agent'
+  | 'auditor';
 
 export type ExemptOperationalRole =
   | 'store_manager'
   | 'fraud_analyst'
-  | 'support_agent';
+  | 'support_agent'
+  | 'auditor';
 
 export type AccountStatus = 'active' | 'suspended';
 
@@ -38,12 +40,14 @@ export const EXEMPT_OPERATIONAL_ROLES: readonly ExemptOperationalRole[] = [
   'store_manager',
   'fraud_analyst',
   'support_agent',
+  'auditor',
 ] as const;
 
 export const ALL_USER_ROLES: UserRole[] = [
   'store_manager',
   'fraud_analyst',
   'support_agent',
+  'auditor',
   'merchant_user',
 ];
 
@@ -164,7 +168,10 @@ export interface RbacAuditRecord {
     | 'invitation_revoked'
     | 'password_reset_requested'
     | 'password_reset_completed'
-    | 'password_changed';
+    | 'password_changed'
+    | 'permissions_updated'
+    | 'shop_link_updated'
+    | 'audit_clear_blocked';
   targetId: string;
   summary: string;
   createdAt: string;
@@ -257,7 +264,6 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'images:use',
       'rules:view',
       'analytics:view',
-      'rbac:manage_users',
     ],
     allowedViews: [
       'queue',
@@ -309,7 +315,6 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'email_reports:manage_templates',
       'audit_logs:view',
       'audit_logs:export_csv',
-      'audit_logs:clear',
       'events_hub:view',
       'events_hub:ingest',
       'abuse_refund:view',
@@ -322,8 +327,6 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'rules:view',
       'rules:edit',
       'analytics:view',
-      'rbac:manage_users',
-      'admin:panel',
     ],
     allowedViews: [
       'queue',
@@ -371,6 +374,45 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'images:use',
     ],
     allowedViews: ['queue', 'risk_overview', 'evaluator', 'images', 'access_control'],
+  },
+  auditor: {
+    id: 'auditor',
+    label: 'Auditor (Read-Only)',
+    shortLabel: 'Auditor',
+    exemptFromOnboardingLock: true,
+    description:
+      'Read-only reviewer: can look at the queue, audit logs, reports and event history, but cannot change anything.',
+    scopeSummary: 'Queue · Audit Logs · Reports · Events (read-only)',
+    badgeClass: 'bg-violet-500/15 text-violet-300 border-violet-500/40',
+    dotClass: 'bg-violet-400',
+    scopes: [
+      'only_request',
+      'read_orders',
+      'read_customers',
+      'read_returns',
+      'read_users',
+    ],
+    permissions: [
+      'queue:view',
+      'queue:export_csv',
+      'risk_overview:view',
+      'audit_logs:view',
+      'audit_logs:export_csv',
+      'events_hub:view',
+      'abuse_refund:view',
+      'rules:view',
+      'analytics:view',
+    ],
+    allowedViews: [
+      'queue',
+      'risk_overview',
+      'audit_logs',
+      'events_hub',
+      'abuse_refund',
+      'rules',
+      'analytics_dashboard',
+      'access_control',
+    ],
   },
   merchant_user: {
     id: 'merchant_user',
@@ -446,6 +488,7 @@ export const PERMISSION_CATALOG: Array<{
   { id: 'batch:execute', group: 'Engineering & Policy', label: 'Run Batch CLI JSONL processing' },
   { id: 'rest_api:access', group: 'Engineering & Policy', label: 'Use REST API explorer & webhooks' },
   { id: 'integration:manage', group: 'Engineering & Policy', label: 'Configure RMS adapters & routing' },
+  { id: 'images:use', group: 'Operations & API', label: 'Generate & edit AI evidence images' },
   { id: 'rules:view', group: 'Engineering & Policy', label: 'View scoring thresholds & signal weights' },
   { id: 'rules:edit', group: 'Engineering & Policy', label: 'Modify scoring thresholds & weights' },
   { id: 'analytics:view', group: 'Reporting & Audit', label: 'View admin platform usage analytics dashboard' },
@@ -460,7 +503,8 @@ export function isValidRole(value: unknown): value is UserRole {
     value === 'merchant_user' ||
     value === 'store_manager' ||
     value === 'fraud_analyst' ||
-    value === 'support_agent'
+    value === 'support_agent' ||
+    value === 'auditor'
   );
 }
 
@@ -470,7 +514,8 @@ export function isExemptOperationalRole(
   return (
     role === 'store_manager' ||
     role === 'fraud_analyst' ||
-    role === 'support_agent'
+    role === 'support_agent' ||
+    role === 'auditor'
   );
 }
 
@@ -576,18 +621,22 @@ export function enforceMerchantOnboardingScopes(
   };
 }
 
-export const ADMIN_ONLY_VIEWS: readonly WorkspaceViewId[] = [
-  'admin_panel',
-  'access_control',
-  'rules',
-  'merchants',
-  'analytics_dashboard',
-  'rest_api',
-  'integration',
-  'batch',
-  'email_reports',
-] as const;
+// Only these two screens are limited to the Platform Administrator. Every other screen follows
+// the permissions given to the user's role (see the matrix on the Access Control screen).
+export const ADMIN_ONLY_VIEWS: readonly WorkspaceViewId[] = ['admin_panel', 'access_control'] as const;
 
+/** Permissions that belong to the Platform Administrator alone. They can never be given to a role. */
+export const ADMIN_ONLY_PERMISSIONS: ReadonlySet<RbacPermission> = new Set<RbacPermission>([
+  'rbac:manage_users',
+  'admin:panel',
+]);
+
+/** Permissions nobody holds, not even the administrator. Audit history cannot be cleared. */
+export const NEVER_GRANTED_PERMISSIONS: ReadonlySet<RbacPermission> = new Set<RbacPermission>([
+  'audit_logs:clear',
+]);
+
+/** Actions that change data. They need a fully verified (MFA) session. */
 export const MUTATION_PERMISSIONS: ReadonlySet<RbacPermission> = new Set<RbacPermission>([
   'queue:override_decision',
   'queue:flag',
@@ -607,6 +656,69 @@ export const MUTATION_PERMISSIONS: ReadonlySet<RbacPermission> = new Set<RbacPer
   'admin:panel',
 ]);
 
+// ---- Editable role permissions (ROLE-07) ---------------------------------------------------
+// The defaults above are used until the administrator saves a change. Saved changes are kept in
+// the database; the server and the browser both load them into this table.
+let rolePermissionOverrides: Partial<Record<UserRole, RbacPermission[]>> = {};
+
+export function isEditablePermission(permission: RbacPermission): boolean {
+  return !ADMIN_ONLY_PERMISSIONS.has(permission) && !NEVER_GRANTED_PERMISSIONS.has(permission);
+}
+
+export function getDefaultRolePermissions(role: UserRole): RbacPermission[] {
+  return ROLE_DEFINITIONS[role].permissions.filter(isEditablePermission);
+}
+
+export function getRolePermissions(role: UserRole | null | undefined): RbacPermission[] {
+  if (!role || !isValidRole(role)) return [];
+  const saved = rolePermissionOverrides[role];
+  return [...(saved ?? ROLE_DEFINITIONS[role].permissions)].filter(isEditablePermission);
+}
+
+export function getRolePermissionOverrides(): Partial<Record<UserRole, RbacPermission[]>> {
+  return JSON.parse(JSON.stringify(rolePermissionOverrides));
+}
+
+/** Replaces the saved permissions. Unknown names and locked permissions are dropped. */
+export function setRolePermissionOverrides(input: unknown): void {
+  const known = new Set(PERMISSION_CATALOG.map((p) => p.id));
+  const next: Partial<Record<UserRole, RbacPermission[]>> = {};
+  if (input && typeof input === 'object') {
+    for (const role of ALL_USER_ROLES) {
+      const list = (input as Record<string, unknown>)[role];
+      if (!Array.isArray(list)) continue;
+      next[role] = Array.from(
+        new Set(
+          list.filter(
+            (p): p is RbacPermission =>
+              typeof p === 'string' && known.has(p as RbacPermission) && isEditablePermission(p as RbacPermission)
+          )
+        )
+      );
+    }
+  }
+  rolePermissionOverrides = next;
+}
+
+const VIEW_PERMISSION: Record<WorkspaceViewId, RbacPermission | null> = {
+  queue: 'queue:view',
+  risk_overview: 'risk_overview:view',
+  merchants: 'tenants:view',
+  email_reports: 'email_reports:view',
+  audit_logs: 'audit_logs:view',
+  events_hub: 'events_hub:view',
+  abuse_refund: 'abuse_refund:view',
+  evaluator: 'evaluator:view',
+  batch: 'batch:execute',
+  rest_api: 'rest_api:access',
+  integration: 'integration:manage',
+  images: 'images:use',
+  rules: 'rules:view',
+  analytics_dashboard: 'analytics:view',
+  access_control: null, // everyone sees their own profile here
+  admin_panel: 'admin:panel',
+};
+
 export function isPlatformAdmin(user: AuthenticatedUser | null | undefined): boolean {
   return Boolean(user && user.isAdmin === true && user.status === 'active');
 }
@@ -620,17 +732,18 @@ export function hasPermission(
   permission: RbacPermission
 ): boolean {
   if (!role || !isValidRole(role)) return false;
-  return ROLE_DEFINITIONS[role].permissions.includes(permission);
+  if (!isEditablePermission(permission)) return false;
+  return getRolePermissions(role).includes(permission);
 }
 
+/** True when this signed-in user may do the action: the administrator, or a role that was given it. */
 export function canPerformMutation(
   user: AuthenticatedUser | null | undefined,
   permission: RbacPermission
 ): boolean {
-  if (!user || !isValidRole(user.role)) return false;
-  if (MUTATION_PERMISSIONS.has(permission)) {
-    return isPlatformAdmin(user);
-  }
+  if (!user || !isValidRole(user.role) || user.status !== 'active') return false;
+  if (NEVER_GRANTED_PERMISSIONS.has(permission)) return false;
+  if (isPlatformAdmin(user)) return true;
   return hasPermission(user.role, permission);
 }
 
@@ -639,7 +752,9 @@ export function canAccessView(
   view: WorkspaceViewId
 ): boolean {
   if (!role || !isValidRole(role)) return false;
-  return ROLE_DEFINITIONS[role].allowedViews.includes(view);
+  if (view === 'admin_panel') return false;
+  const needed = VIEW_PERMISSION[view];
+  return needed === null ? true : hasPermission(role, needed);
 }
 
 export function canAccessWorkspaceView(
@@ -647,25 +762,20 @@ export function canAccessWorkspaceView(
   view: WorkspaceViewId
 ): boolean {
   if (!user || !isValidRole(user.role)) return false;
-  if (isAdminOnlyView(view)) {
-    return isPlatformAdmin(user);
-  }
+  if (isPlatformAdmin(user)) return true;
   return canAccessView(user.role, view);
 }
 
 export function getAllowedViews(role: UserRole): WorkspaceViewId[] {
-  return ROLE_DEFINITIONS[role].allowedViews;
+  return (Object.keys(VIEW_PERMISSION) as WorkspaceViewId[]).filter((v) => canAccessView(role, v));
 }
 
 export function getAllowedWorkspaceViews(
   user: AuthenticatedUser | null | undefined
 ): WorkspaceViewId[] {
   if (!user || !isValidRole(user.role)) return [];
-  const base = ROLE_DEFINITIONS[user.role].allowedViews;
-  if (isPlatformAdmin(user)) {
-    return Array.from(new Set<WorkspaceViewId>([...base, 'admin_panel']));
-  }
-  return base.filter((v) => !isAdminOnlyView(v));
+  if (isPlatformAdmin(user)) return Object.keys(VIEW_PERMISSION) as WorkspaceViewId[];
+  return getAllowedViews(user.role);
 }
 
 export function normalizeUserId(raw: string): string {
