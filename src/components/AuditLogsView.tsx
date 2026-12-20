@@ -110,6 +110,9 @@ export function AuditLogsView({
   onClearWorkspaceLogs,
 }: AuditLogsViewProps) {
   const [serverLogs, setServerLogs] = useState<AuditLogEntry[]>([]);
+  // Older decisions are loaded page by page; null = everything is loaded.
+  const [serverNextOffset, setServerNextOffset] = useState<number | null>(null);
+  const [serverTotal, setServerTotal] = useState<number | null>(null);
   const [loadingServer, setLoadingServer] = useState(true);
   const [serverError, setServerError] = useState<string | null>(null);
   useToast(serverError, 'error');
@@ -195,7 +198,7 @@ export function AuditLogsView({
     });
   }, [reviews, reviewsLoaded]);
 
-  const fetchServerDecisions = useCallback(async () => {
+  const fetchServerDecisions = useCallback(async (offset = 0) => {
     setLoadingServer(true);
     setServerError(null);
     try {
@@ -207,12 +210,14 @@ export function AuditLogsView({
         },
         body: JSON.stringify({
           method: 'GET',
-          path: '/api/v1/decisions?limit=200',
+          path: `/api/v1/decisions?limit=200&offset=${offset}`,
           sourceHeader: 'audit-logs-view',
         }),
       });
       const json = (await resp.json().catch(() => ({}))) as {
         decisions?: ServerDecisionLedgerRecord[];
+        next_offset?: number | null;
+        total?: number;
         error?: { message?: string } | string;
       };
       if (!resp.ok) {
@@ -238,7 +243,9 @@ export function AuditLogsView({
           request: rec.request,
         })
       );
-      setServerLogs(mapped);
+      setServerLogs((prev) => (offset > 0 ? [...prev, ...mapped] : mapped));
+      setServerNextOffset(typeof json.next_offset === 'number' ? json.next_offset : null);
+      setServerTotal(typeof json.total === 'number' ? json.total : null);
       setLastSyncedAt(new Date().toISOString());
     } catch {
       setServerError('Could not connect to the server decision ledger.');
@@ -938,7 +945,7 @@ export function AuditLogsView({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void fetchServerDecisions()}
+              onClick={() => void fetchServerDecisions(0)}
               disabled={loadingServer}
               className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-neutral-200 bg-neutral-900 border border-neutral-800 rounded-md hover:bg-neutral-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
             >
@@ -1165,10 +1172,23 @@ export function AuditLogsView({
           <span>Server ledger sync warning: {serverError} (showing workspace decisions)</span>
           <button
             type="button"
-            onClick={() => void fetchServerDecisions()}
+            onClick={() => void fetchServerDecisions(0)}
             className="text-neutral-200 hover:text-white font-medium whitespace-nowrap cursor-pointer"
           >
             Retry
+          </button>
+        </div>
+      )}
+
+      {serverNextOffset !== null && (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            disabled={loadingServer}
+            onClick={() => void fetchServerDecisions(serverNextOffset)}
+            className="px-4 py-2 text-xs font-medium text-neutral-200 bg-neutral-900 border border-neutral-800 rounded-md hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+          >
+            {loadingServer ? 'Loading…' : 'Load older decisions'}
           </button>
         </div>
       )}
@@ -1183,7 +1203,7 @@ export function AuditLogsView({
                 Chronological Decision History
               </h2>
               <p className="mt-0.5 text-xs text-neutral-400 font-mono tabular-nums">
-                Showing {filteredLogs.length} of {allLogs.length} cases · Click any case or press ↑ / ↓ to review
+                Showing {filteredLogs.length} of {allLogs.length} cases{serverTotal !== null ? ` (${serverTotal} saved on the server)` : ''} · Click any case or press ↑ / ↓ to review
                 {lastSyncedAt
                   ? ` · Synced ${formatUtcTimestamp(lastSyncedAt).time}`
                   : ''}

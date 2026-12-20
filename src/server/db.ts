@@ -45,6 +45,11 @@ export interface PersistedCollection<T> {
   orderBy?: string;
   /** Maximum rows loaded at start-up. */
   loadLimit?: number;
+  /**
+   * The in-memory list is only a recent cache. Rows that drop out of it stay in the database
+   * (they are removed only by purgeOlderThan, i.e. the retention rule).
+   */
+  keepWhenTrimmed?: boolean;
 }
 
 export interface PersistedValue<T> {
@@ -234,7 +239,7 @@ async function doFlush(): Promise<void> {
       if (saved.get(id) !== json) upserts.push({ id, json, value: rec });
     }
     const deletes: string[] = [];
-    for (const id of saved.keys()) if (!next.has(id)) deletes.push(id);
+    if (!def.keepWhenTrimmed) for (const id of saved.keys()) if (!next.has(id)) deletes.push(id);
     if (upserts.length > 0 || deletes.length > 0) plans.push({ state, upserts, deletes, next });
   }
   const valueWrites: Array<{ state: ValueState; json: string }> = [];
@@ -299,4 +304,12 @@ export async function purgeExpired(): Promise<void> {
   for (const table of ['revoked_tokens', 'idempotency_keys']) {
     await pool.query(`DELETE FROM ${table} WHERE expires_at < now()`).catch(() => undefined);
   }
+}
+
+/** Retention rule: delete rows whose time column is older than `days` days. Returns the number removed. */
+export async function purgeOlderThan(table: string, column: string, days: number): Promise<number> {
+  if (!pool || !Number.isFinite(days) || days <= 0) return 0;
+  if (!/^[a-z_]+$/.test(table) || !/^[a-z_]+$/.test(column)) throw new Error('Invalid table or column name.');
+  const res = await pool.query(`DELETE FROM ${table} WHERE ${column} < now() - ($1::int * interval '1 day')`, [Math.floor(days)]);
+  return res.rowCount ?? 0;
 }

@@ -223,6 +223,7 @@ interface QueueViewProps {
   config: RuleConfig;
   selectedId: string | null;
   manualOverrides: Record<string, 'approve' | 'deny'>;
+  overrideMeta?: Record<string, { by: string; role: string; at: string }>;
   flagOverrides: Record<string, boolean>;
   onSelectId: (id: string) => void;
   onBulkDecision: (requestIds: string[], action: 'approve' | 'deny') => void;
@@ -666,6 +667,7 @@ export function QueueView({
   config,
   selectedId,
   manualOverrides,
+  overrideMeta,
   flagOverrides,
   onSelectId,
   onBulkDecision,
@@ -2504,7 +2506,7 @@ export function QueueView({
               </p>
               <p className="mt-1 text-xs text-neutral-400">
                 {rows.length === 0
-                  ? 'Evaluate a new return request or reload the sample dataset to begin scoring.'
+                  ? 'Returns sent by your returns platform appear here as soon as the server scores them. Nothing to review right now.'
                   : 'Clear the active filter or adjust your search query.'}
               </p>
               <div className="mt-4 flex items-center justify-center gap-3">
@@ -3692,6 +3694,14 @@ export function QueueView({
                               Revert manual override
                             </button>
                           )}
+                          {manualOverrides[activeRow.request.request_id] &&
+                            overrideMeta?.[activeRow.request.request_id] && (
+                              <span className="text-[11px] text-neutral-500">
+                                Overridden to {manualOverrides[activeRow.request.request_id]} by{' '}
+                                {overrideMeta[activeRow.request.request_id].by} on{' '}
+                                {new Date(overrideMeta[activeRow.request.request_id].at).toLocaleString()}
+                              </span>
+                            )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                           <span className="font-mono font-semibold text-white">

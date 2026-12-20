@@ -250,6 +250,8 @@ function WorkspaceApp({
 
   const [manualOverrides, setManualOverrides] = useState<Record<string, 'approve' | 'deny'>>({});
   const [flagOverrides, setFlagOverrides] = useState<Record<string, boolean>>({});
+  // Who made each manual decision and when (recorded by the server).
+  const [overrideMeta, setOverrideMeta] = useState<Record<string, { by: string; role: string; at: string }>>({});
   const [notes, setNotes] = useState<ReturnRequestNote[]>([]);
 
   // Everyone who may see the queue loads it; only people allowed to change it save it back.
@@ -268,12 +270,27 @@ function WorkspaceApp({
   }>({ returns: {}, overrides: {}, flags: {} });
   const returnAddedAt = useRef<Record<string, number>>({});
 
+  type OverrideData = {
+    action: 'approve' | 'deny';
+    by?: { userId?: string; name?: string; role?: string };
+    at?: string;
+  };
+  const metaFrom = (items: Array<{ id: string; data: OverrideData }>) => {
+    const out: Record<string, { by: string; role: string; at: string }> = {};
+    for (const o of items) {
+      if (o.data?.by && o.data.at) {
+        out[o.id] = { by: o.data.by.name || o.data.by.userId || 'unknown', role: o.data.by.role || '', at: o.data.at };
+      }
+    }
+    return out;
+  };
+
   useEffect(() => {
     if (!authToken || !queueAdmin) return;
     let cancelled = false;
     void Promise.all([
       listWorkspace<{ request: ReturnRequest; addedAt: number }>('queue_return'),
-      listWorkspace<{ action: 'approve' | 'deny' }>('queue_override'),
+      listWorkspace<OverrideData>('queue_override'),
       listWorkspace<{ flagged: boolean }>('queue_flag'),
     ]).then(([returns, overrides, flags]) => {
       if (cancelled) return;
@@ -289,14 +306,15 @@ function WorkspaceApp({
       for (const o of overrides) {
         if (o.data?.action === 'approve' || o.data?.action === 'deny') {
           loadedOverrides[o.id] = o.data.action;
-          saved.overrides[o.id] = JSON.stringify(o.data);
+          saved.overrides[o.id] = JSON.stringify({ action: o.data.action });
         }
       }
+      setOverrideMeta(metaFrom(overrides));
       const loadedFlags: Record<string, boolean> = {};
       for (const f of flags) {
         if (typeof f.data?.flagged === 'boolean') {
           loadedFlags[f.id] = f.data.flagged;
-          saved.flags[f.id] = JSON.stringify(f.data);
+          saved.flags[f.id] = JSON.stringify({ flagged: f.data.flagged });
         }
       }
       savedQueue.current = saved;
@@ -350,9 +368,56 @@ function WorkspaceApp({
       }
     };
     void sync('queue_return', 'returns', returnItems, goneReturns);
-    void sync('queue_override', 'overrides', overrideItems, goneOverrides);
+    void sync('queue_override', 'overrides', overrideItems, goneOverrides).then(() => {
+      if (overrideItems.length > 0) {
+        void listWorkspace<OverrideData>('queue_override').then((list) => setOverrideMeta(metaFrom(list)));
+      }
+    });
     void sync('queue_flag', 'flags', flagItems, goneFlags);
   }, [queueLoaded, queueWriter, requests, manualOverrides, flagOverrides]);
+
+  // Decisions and flags made by other people show up here without a page refresh.
+  useEffect(() => {
+    if (!queueLoaded) return;
+    const timer = window.setInterval(() => {
+      void Promise.all([
+        listWorkspace<OverrideData>('queue_override'),
+        listWorkspace<{ flagged: boolean }>('queue_flag'),
+      ]).then(([overrides, flags]) => {
+        const nextOv: Record<string, 'approve' | 'deny'> = {};
+        for (const o of overrides) {
+          if (o.data?.action === 'approve' || o.data?.action === 'deny') {
+            nextOv[o.id] = o.data.action;
+            savedQueue.current.overrides[o.id] = JSON.stringify({ action: o.data.action });
+          }
+        }
+        const nextFl: Record<string, boolean> = {};
+        for (const f of flags) {
+          if (typeof f.data?.flagged === 'boolean') {
+            nextFl[f.id] = f.data.flagged;
+            savedQueue.current.flags[f.id] = JSON.stringify({ flagged: f.data.flagged });
+          }
+        }
+        // Keep this person's own changes that are not saved yet.
+        setManualOverrides((prev) => {
+          const merged = { ...nextOv };
+          for (const [id, action] of Object.entries(prev)) {
+            if (savedQueue.current.overrides[id] !== JSON.stringify({ action })) merged[id] = action;
+          }
+          return JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged;
+        });
+        setFlagOverrides((prev) => {
+          const merged = { ...nextFl };
+          for (const [id, flagged] of Object.entries(prev)) {
+            if (savedQueue.current.flags[id] !== JSON.stringify({ flagged })) merged[id] = flagged;
+          }
+          return JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged;
+        });
+        setOverrideMeta(metaFrom(overrides));
+      });
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [queueLoaded]);
 
   // VITE_DEMO_DATA=false starts with no demo shops.
   const [tenants, setTenants] = useState<MerchantTenant[]>(() =>
@@ -1368,6 +1433,7 @@ function WorkspaceApp({
               config={effectiveConfig}
               selectedId={selectedId}
               manualOverrides={manualOverrides}
+              overrideMeta={overrideMeta}
               flagOverrides={flagOverrides}
               onSelectId={setSelectedId}
               onBulkDecision={handleBulkDecision}

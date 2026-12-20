@@ -6,6 +6,8 @@ import {
   flush as flushDatabase,
   initDatabase,
   purgeExpired,
+  purgeOlderThan,
+  getPool,
   registerCollection,
   registerValue,
 } from './src/server/db.ts';
@@ -181,8 +183,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const API_VERSION = '1.2.0';
-const MAX_DECISION_LEDGER = 250;
-const MAX_EVENT_STREAM = 250;
+// Only the newest decisions/events are kept in memory (a cache). Everything is kept in PostgreSQL
+// until the retention rule removes it (DECISION_RETENTION_DAYS, EVENT_RETENTION_DAYS).
+const MAX_DECISION_LEDGER = 2000;
+const MAX_EVENT_STREAM = 2000;
+const DECISION_RETENTION_DAYS = Math.max(1, Number(process.env.DECISION_RETENTION_DAYS) || 730);
+const EVENT_RETENTION_DAYS = Math.max(1, Number(process.env.EVENT_RETENTION_DAYS) || 90);
+const MAX_PAGE_SIZE = 200;
 const MAX_WEBHOOK_LOGS = 50;
 const MAX_IDEMPOTENCY_ENTRIES = 200;
 const IDEMPOTENCY_TTL_MS = 15 * 60_000;
@@ -300,6 +307,7 @@ function registerServerPersistence(): void {
       r.scored_at,
     ],
     immutable: true,
+    keepWhenTrimmed: true,
     read: () => decisionLedger,
     hydrate: (rows) => {
       decisionLedger.length = 0;
@@ -314,6 +322,7 @@ function registerServerPersistence(): void {
     extraColumns: ['source_system', 'decision_id', 'received_at'],
     extra: (e) => [e.source_system, e.decision_id, e.received_at],
     immutable: true,
+    keepWhenTrimmed: true,
     read: () => eventStreamLog,
     hydrate: (rows) => {
       eventStreamLog.length = 0;
@@ -699,9 +708,25 @@ function getIdempotencyKey(req: Request): string | null {
 }
 
 /** SCORE-05: a return that was already scored cannot be scored (and recorded) a second time. */
-function isRequestIdAlreadyScored(requestId: string, merchantId: string | null | undefined): boolean {
+async function findAlreadyScored(requestIds: string[], merchantId: string | null | undefined): Promise<Set<string>> {
   const mid = merchantId ?? null;
-  return decisionLedger.some((e) => e.request_id === requestId && (e.merchant_id ?? null) === mid);
+  const found = new Set<string>();
+  for (const e of decisionLedger) {
+    if (requestIds.includes(e.request_id) && (e.merchant_id ?? null) === mid) found.add(e.request_id);
+  }
+  // Older decisions are only in PostgreSQL.
+  const rest = requestIds.filter((id) => !found.has(id));
+  if (rest.length > 0) {
+    const r = await getPool().query(
+      'SELECT DISTINCT request_id FROM decisions WHERE request_id = ANY($1::text[]) AND merchant_id IS NOT DISTINCT FROM $2',
+      [rest, mid]
+    );
+    for (const row of r.rows) found.add(String(row.request_id));
+  }
+  return found;
+}
+async function isRequestIdAlreadyScored(requestId: string, merchantId: string | null | undefined): Promise<boolean> {
+  return (await findAlreadyScored([requestId], merchantId)).has(requestId);
 }
 
 function requireIdempotencyKey(req: Request, res: Response): boolean {
@@ -1176,6 +1201,13 @@ async function startServer() {
   // Also save changes made by read requests (for example "last used" and usage counters).
   setInterval(() => void flushDatabase(), 2000).unref();
   setInterval(() => void purgeExpired(), 10 * 60 * 1000).unref();
+  // Retention rule: decisions are kept DECISION_RETENTION_DAYS days, events EVENT_RETENTION_DAYS days.
+  const applyRetention = () => {
+    void purgeOlderThan('decisions', 'scored_at', DECISION_RETENTION_DAYS).catch(() => undefined);
+    void purgeOlderThan('return_events', 'received_at', EVENT_RETENTION_DAYS).catch(() => undefined);
+  };
+  applyRetention();
+  setInterval(applyRetention, 6 * 60 * 60 * 1000).unref();
   const shutdown = (signal: string) => {
     console.log(`${signal} received: saving and closing the database.`);
     closeDatabase().finally(() => process.exit(0));
@@ -2710,6 +2742,25 @@ async function startServer() {
     const key = spec.perOwner ? `${kind}:${actor.userId}:${id}` : `${kind}:${id}`;
     const now = new Date().toISOString();
     const existing = workspaceItems.get(key);
+    // QUEUE-01: the server records who made a decision or flag change and when (the browser cannot set this).
+    if (kind === 'queue_override' || kind === 'queue_flag') {
+      const field = kind === 'queue_override' ? 'action' : 'flagged';
+      const incoming = data as Record<string, unknown>;
+      const before = (existing?.data ?? {}) as Record<string, unknown>;
+      const unchanged = existing && before[field] === incoming[field] && typeof before.by === 'object';
+      for (const k of ['by', 'at']) delete incoming[k];
+      if (unchanged) {
+        incoming.by = before.by;
+        incoming.at = before.at;
+      } else {
+        incoming.by = {
+          userId: actor.userId,
+          name: actor.displayName,
+          role: actor.role,
+        };
+        incoming.at = now;
+      }
+    }
     const item: WorkspaceItem = {
       key,
       kind,
@@ -2744,6 +2795,42 @@ async function startServer() {
     updatedAt: w.updatedAt,
   });
 
+  // QUEUE-01: tell the returns platform about a changed decision (needs RETURNS_PLATFORM_CALLBACK_URL).
+  const notifyReturnsPlatform = (item: WorkspaceItem, actor: AuthenticatedUser) => {
+    if (item.kind !== 'queue_override') return;
+    const data = item.data as { action?: string; at?: string; by?: { userId?: string; name?: string; role?: string } };
+    if (data.at !== item.updatedAt) return; // nothing new was decided
+    const url = (process.env.RETURNS_PLATFORM_CALLBACK_URL || '').trim();
+    if (!url) return;
+    const queued = workspaceItems.get(`queue_return:${item.id}`)?.data as
+      | { request?: { merchant_id?: string } }
+      | undefined;
+    const payload = JSON.stringify({
+      event: 'return.decision_overridden',
+      request_id: item.id,
+      merchant_id: queued?.request?.merchant_id ?? null,
+      decision: data.action,
+      overridden_by: data.by?.userId ?? actor.userId,
+      overridden_by_role: data.by?.role ?? actor.role,
+      overridden_at: data.at,
+    });
+    const secret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (secret) headers['X-Webhook-Signature'] = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
+    const record = (ok: boolean, detail: string) =>
+      recordRbacAudit({
+        actorUid: actor.uid,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'queue_override',
+        targetId: item.id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128) || 'override',
+        summary: `Returns platform ${ok ? 'notified' : 'could NOT be notified'} of override: ${detail}`.slice(0, 240),
+      });
+    void fetch(url, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(5000) })
+      .then((r) => record(r.ok, `HTTP ${r.status}`))
+      .catch((e: unknown) => record(false, e instanceof Error ? e.message : 'network error'));
+  };
+
   app.get('/api/workspace/:kind', (req: Request, res: Response) => {
     const kind = String(req.params.kind);
     const ctx = workspaceActor(req, res, kind, false);
@@ -2761,13 +2848,21 @@ async function startServer() {
         if (myShop && merchant === myShop) myReturnIds.add(w.id);
       }
     }
-    const items = Array.from(workspaceItems.values())
+    const all = Array.from(workspaceItems.values())
       .filter((w) => w.kind === kind && (!ctx.spec.perOwner || w.ownerUserId === ctx.actor.userId))
       .filter((w) => !shopOnly || myReturnIds.has(w.id))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .slice(0, ctx.spec.maxItems)
-      .map(publicWorkspaceItem);
-    res.json({ ok: true, items });
+      .slice(0, ctx.spec.maxItems);
+    // Optional paging: ?limit=100&offset=0 (default: everything, up to the type's maximum).
+    const limitQ = Number.parseInt(String(req.query.limit ?? ''), 10);
+    const offsetQ = Math.max(0, Number.parseInt(String(req.query.offset ?? '0'), 10) || 0);
+    const page = Number.isFinite(limitQ) && limitQ > 0 ? all.slice(offsetQ, offsetQ + Math.min(limitQ, 1000)) : all;
+    res.json({
+      ok: true,
+      items: page.map(publicWorkspaceItem),
+      total: all.length,
+      next_offset: offsetQ + page.length < all.length && Number.isFinite(limitQ) && limitQ > 0 ? offsetQ + page.length : null,
+    });
   });
 
   app.put('/api/workspace/:kind/:id', (req: Request, res: Response) => {
@@ -2781,6 +2876,7 @@ async function startServer() {
     }
     workspaceTrim(kind, ctx.actor.userId);
     workspaceAudit(kind, ctx.actor, [result.item.id], 'Saved');
+    notifyReturnsPlatform(result.item, ctx.actor);
     res.json({ ok: true, item: publicWorkspaceItem(result.item) });
   });
 
@@ -2805,6 +2901,7 @@ async function startServer() {
     }
     workspaceTrim(kind, ctx.actor.userId);
     workspaceAudit(kind, ctx.actor, saved.map((i) => i.id), 'Saved');
+    saved.forEach((i) => notifyReturnsPlatform(i, ctx.actor));
     res.json({ ok: true, items: saved.map(publicWorkspaceItem) });
   });
 
@@ -4048,32 +4145,53 @@ async function startServer() {
   });
 
   // Query unified event stream history
-  app.get('/api/v1/events', (req: ApiRequest, res: Response) => {
+  app.get('/api/v1/events', async (req: ApiRequest, res: Response) => {
     const sourceFilter = typeof req.query.source_system === 'string' ? req.query.source_system.trim().toLowerCase() : '';
     const actionFilter = typeof req.query.action === 'string' ? req.query.action.trim() : '';
     const rawLimit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 50;
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_EVENT_STREAM, rawLimit)) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_PAGE_SIZE, rawLimit)) : 50;
 
     if (actionFilter && !VALID_ACTIONS.has(actionFilter as DecisionAction)) {
       sendApiError(req, res, 400, 'INVALID_QUERY', 'action filter must be approve, manual_review, or deny.');
       return;
     }
 
-    let filtered = eventStreamLog;
+    const rawOffset = typeof req.query.offset === 'string' ? Number.parseInt(req.query.offset, 10) : 0;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : 0;
+    const where: string[] = [];
+    const params: unknown[] = [];
     if (sourceFilter) {
-      filtered = filtered.filter((e) => e.source_system === sourceFilter);
+      params.push(sourceFilter);
+      where.push(`source_system = $${params.length}`);
     }
     if (actionFilter) {
-      filtered = filtered.filter((e) => e.decision.action === actionFilter);
+      params.push(actionFilter);
+      where.push(`data->'decision'->>'action' = $${params.length}`);
     }
-
-    const events = filtered.slice(0, limit);
-    res.json({
-      total: filtered.length,
-      returned: events.length,
-      events,
-      systems: buildSystemStats(),
-    });
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    try {
+      await flushDatabase();
+      const pool = getPool();
+      const totalRes = await pool.query(`SELECT count(*)::int AS n FROM return_events ${whereSql}`, params);
+      const rowsRes = await pool.query(
+        `SELECT data FROM return_events ${whereSql} ORDER BY received_at DESC NULLS LAST, seq DESC LIMIT ${limit} OFFSET ${offset}`,
+        params
+      );
+      const total = Number(totalRes.rows[0]?.n ?? 0);
+      const events = rowsRes.rows.map((r) => r.data as ReturnEventEnvelope);
+      res.json({
+        total,
+        returned: events.length,
+        offset,
+        limit,
+        next_offset: offset + events.length < total ? offset + events.length : null,
+        retention_days: EVENT_RETENTION_DAYS,
+        events,
+        systems: buildSystemStats(),
+      });
+    } catch (err) {
+      sendApiError(req, res, 500, 'EVENT_QUERY_FAILED', err instanceof Error ? err.message : 'Unable to read events.');
+    }
   });
 
   // Unified Single Event Ingestion (accepts ANY system's return event!)
@@ -4420,7 +4538,7 @@ async function startServer() {
   });
 
   // Scoring: Single Return Request (Canonical or Custom RMS Mapped Payload)
-  app.post('/api/v1/returns/score', (req: ApiRequest, res: Response) => {
+  app.post('/api/v1/returns/score', async (req: ApiRequest, res: Response) => {
     const start = performance.now();
     const idempotencyKey = getIdempotencyKey(req);
     const cacheKey = idempotencyKey ? `POST:/returns/score:${idempotencyKey}` : null;
@@ -4481,7 +4599,7 @@ async function startServer() {
         return;
       }
 
-      if (isRequestIdAlreadyScored(normalizedRequest.request_id, req.merchantId)) {
+      if (await isRequestIdAlreadyScored(normalizedRequest.request_id, req.merchantId)) {
         sendApiError(
           req,
           res,
@@ -4575,7 +4693,7 @@ async function startServer() {
   });
 
   // Scoring: Batch Return Requests (up to 500 items, canonical or mapped payloads)
-  app.post('/api/v1/returns/batch', (req: ApiRequest, res: Response) => {
+  app.post('/api/v1/returns/batch', async (req: ApiRequest, res: Response) => {
     const start = performance.now();
     const idempotencyKey = getIdempotencyKey(req);
     const cacheKey = idempotencyKey ? `POST:/returns/batch:${idempotencyKey}` : null;
@@ -4683,6 +4801,10 @@ async function startServer() {
       const batchErrors: string[] = [];
       const seenIds = new Set<string>();
       const fromMapping = !Array.isArray(body) && Array.isArray((body as Record<string, unknown>).payloads);
+      const alreadyScored = await findAlreadyScored(
+        normalizedList.map((i) => i?.request_id).filter((x): x is string => typeof x === 'string'),
+        req.merchantId
+      );
       normalizedList.forEach((item, i) => {
         const itemErrors = [
           ...validateCanonicalRequest(item),
@@ -4692,7 +4814,7 @@ async function startServer() {
         if (typeof item?.request_id === 'string') {
           if (seenIds.has(item.request_id)) {
             batchErrors.push(`item ${i}: request_id ${item.request_id} appears more than once in this batch.`);
-          } else if (isRequestIdAlreadyScored(item.request_id, req.merchantId)) {
+          } else if (alreadyScored.has(item.request_id)) {
             batchErrors.push(`item ${i}: request_id ${item.request_id} has already been scored.`);
           }
           seenIds.add(item.request_id);
@@ -4761,12 +4883,12 @@ async function startServer() {
   });
 
   // Decisions Audit Ledger: List with optional filters
-  app.get('/api/v1/decisions', (req: ApiRequest, res: Response) => {
+  app.get('/api/v1/decisions', async (req: ApiRequest, res: Response) => {
     const actionParam = typeof req.query.action === 'string' ? req.query.action.trim() : '';
     const domainParam = typeof req.query.domain === 'string' ? req.query.domain.trim() : '';
     const sourceParam = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : '';
     const rawLimit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 50;
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_DECISION_LEDGER, rawLimit)) : 50;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_PAGE_SIZE, rawLimit)) : 50;
 
     if (actionParam && !VALID_ACTIONS.has(actionParam as DecisionAction)) {
       sendApiError(req, res, 400, 'INVALID_QUERY', 'action filter must be approve, manual_review, or deny.');
@@ -4777,27 +4899,43 @@ async function startServer() {
       return;
     }
 
+    // Read from PostgreSQL so every saved decision can be paged through (not just the newest few).
+    const rawOffset = typeof req.query.offset === 'string' ? Number.parseInt(req.query.offset, 10) : 0;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : 0;
+    const where: string[] = [];
+    const params: unknown[] = [];
+    const add = (sql: string, value: unknown) => {
+      params.push(value);
+      where.push(sql.replace('?', `$${params.length}`));
+    };
     // A shop key sees only the decisions its own key created.
-    let filtered = req.merchantId
-      ? decisionLedger.filter((entry) => entry.merchant_id === req.merchantId)
-      : decisionLedger;
-    if (actionParam) {
-      filtered = filtered.filter((entry) => entry.decision.action === actionParam);
+    if (req.merchantId) add('merchant_id = ?', req.merchantId);
+    if (actionParam) add('action = ?', actionParam);
+    if (sourceParam) add(`lower(source) LIKE ?`, `%${sourceParam.replace(/[%_\\]/g, '')}%`);
+    if (domainParam) add(`COALESCE((data->'decision'->'domain_scores'->>?)::numeric, 0) > 0`, domainParam);
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    try {
+      await flushDatabase();
+      const pool = getPool();
+      const totalRes = await pool.query(`SELECT count(*)::int AS n FROM decisions ${whereSql}`, params);
+      const rowsRes = await pool.query(
+        `SELECT data FROM decisions ${whereSql} ORDER BY scored_at DESC NULLS LAST, seq DESC LIMIT ${limit} OFFSET ${offset}`,
+        params
+      );
+      const total = Number(totalRes.rows[0]?.n ?? 0);
+      const items = rowsRes.rows.map((r) => r.data as DecisionLedgerRecord);
+      res.json({
+        total,
+        returned: items.length,
+        offset,
+        limit,
+        next_offset: offset + items.length < total ? offset + items.length : null,
+        retention_days: DECISION_RETENTION_DAYS,
+        decisions: items,
+      });
+    } catch (err) {
+      sendApiError(req, res, 500, 'DECISION_QUERY_FAILED', err instanceof Error ? err.message : 'Unable to read decisions.');
     }
-    if (domainParam) {
-      const dom = domainParam as SignalDomain;
-      filtered = filtered.filter((entry) => entry.decision.domain_scores[dom] > 0);
-    }
-    if (sourceParam) {
-      filtered = filtered.filter((entry) => entry.source.toLowerCase().includes(sourceParam));
-    }
-
-    const items = filtered.slice(0, limit);
-    res.json({
-      total: filtered.length,
-      returned: items.length,
-      decisions: items,
-    });
   });
 
   // Decisions Audit Ledger: Lookup single decision by decision_id or request_id
