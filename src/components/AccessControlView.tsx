@@ -117,11 +117,9 @@ export function AccessControlView({
 
   // Inline create team member form (for Store Managers & Fraud Analysts)
   const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newUserId, setNewUserId] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('merchant_user');
   const [newStoreId, setNewStoreId] = useState(currentUser.storeId || '');
-  const [newPassword, setNewPassword] = useState('');
   const [creating, setCreating] = useState(false);
 
   // Merchant Onboarding form (enforces only_request, read_orders, read_customers, read_returns, read_users)
@@ -133,15 +131,20 @@ export function AccessControlView({
   ]);
   const [onboardingBusy, setOnboardingBusy] = useState(false);
 
-  // Backend admin verification key state
-  const [verificationMeta, setVerificationMeta] = useState<{
-    configuredViaEnv: boolean;
-    claimedFallbackActive: boolean;
-    verificationKeyReady: boolean;
-    claimedAt: string | null;
-  } | null>(null);
-  const [claimKeyInput, setClaimKeyInput] = useState('');
-  const [claimingKey, setClaimingKey] = useState(false);
+  // Invitations (the only way to add staff)
+  type InviteRow = {
+    id: string;
+    email: string;
+    role: UserRole;
+    storeId: string;
+    displayName: string;
+    expiresAt: string;
+    status: 'pending' | 'used' | 'revoked' | 'expired';
+  };
+  const [invitations, setInvitations] = useState<InviteRow[]>([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [mailConfigured, setMailConfigured] = useState(true);
+  const [shownLink, setShownLink] = useState<string | null>(null);
   const [verifyingUserId, setVerifyingUserId] = useState<string | null>(null);
 
   // MFA & Sandbox Rules Enforcement state
@@ -178,12 +181,18 @@ export function AccessControlView({
           Authorization: `Bearer ${authToken}`,
           'X-Requested-With': 'ReturnsFraudConsole',
         };
-        const [usersRes, onboardRes, auditRes, verifyStatusRes] = await Promise.all([
+        const [usersRes, onboardRes, auditRes, verifyStatusRes, invitesRes] = await Promise.all([
           fetch('/api/auth/users', { headers }),
           fetch('/api/onboarding/merchants', { headers }),
           fetch('/api/auth/audit', { headers }),
           fetch('/api/auth/verification-status', { headers }),
+          canManageUsers ? fetch('/api/auth/invitations', { headers }) : Promise.resolve(null),
         ]);
+        if (invitesRes && invitesRes.ok) {
+          const data = (await invitesRes.json()) as { invitations?: InviteRow[]; mail_configured?: boolean };
+          setInvitations(Array.isArray(data.invitations) ? data.invitations : []);
+          setMailConfigured(data.mail_configured !== false);
+        }
         if (usersRes.ok) {
           const data = (await usersRes.json()) as { users?: AuthenticatedUser[] };
           if (Array.isArray(data.users)) {
@@ -207,17 +216,8 @@ export function AccessControlView({
         if (verifyStatusRes.ok) {
           const data = (await verifyStatusRes.json()) as {
             ok?: boolean;
-            verification?: {
-              configuredViaEnv: boolean;
-              claimedFallbackActive: boolean;
-              verificationKeyReady: boolean;
-              claimedAt: string | null;
-            };
             sandbox_rules?: SandboxRulesSummary;
           };
-          if (data.ok && data.verification) {
-            setVerificationMeta(data.verification);
-          }
           if (data.ok && data.sandbox_rules) {
             setSandboxSummary(data.sandbox_rules);
           }
@@ -352,48 +352,6 @@ export function AccessControlView({
       setError('Network error while verifying account.');
     } finally {
       setVerifyingUserId(null);
-    }
-  };
-
-  const handleClaimVerificationKey = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!canManageUsers || !authToken || claimingKey) return;
-    setError(null);
-    setClaimingKey(true);
-    try {
-      const res = await fetch('/api/auth/verification-key/claim', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-          'X-Requested-With': 'ReturnsFraudConsole',
-        },
-        body: JSON.stringify({ verificationKey: claimKeyInput }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        verification?: {
-          configuredViaEnv: boolean;
-          claimedFallbackActive: boolean;
-          verificationKeyReady: boolean;
-          claimedAt: string | null;
-        };
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.verification) {
-        setError(data.error ?? 'Unable to save admin verification key.');
-        return;
-      }
-      setVerificationMeta(data.verification);
-      setClaimKeyInput('');
-      setFeedback(
-        'Merchant Admin verification key initialized on the backend. You can now use it for immediate onboarding verification.'
-      );
-      void loadDirectory();
-    } catch {
-      setError('Network error saving admin verification key.');
-    } finally {
-      setClaimingKey(false);
     }
   };
 
@@ -553,91 +511,88 @@ export function AccessControlView({
     }
   };
 
-  const handleCreateTeamAccount = async (e: FormEvent) => {
+  const authedHeaders = (): Record<string, string> => ({
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${authToken ?? ''}`,
+    'X-Requested-With': 'ReturnsFraudConsole',
+  });
+
+  const handleCreateInvitation = async (e: FormEvent) => {
     e.preventDefault();
-    if (creating) return;
+    if (creating || !authToken) return;
     setError(null);
-
-    if (!authToken) {
-      setError('Backend-verified session token is required to create accounts.');
-      return;
-    }
-
-    const requestedScopes = isExemptOperationalRole(newRole)
-      ? undefined
-      : [...ONBOARDING_READ_ONLY_SCOPES];
-
-    const check = validateRegistrationFields({
-      userId: newUserId,
-      displayName: newDisplayName,
-      role: newRole,
-      storeId: newStoreId,
-      password: newPassword,
-      requestedScopes,
-    });
-    if (!check.ok) {
-      setError(check.error);
-      return;
-    }
-
+    setShownLink(null);
     setCreating(true);
     try {
-      const challengeRes = await fetch('/api/auth/challenge', {
+      const res = await fetch('/api/auth/invitations', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'ReturnsFraudConsole',
-        },
-        body: JSON.stringify({ action: 'register', userId: check.normalizedUserId }),
-      });
-      const challengeData = (await challengeRes.json().catch(() => ({}))) as {
-        ok?: boolean;
-        challenge_token?: string;
-        error?: string;
-      };
-      if (!challengeRes.ok || !challengeData.ok || !challengeData.challenge_token) {
-        setError(challengeData.error ?? 'Failed to obtain backend verification challenge.');
-        return;
-      }
-
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-          'X-Requested-With': 'ReturnsFraudConsole',
-        },
+        headers: authedHeaders(),
         body: JSON.stringify({
-          userId: check.normalizedUserId,
-          displayName: check.cleanDisplayName,
-          role: check.role,
-          storeId: check.cleanStoreId,
-          password: newPassword,
-          requestedScopes,
-          verificationChallenge: challengeData.challenge_token,
+          email: inviteEmail,
+          role: newRole,
+          storeId: newStoreId,
+          displayName: newDisplayName,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        user?: AuthenticatedUser;
+        emailed?: boolean;
+        link?: string | null;
         error?: string;
       };
-      if (!res.ok || !data.ok || !data.user) {
-        setError(data.error ?? 'Unable to create team account.');
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? 'Unable to create the invitation.');
         return;
       }
-      setNewUserId('');
+      setInviteEmail('');
       setNewDisplayName('');
-      setNewPassword('');
-      setShowCreateForm(false);
-      setFeedback(
-        `Created and backend-verified ${ROLE_DEFINITIONS[data.user.role].label} account "${data.user.userId}".`
-      );
+      if (data.emailed) {
+        setFeedback('Invitation emailed. The link works once and expires in 72 hours.');
+      } else {
+        setFeedback('Email sending is not set up, so copy this one-time link and send it yourself.');
+        setShownLink(data.link ?? null);
+      }
       void loadDirectory();
     } catch {
-      setError('Network error creating team account.');
+      setError('Network error creating the invitation.');
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleCancelInvitation = async (id: string) => {
+    if (!authToken) return;
+    const res = await fetch(`/api/auth/invitations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: authedHeaders(),
+    });
+    if (!res.ok) setError('Unable to cancel the invitation.');
+    void loadDirectory();
+  };
+
+  const handleResetPassword = async (u: AuthenticatedUser) => {
+    if (!authToken) return;
+    setError(null);
+    setShownLink(null);
+    const res = await fetch(`/api/auth/users/${encodeURIComponent(u.userId)}/password-reset`, {
+      method: 'POST',
+      headers: authedHeaders(),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      emailed?: boolean;
+      link?: string | null;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      setError(data.error ?? 'Unable to start the password reset.');
+      return;
+    }
+    if (data.emailed) {
+      setFeedback(`Reset link emailed to ${u.userId}. It works once for 30 minutes.`);
+    } else {
+      setFeedback(`No email service is set up. Copy this one-time link (30 minutes) and send it to ${u.userId}.`);
+      setShownLink(data.link ?? null);
     }
   };
 
@@ -1131,76 +1086,6 @@ export function AccessControlView({
         )}
       </section>
 
-      {/* Backend Verification Key Control (Admins Only) */}
-      {canManageUsers && verificationMeta && (
-        <section className="bg-neutral-950 border border-neutral-800 rounded-lg p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <KeyRound size={15} className="text-neutral-300" aria-hidden="true" />
-                <h3 className="font-display text-sm font-semibold text-white">
-                  Merchant Admin Backend Verification
-                </h3>
-              </div>
-              <p className="mt-0.5 text-xs text-neutral-400">
-                Every account creation and sign-in requires a single-use backend challenge and
-                server-side verification. Self-registered accounts remain pending until approved
-                below or verified with the Admin Verification Code.
-              </p>
-            </div>
-            <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono rounded-md border whitespace-nowrap ${
-                verificationMeta.verificationKeyReady
-                  ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30'
-                  : 'text-amber-300 bg-amber-500/10 border-amber-500/30'
-              }`}
-            >
-              <ShieldCheck size={12} aria-hidden="true" />
-              <span>
-                {verificationMeta.configuredViaEnv
-                  ? 'Env Secret Active'
-                  : verificationMeta.claimedFallbackActive
-                    ? 'Admin Key Active'
-                    : 'Manual Admin Approval Only'}
-              </span>
-            </span>
-          </div>
-
-          {!verificationMeta.verificationKeyReady && (
-            <form
-              onSubmit={handleClaimVerificationKey}
-              className="pt-2 border-t border-neutral-800/80 flex flex-wrap items-end gap-3"
-            >
-              <div className="flex-1 min-w-[220px]">
-                <label
-                  htmlFor="claim-admin-verification-key"
-                  className="block text-[11px] font-medium text-neutral-400 mb-1"
-                >
-                  First-Run Admin Verification Code (8+ chars, hashed on server)
-                </label>
-                <input
-                  id="claim-admin-verification-key"
-                  type="password"
-                  required
-                  minLength={PASSWORD_MIN_LEN}
-                  value={claimKeyInput}
-                  onChange={(e) => setClaimKeyInput(e.target.value)}
-                  placeholder="Set one-time onboarding verification code"
-                  className="w-full h-9 px-3 text-xs font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={claimingKey}
-                className="h-9 px-4 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 whitespace-nowrap cursor-pointer transition-colors"
-              >
-                {claimingKey ? 'Saving...' : 'Initialize Verification Code'}
-              </button>
-            </form>
-          )}
-        </section>
-      )}
-
       {/* Merchant Onboarding — Strict Read-Only Scopes Enforcer */}
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3">
@@ -1419,93 +1304,65 @@ export function AccessControlView({
               className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 whitespace-nowrap cursor-pointer transition-colors"
             >
               <UserPlus size={13} aria-hidden="true" />
-              <span>{showCreateForm ? 'Close Form' : 'Add Account'}</span>
+              <span>{showCreateForm ? 'Close Form' : 'Invite Person'}</span>
             </button>
           )}
         </div>
 
+        {shownLink && canManageUsers && (
+          <div className="px-5 py-3 border-b border-neutral-800 bg-black/60 text-xs">
+            <p className="text-neutral-300 mb-1">One-time link (shown once, do not share publicly):</p>
+            <div className="flex items-center gap-2">
+              <input readOnly value={shownLink} onFocus={(e) => e.currentTarget.select()} className="flex-1 h-8 px-2 text-[11px] font-mono bg-black border border-neutral-800 rounded-md text-white" />
+              <button type="button" onClick={() => { void navigator.clipboard?.writeText(shownLink); }} className="h-8 px-3 text-xs font-semibold text-black bg-white rounded-md cursor-pointer">Copy</button>
+              <button type="button" onClick={() => setShownLink(null)} className="h-8 px-3 text-xs text-neutral-300 border border-neutral-800 rounded-md cursor-pointer">Hide</button>
+            </div>
+          </div>
+        )}
+
         {showCreateForm && canManageUsers && (
           <form
-            onSubmit={handleCreateTeamAccount}
+            onSubmit={handleCreateInvitation}
             className="p-5 border-b border-neutral-800 bg-black/60 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
           >
             <div>
-              <label className="block text-[11px] font-medium text-neutral-400 mb-1">
-                User ID
-              </label>
-              <input
-                type="text"
-                required
-                maxLength={USER_ID_MAX_LEN}
-                value={newUserId}
-                onChange={(e) => setNewUserId(e.target.value)}
-                placeholder="merchant-acme"
-                className="w-full h-9 px-2.5 text-xs font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none"
-              />
+              <label className="block text-[11px] font-medium text-neutral-400 mb-1">Email</label>
+              <input type="email" required maxLength={254} value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} placeholder="name@company.com" className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-neutral-400 mb-1">
-                Full Name
-              </label>
-              <input
-                type="text"
-                required
-                maxLength={DISPLAY_NAME_MAX_LEN}
-                value={newDisplayName}
-                onChange={(e) => setNewDisplayName(e.target.value)}
-                placeholder="Alex Rivera"
-                className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none"
-              />
+              <label className="block text-[11px] font-medium text-neutral-400 mb-1">Name (optional)</label>
+              <input type="text" maxLength={DISPLAY_NAME_MAX_LEN} value={newDisplayName} onChange={(e) => setNewDisplayName(e.target.value)} placeholder="Alex Rivera" className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-neutral-400 mb-1">
-                Role
-              </label>
-              <select
-                value={newRole}
-                onChange={(e) => setNewRole(e.target.value as UserRole)}
-                className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none cursor-pointer"
-              >
+              <label className="block text-[11px] font-medium text-neutral-400 mb-1">Role</label>
+              <select value={newRole} onChange={(e) => setNewRole(e.target.value as UserRole)} className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none cursor-pointer">
                 {ALL_USER_ROLES.map((r) => (
-                  <option key={r} value={r}>
-                    {ROLE_DEFINITIONS[r].label}
-                  </option>
+                  <option key={r} value={r}>{ROLE_DEFINITIONS[r].label}</option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-neutral-400 mb-1">
-                Initial Password (8+ chars)
-              </label>
-              <input
-                type="password"
-                required
-                minLength={PASSWORD_MIN_LEN}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Set password"
-                className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none"
-              />
+              <label className="block text-[11px] font-medium text-neutral-400 mb-1">Store ID (optional)</label>
+              <input type="text" maxLength={STORE_ID_MAX_LEN} value={newStoreId} onChange={(e) => setNewStoreId(e.target.value)} className="w-full h-9 px-2 text-xs font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
             </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                maxLength={STORE_ID_MAX_LEN}
-                value={newStoreId}
-                onChange={(e) => setNewStoreId(e.target.value)}
-                placeholder="Store ID"
-                aria-label="Optional Store ID"
-                className="w-24 h-9 px-2 text-xs font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={creating}
-                className="flex-1 h-9 px-3 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-              >
-                {creating ? 'Creating...' : 'Create'}
-              </button>
-            </div>
+            <button type="submit" disabled={creating} className="h-9 px-3 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 whitespace-nowrap cursor-pointer">
+              {creating ? 'Sending...' : mailConfigured ? 'Send invitation' : 'Create invitation link'}
+            </button>
           </form>
+        )}
+
+        {canManageUsers && invitations.some((i) => i.status === 'pending') && (
+          <div className="px-5 py-3 border-b border-neutral-800 text-xs">
+            <p className="text-neutral-400 mb-1.5">Pending invitations</p>
+            <ul className="space-y-1">
+              {invitations.filter((i) => i.status === 'pending').map((i) => (
+                <li key={i.id} className="flex items-center justify-between gap-3">
+                  <span className="text-neutral-200 truncate">{i.email} · {ROLE_DEFINITIONS[i.role].label} · expires {new Date(i.expiresAt).toLocaleString()}</span>
+                  <button type="button" onClick={() => void handleCancelInvitation(i.id)} className="h-7 px-2.5 text-[11px] text-red-300 border border-red-500/40 rounded-md cursor-pointer">Cancel</button>
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
 
         <div className="overflow-x-auto">
@@ -1614,6 +1471,15 @@ export function AccessControlView({
                               </option>
                             ))}
                           </select>
+                          {!isSelf && !isPending && (
+                            <button
+                              type="button"
+                              onClick={() => void handleResetPassword(u)}
+                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
+                            >
+                              Reset password
+                            </button>
+                          )}
                           {!isSelf && (
                             <button
                               type="button"

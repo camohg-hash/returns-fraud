@@ -123,7 +123,7 @@ const checks = [
       for (let i = 0; i < 40; i++) {
         const uid = `qa.guess${crypto.randomBytes(3).toString('hex')}`;
         const ch = (await call('POST', '/api/auth/challenge', { body: { action: 'register', userId: uid } })).json.challenge_token;
-        const r = await call('POST', '/api/auth/register', { body: { userId: uid, displayName: 'Guess', role: 'fraud_analyst', storeId: '', password: TEST_PASSWORD, verificationChallenge: ch, adminVerificationCode: `wrong-guess-${i}` } });
+        const r = await call('POST', '/api/auth/register', { body: { userId: uid, displayName: 'Guess', role: 'fraud_analyst', storeId: '', password: TEST_PASSWORD, verificationChallenge: ch } });
         c[r.status] = (c[r.status] || 0) + 1;
       }
       return { issue: !c['429'], evidence: `40 wrong guesses in a row: ${JSON.stringify(c)}. 403 = "wrong code", 429 = "too many tries". Never blocked.` };

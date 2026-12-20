@@ -21,6 +21,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import { checkNewPassword } from './src/server/passwordPolicy.ts';
+import { isMailConfigured } from './src/server/mailer.ts';
 import { GoogleGenAI } from '@google/genai';
 import {
   ReturnsFraudAgent,
@@ -99,12 +101,20 @@ import {
   authenticateBearerToken,
   authorizePermission,
   checkAuthRateLimit,
-  claimAdminVerificationKey,
+  acceptInvitation,
+  adminCreatePasswordReset,
+  checkPasswordResetToken,
+  completePasswordReset,
+  createInvitation,
+  listAdminAlerts,
+  listInvitations,
+  previewInvitation,
+  requestPasswordReset,
+  revokeInvitation,
   confirmMfaEnrollment,
   createMerchantOnboarding,
   createQrAuthSession,
   extractBearerToken,
-  getAdminVerificationStatus,
   initiateMfaEnrollment,
   isMfaVerifiedActor,
   isPlatformAdminActor,
@@ -1064,6 +1074,25 @@ async function startServer() {
   app.disable('x-powered-by');
   const isProduction = process.env.NODE_ENV === 'production';
 
+  // AUTH-07: in production everything must use https. Plain http requests are sent to the https
+  // address of APP_URL (never to a host taken from the request). Set FORCE_HTTPS=false to turn off,
+  // for example when a load balancer already does the redirect and does not forward the protocol.
+  const appUrl = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
+  if (isProduction && process.env.FORCE_HTTPS !== 'false') {
+    if (!/^https:\/\//i.test(appUrl)) {
+      console.warn('[security] APP_URL must start with https:// in production; http requests are NOT being redirected.');
+    } else {
+      app.set('trust proxy', 1);
+      app.use((req: Request, res: Response, next: NextFunction) => {
+        if (req.secure || req.header('x-forwarded-proto') === 'https') {
+          next();
+          return;
+        }
+        res.redirect(308, `${appUrl}${req.originalUrl}`);
+      });
+    }
+  }
+
   // Browser security headers on every response.
   app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1583,16 +1612,16 @@ async function startServer() {
     res.json({ ok: true, session_id: result.sessionId });
   });
 
-  app.post('/api/auth/register', (req: Request, res: Response) => {
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
     const body = req.body as {
       userId?: unknown;
       displayName?: unknown;
       role?: unknown;
       storeId?: unknown;
       password?: unknown;
+      email?: unknown;
       requestedScopes?: unknown;
       verificationChallenge?: unknown;
-      adminVerificationCode?: unknown;
     };
     const userId = typeof body?.userId === 'string' ? body.userId : '';
     const clientIp = req.ip || 'unknown';
@@ -1609,15 +1638,23 @@ async function startServer() {
     const actorToken = extractBearerToken(req.header('authorization'));
     const actor = authenticateBearerToken(actorToken);
 
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const email = typeof body?.email === 'string' ? body.email : '';
+    const passwordError = await checkNewPassword(password, { userId, email });
+    if (passwordError) {
+      res.status(400).json({ ok: false, error: passwordError, verification_required: false });
+      return;
+    }
+
     const result = registerAccount({
       userId,
       displayName: typeof body?.displayName === 'string' ? body.displayName : '',
       role: body?.role,
       storeId: typeof body?.storeId === 'string' ? body.storeId : '',
-      password: typeof body?.password === 'string' ? body.password : '',
+      password,
+      email,
       requestedScopes: body?.requestedScopes,
       verificationChallenge: body?.verificationChallenge,
-      adminVerificationCode: body?.adminVerificationCode,
       actor,
     });
     if (!result.ok) {
@@ -1639,6 +1676,7 @@ async function startServer() {
       backend_verified: result.user.backendVerified === true,
       mfa_required: result.mfaRequired,
       mfa_verified: false,
+      account_status: result.user.verificationStatus ?? null,
     });
   });
 
@@ -1647,7 +1685,6 @@ async function startServer() {
       userId?: unknown;
       password?: unknown;
       verificationChallenge?: unknown;
-      adminVerificationCode?: unknown;
       mfaCode?: unknown;
     };
     const userId = typeof body?.userId === 'string' ? body.userId : '';
@@ -1666,14 +1703,19 @@ async function startServer() {
       userId,
       password: typeof body?.password === 'string' ? body.password : '',
       verificationChallenge: body?.verificationChallenge,
-      adminVerificationCode: body?.adminVerificationCode,
       mfaCode: body?.mfaCode,
+      clientIp,
     });
     if (!result.ok) {
       res.status(result.status).json({
         ok: false,
         error: result.error,
         verification_required: Boolean(result.verificationRequired),
+        account_status: result.accountStatus ?? null,
+        submitted_at: result.submittedAt ?? null,
+        verification_email: result.verificationEmail ?? null,
+        password_change_required: result.passwordChangeRequired === true,
+        reset_token: result.resetToken ?? null,
       });
       return;
     }
@@ -1686,6 +1728,218 @@ async function startServer() {
       backend_verified: true,
       mfa_required: result.mfaRequired,
       mfa_verified: result.mfaVerified,
+    });
+  });
+
+  // ---- Forgot password / reset (one-time email link) ------------------------------------
+  app.post('/api/auth/password/forgot', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`forgot:${clientIp}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ ok: false, error: `Too many requests. Retry in ${rl.retryAfterSeconds}s.` });
+      return;
+    }
+    const identifier =
+      typeof (req.body as { identifier?: unknown })?.identifier === 'string'
+        ? ((req.body as { identifier: string }).identifier as string).slice(0, 160)
+        : '';
+    if (identifier.trim()) {
+      // Per-identifier limit as well, so one inbox cannot be flooded with reset emails.
+      const perId = checkAuthRateLimit(`forgot_id:${identifier.trim().toLowerCase()}`);
+      if (perId.allowed) await requestPasswordReset(identifier);
+    }
+    // Same answer whether or not the account exists.
+    res.json({
+      ok: true,
+      message: 'If an account with that email or User ID exists, a reset link has been sent.',
+    });
+  });
+
+  app.post('/api/auth/password/reset/check', (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`reset_check:${clientIp}`);
+    if (!rl.allowed) {
+      res.status(429).json({ ok: false, error: 'Too many attempts. Try again shortly.' });
+      return;
+    }
+    const check = checkPasswordResetToken((req.body as { token?: unknown })?.token);
+    res.json(check.ok ? { ok: true, purpose: check.purpose } : { ok: false });
+  });
+
+  app.post('/api/auth/password/reset', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`reset:${clientIp}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ ok: false, error: `Too many attempts. Retry in ${rl.retryAfterSeconds}s.` });
+      return;
+    }
+    const body = req.body as { token?: unknown; password?: unknown };
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const preview = checkPasswordResetToken(body?.token);
+    if (!preview.ok) {
+      res.status(400).json({ ok: false, error: 'This reset link is not valid or has expired.' });
+      return;
+    }
+    const breachError = await checkNewPassword(password, { userId: preview.userId });
+    if (breachError) {
+      res.status(400).json({ ok: false, error: breachError });
+      return;
+    }
+    const result = completePasswordReset({ token: body?.token, newPassword: password });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, message: 'Your password was changed. Sign in with the new password.' });
+  });
+
+  // Administrator starts a reset for someone else.
+  app.post('/api/auth/users/:userId/password-reset', async (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = await adminCreatePasswordReset({ actor, targetUserId: req.params.userId ?? '' });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      emailed: result.emailed,
+      link: result.link,
+      expires_in_minutes: result.expiresInMinutes,
+    });
+  });
+
+  // ---- Invitations (the only way to add staff) --------------------------------------------
+  app.get('/api/auth/invitations', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({ ok: true, invitations: listInvitations(actor), mail_configured: isMailConfigured() });
+  });
+
+  app.post('/api/auth/invitations', async (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as { email?: unknown; role?: unknown; storeId?: unknown; displayName?: unknown };
+    const result = await createInvitation({
+      actor,
+      email: body?.email,
+      role: body?.role,
+      storeId: body?.storeId,
+      displayName: body?.displayName,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      invitation: result.invitation,
+      emailed: result.emailed,
+      link: result.link,
+    });
+  });
+
+  app.delete('/api/auth/invitations/:id', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = revokeInvitation({ actor, invitationId: req.params.id ?? '' });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/invitations/preview', (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`invite_preview:${clientIp}`);
+    if (!rl.allowed) {
+      res.status(429).json({ ok: false, error: 'Too many attempts. Try again shortly.' });
+      return;
+    }
+    const preview = previewInvitation((req.body as { token?: unknown })?.token);
+    res.json(preview.ok ? { ok: true, email: preview.email, role: preview.role, displayName: preview.displayName } : { ok: false });
+  });
+
+  app.post('/api/auth/invitations/accept', async (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const rl = checkAuthRateLimit(`invite_accept:${clientIp}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ ok: false, error: `Too many attempts. Retry in ${rl.retryAfterSeconds}s.` });
+      return;
+    }
+    const body = req.body as {
+      token?: unknown;
+      userId?: unknown;
+      displayName?: unknown;
+      password?: unknown;
+      verificationChallenge?: unknown;
+    };
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const preview = previewInvitation(body?.token);
+    if (preview.ok) {
+      const breachError = await checkNewPassword(password, {
+        userId: typeof body?.userId === 'string' ? body.userId : '',
+        email: preview.email,
+      });
+      if (breachError) {
+        res.status(400).json({ ok: false, error: breachError });
+        return;
+      }
+    }
+    const result = acceptInvitation({
+      token: body?.token,
+      userId: typeof body?.userId === 'string' ? body.userId : '',
+      displayName: typeof body?.displayName === 'string' ? body.displayName : '',
+      password,
+      verificationChallenge: body?.verificationChallenge,
+      clientIp,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      token: result.token,
+      expires_at: result.expiresAt,
+      user: result.user,
+      permissions: ROLE_DEFINITIONS[result.user.role].permissions,
+      backend_verified: true,
+      mfa_required: result.mfaRequired,
+      mfa_verified: false,
+    });
+  });
+
+  // What the administrator should look at: people waiting for approval, and suspicious sign-in activity.
+  app.get('/api/auth/alerts', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const alerts = listAdminAlerts(actor);
+    res.json({
+      ok: true,
+      pending_accounts: alerts.pendingAccounts,
+      security_events: alerts.securityEvents,
+      count: alerts.pendingAccounts.length + alerts.securityEvents.length,
     });
   });
 
@@ -1846,29 +2100,10 @@ async function startServer() {
     }
     res.json({
       ok: true,
-      verification: getAdminVerificationStatus(),
+      mail_configured: isMailConfigured(),
       mfa_enforced: true,
       sandbox_rules: getSandboxRulesSummary(),
     });
-  });
-
-  app.post('/api/auth/verification-key/claim', (req: Request, res: Response) => {
-    const token = extractBearerToken(req.header('authorization'));
-    const actor = authenticateBearerToken(token);
-    if (!actor) {
-      res.status(401).json({ ok: false, error: 'MFA-verified authentication required.' });
-      return;
-    }
-    const body = req.body as { verificationKey?: unknown };
-    const result = claimAdminVerificationKey({
-      actor,
-      verificationKey: typeof body?.verificationKey === 'string' ? body.verificationKey : '',
-    });
-    if (!result.ok) {
-      res.status(result.status).json({ ok: false, error: result.error });
-      return;
-    }
-    res.status(201).json({ ok: true, verification: result.status });
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {

@@ -15,7 +15,9 @@ import {
   DISPLAY_NAME_MAX_LEN,
   ONBOARDING_READ_ONLY_SCOPES,
   PASSWORD_MIN_LEN,
+  USER_ID_HELP,
   USER_ID_MAX_LEN,
+  EMAIL_MAX_LEN,
   validateRegistrationFields,
 } from '../engine/rbac';
 import type { AuthenticatedUser } from '../engine/rbac';
@@ -106,7 +108,7 @@ interface AuthGateViewProps {
   initialVerificationRedirect?: EmailVerificationRedirectState | null;
 }
 
-type AuthMode = 'signin' | 'qr' | 'signup';
+type AuthMode = 'signin' | 'qr' | 'signup' | 'forgot' | 'reset' | 'invite';
 
 interface ActiveQrSession {
   sessionId: string;
@@ -156,8 +158,9 @@ export function AuthGateView({
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [adminVerificationCode, setAdminVerificationCode] = useState('');
-  const [showAdminCodeOnSignIn, setShowAdminCodeOnSignIn] = useState(false);
+  const [email, setEmail] = useState('');
+  const [linkToken, setLinkToken] = useState('');
+  const [inviteInfo, setInviteInfo] = useState<{ email: string; role: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -186,6 +189,51 @@ export function AuthGateView({
       setVerificationRedirect(initialVerificationRedirect);
     }
   }, [initialVerificationRedirect]);
+
+  // One-time links from email: ?reset=<token> or ?invite=<token>. Read once, then removed from the address bar.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const resetToken = params.get('reset');
+    const inviteToken = params.get('invite');
+    if (!resetToken && !inviteToken) return;
+    params.delete('reset');
+    params.delete('invite');
+    const qs = params.toString();
+    window.history.replaceState(null, '', window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash);
+    const post = (url: string, token: string) =>
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole' },
+        body: JSON.stringify({ token }),
+      }).then((r) => r.json().catch(() => ({}))) as Promise<{
+        ok?: boolean;
+        email?: string;
+        role?: string;
+        displayName?: string;
+      }>;
+    if (resetToken) {
+      void post('/api/auth/password/reset/check', resetToken).then((d) => {
+        if (d.ok) {
+          setLinkToken(resetToken);
+          setMode('reset');
+        } else {
+          setError('This reset link is not valid or has expired. Request a new one.');
+        }
+      });
+    } else if (inviteToken) {
+      void post('/api/auth/invitations/preview', inviteToken).then((d) => {
+        if (d.ok) {
+          setLinkToken(inviteToken);
+          setInviteInfo({ email: d.email ?? '', role: d.role ?? '' });
+          if (d.displayName) setDisplayName(d.displayName);
+          setMode('invite');
+        } else {
+          setError('This invitation is not valid or has expired. Ask the administrator for a new one.');
+        }
+      });
+    }
+  }, []);
 
   // QR Code Authentication State
   const [qrSession, setQrSession] = useState<ActiveQrSession | null>(null);
@@ -364,8 +412,83 @@ export function AuthGateView({
     setNotice(null);
     setPassword('');
     setConfirmPassword('');
-    setAdminVerificationCode('');
-    setShowAdminCodeOnSignIn(false);
+    setLinkToken('');
+    setInviteInfo(null);
+  };
+
+  const postJson = async (url: string, body: unknown) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole' },
+      body: JSON.stringify(body),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, any>;
+    return { res, data };
+  };
+
+  const handleSpecialSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setError(null);
+    setNotice(null);
+    setSubmitting(true);
+    try {
+      if (mode === 'forgot') {
+        const { res, data } = await postJson('/api/auth/password/forgot', { identifier: userId.trim() });
+        if (!res.ok) setError(data.error ?? 'Unable to send the reset link.');
+        else setNotice(data.message ?? 'If an account exists, a reset link has been sent.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+      if (mode === 'reset') {
+        const { res, data } = await postJson('/api/auth/password/reset', { token: linkToken, password });
+        if (!res.ok || !data.ok) {
+          setError(data.error ?? 'Unable to change the password.');
+          return;
+        }
+        switchMode('signin');
+        setNotice('Password changed. Sign in with your new password.');
+        return;
+      }
+      // invite
+      const check = validateRegistrationFields({
+        userId,
+        displayName,
+        email: inviteInfo?.email ?? '',
+        role: 'merchant_user',
+        storeId: '',
+        password,
+        requestedScopes: [...ONBOARDING_READ_ONLY_SCOPES],
+      });
+      if (!check.ok) {
+        setError(check.error);
+        return;
+      }
+      const challenge = await requestBackendChallenge('register', check.normalizedUserId);
+      if (!challenge.ok) {
+        setError(challenge.error);
+        return;
+      }
+      const { res, data } = await postJson('/api/auth/invitations/accept', {
+        token: linkToken,
+        userId: check.normalizedUserId,
+        displayName: check.cleanDisplayName,
+        password,
+        verificationChallenge: challenge.challengeToken,
+      });
+      if (!res.ok || !data.ok || !data.user || !data.token) {
+        setError(data.error ?? 'Unable to accept the invitation.');
+        return;
+      }
+      onAuthenticated(data.user as AuthenticatedUser, data.token as string);
+    } catch {
+      setError('Something went wrong. Try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -379,6 +502,7 @@ export function AuthGateView({
       const check = validateRegistrationFields({
         userId,
         displayName,
+        email,
         role: 'merchant_user',
         storeId: '',
         password,
@@ -415,7 +539,7 @@ export function AuthGateView({
             password,
             requestedScopes,
             verificationChallenge: challenge.challengeToken,
-            adminVerificationCode: adminVerificationCode.trim() || undefined,
+            email: check.cleanEmail,
           }),
         });
         const data = (await res.json().catch(() => ({}))) as {
@@ -434,13 +558,12 @@ export function AuthGateView({
         if (data.verification_required || !data.backend_verified || !data.token) {
           setPassword('');
           setConfirmPassword('');
-          setAdminVerificationCode('');
           redirectToVerificationEmail({
             accountIdentifier: check.normalizedUserId,
             displayName: check.cleanDisplayName,
             method: 'signup',
             message:
-              'Your account has been created and requires administrator verification before sign-in.',
+              'Your account was created and is waiting for administrator approval. You can sign in once it is approved.',
           });
           return;
         }
@@ -478,7 +601,6 @@ export function AuthGateView({
           userId: trimmedId,
           password,
           verificationChallenge: challenge.challengeToken,
-          adminVerificationCode: adminVerificationCode.trim() || undefined,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -488,14 +610,30 @@ export function AuthGateView({
         verification_required?: boolean;
         backend_verified?: boolean;
         error?: string;
+        account_status?: string | null;
+        submitted_at?: string | number | null;
+        password_change_required?: boolean;
+        reset_token?: string | null;
       };
       if (!res.ok || !data.ok || !data.user || !data.token || !data.backend_verified) {
+        if (data.password_change_required && data.reset_token) {
+          setLinkToken(data.reset_token);
+          setMode('reset');
+          setPassword('');
+          setConfirmPassword('');
+          setNotice('You need to choose a new password before signing in.');
+          return;
+        }
         if (data.verification_required) {
           setPassword('');
+          const when = data.submitted_at ? new Date(data.submitted_at).toLocaleDateString() : '';
           redirectToVerificationEmail({
             accountIdentifier: trimmedId,
             method: 'signin',
-            message: 'Merchant and user login requires administrator verification.',
+            message:
+              data.account_status === 'rejected'
+                ? 'Your account request was not approved. Contact the administrator if you think this is a mistake.'
+                : `Your account is waiting for administrator approval${when ? ` (requested ${when})` : ''}. You will be able to sign in as soon as it is approved.`,
           });
           return;
         }
@@ -570,7 +708,7 @@ export function AuthGateView({
               <Mail size={16} className="text-pink-500" aria-hidden="true" />
             </div>
             <h1 className="font-display text-sm font-semibold text-white">
-              Account Verification Required
+              Waiting for Approval
             </h1>
             <p className="text-xs text-neutral-400 leading-relaxed">
               {verificationRedirect.message}
@@ -609,7 +747,6 @@ export function AuthGateView({
             onClick={() => {
               setVerificationRedirect(null);
               setMode('signin');
-              setShowAdminCodeOnSignIn(true);
             }}
             className="w-full h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer transition-colors"
           >
@@ -645,6 +782,7 @@ export function AuthGateView({
           </div>
         )}
 
+        {(mode === 'signin' || mode === 'qr' || mode === 'signup') && (
         <div
           className="grid grid-cols-3 gap-1 p-1 bg-black border border-neutral-800 rounded-md"
           role="tablist"
@@ -691,6 +829,7 @@ export function AuthGateView({
             Create
           </button>
         </div>
+        )}
 
         {notice && (
           <p role="status" className="mt-3 text-xs text-emerald-400">
@@ -704,7 +843,56 @@ export function AuthGateView({
           </p>
         )}
 
-        {mode === 'qr' ? (
+        {mode === 'forgot' || mode === 'reset' || mode === 'invite' ? (
+          <form onSubmit={handleSpecialSubmit} className="mt-4 space-y-3">
+            <h1 className="text-sm font-semibold text-white">
+              {mode === 'forgot' ? 'Reset your password' : mode === 'reset' ? 'Choose a new password' : 'Set up your account'}
+            </h1>
+            {mode === 'invite' && inviteInfo && (
+              <p className="text-xs text-neutral-400">
+                You were invited as <span className="text-white">{inviteInfo.role.replace(/_/g, ' ')}</span> ({inviteInfo.email}). Pick a User ID and password.
+              </p>
+            )}
+            {mode === 'forgot' && (
+              <div>
+                <label htmlFor="auth-forgot-id" className="block text-xs font-medium text-neutral-400 mb-1">User ID or email</label>
+                <input id="auth-forgot-id" type="text" required maxLength={EMAIL_MAX_LEN} value={userId} onChange={(e) => setUserId(e.target.value)} className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+              </div>
+            )}
+            {mode === 'invite' && (
+              <>
+                <div>
+                  <label htmlFor="auth-inv-id" className="block text-xs font-medium text-neutral-400 mb-1">User ID</label>
+                  <input id="auth-inv-id" type="text" required maxLength={USER_ID_MAX_LEN} value={userId} onChange={(e) => setUserId(e.target.value)} className="w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+                  <p className="mt-1 text-[11px] text-neutral-500">{USER_ID_HELP}</p>
+                </div>
+                <div>
+                  <label htmlFor="auth-inv-name" className="block text-xs font-medium text-neutral-400 mb-1">Name</label>
+                  <input id="auth-inv-name" type="text" required maxLength={DISPLAY_NAME_MAX_LEN} value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+                </div>
+              </>
+            )}
+            {(mode === 'reset' || mode === 'invite') && (
+              <>
+                <div>
+                  <label htmlFor="auth-new-pw" className="block text-xs font-medium text-neutral-400 mb-1">New password</label>
+                  <input id="auth-new-pw" type={showPassword ? 'text' : 'password'} autoComplete="new-password" required minLength={PASSWORD_MIN_LEN} value={password} onChange={(e) => setPassword(e.target.value)} className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+                  <p className="mt-1 text-[11px] text-neutral-500">At least {PASSWORD_MIN_LEN} characters. Not a common or leaked password.</p>
+                </div>
+                <div>
+                  <label htmlFor="auth-new-pw2" className="block text-xs font-medium text-neutral-400 mb-1">Confirm password</label>
+                  <input id="auth-new-pw2" type={showPassword ? 'text' : 'password'} autoComplete="new-password" required minLength={PASSWORD_MIN_LEN} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+                </div>
+              </>
+            )}
+            <button type="submit" disabled={submitting} className="w-full h-10 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 cursor-pointer">
+              {submitting ? 'Please wait...' : mode === 'forgot' ? 'Email me a reset link' : mode === 'reset' ? 'Change password' : 'Create my account'}
+            </button>
+            <button type="button" onClick={() => switchMode('signin')} className="w-full text-[11px] text-neutral-400 hover:text-white cursor-pointer">
+              Back to sign in
+            </button>
+          </form>
+        ) : mode === 'qr' ? (
           <div className="mt-4 space-y-4">
             <div className="flex flex-col items-center justify-center py-3 px-4 bg-black border border-neutral-800 rounded-md">
               {qrStatus === 'loading' || qrStatus === 'idle' ? (
@@ -807,7 +995,7 @@ export function AuthGateView({
                 htmlFor="auth-user-id"
                 className="block text-xs font-medium text-neutral-400 mb-1"
               >
-                User ID
+                {mode === 'signin' ? 'User ID or email' : 'User ID'}
               </label>
               <input
                 id="auth-user-id"
@@ -820,6 +1008,17 @@ export function AuthGateView({
                 className="w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors"
               />
             </div>
+
+            {mode === 'signup' && (
+              <p className="-mt-1 text-[11px] text-neutral-500">{USER_ID_HELP}</p>
+            )}
+
+            {mode === 'signup' && (
+              <div>
+                <label htmlFor="auth-email" className="block text-xs font-medium text-neutral-400 mb-1">Email</label>
+                <input id="auth-email" type="email" autoComplete="email" required maxLength={EMAIL_MAX_LEN} value={email} onChange={(e) => setEmail(e.target.value)} className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors" />
+              </div>
+            )}
 
             {mode === 'signup' && (
               <div>
@@ -892,26 +1091,10 @@ export function AuthGateView({
               </div>
             )}
 
-            {(mode === 'signup' || showAdminCodeOnSignIn) && (
-              <div>
-                <label
-                  htmlFor="auth-admin-code"
-                  className="block text-xs font-medium text-neutral-400 mb-1"
-                >
-                  Admin Verification Code
-                </label>
-                <input
-                  id="auth-admin-code"
-                  type="password"
-                  autoComplete="off"
-                  placeholder={
-                    mode === 'signup' ? 'Optional for pending review' : 'Enter verification code'
-                  }
-                  value={adminVerificationCode}
-                  onChange={(e) => setAdminVerificationCode(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none transition-colors"
-                />
-              </div>
+            {mode === 'signin' && (
+              <button type="button" onClick={() => switchMode('forgot')} className="text-[11px] text-neutral-400 hover:text-white cursor-pointer">
+                Forgot password?
+              </button>
             )}
 
             <button

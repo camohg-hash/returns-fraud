@@ -205,4 +205,25 @@ export const MIGRATIONS: Migration[] = [
        WHERE data->>'authSource' IN ('firebase_google', 'firebase_password');
     `,
   },
+  {
+    id: '004_invitations_and_password_resets',
+    sql: `
+      -- One-time invitations for new staff. Only a hash of the link token is stored.
+      CREATE TABLE invitations (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      -- One-time password reset links. Only a hash of the link token is stored.
+      CREATE TABLE password_resets (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+    `,
+  },
 ];

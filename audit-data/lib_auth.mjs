@@ -9,9 +9,11 @@ const env = Object.fromEntries(
     .split('\n').filter((l) => l.includes('=') && !l.startsWith('#'))
     .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1).trim()])
 );
-export const ADMIN_CODE = env.MERCHANT_ADMIN_VERIFICATION_KEY;
+// Staff accounts are now created through one-time invitations by the administrator.
+// Set AUDIT_ADMIN_TOKEN to an MFA-verified administrator session token to let register() do that.
+export const ADMIN_TOKEN = process.env.AUDIT_ADMIN_TOKEN || '';
 export const TEST_PASSWORD = env.QA_TEST_PASSWORD;
-if (!TEST_PASSWORD) throw new Error('Set QA_TEST_PASSWORD in .env (any strong test password).');
+if (!TEST_PASSWORD || TEST_PASSWORD.length < 12) throw new Error('Set QA_TEST_PASSWORD in .env (12+ characters, not a common password).');
 export const API_KEY = env.FRAUD_AGENT_API_KEY;
 export const RMS_SECRET = env.RMS_WEBHOOK_SECRET;
 
@@ -56,19 +58,22 @@ async function challenge(action, userId) {
   return r.json.challenge_token;
 }
 
-export async function register(userId, role, { password = TEST_PASSWORD, withCode = true } = {}) {
-  return call('POST', '/api/auth/register', {
-    body: {
-      userId, displayName: `QA ${role}`, role, storeId: '', password,
-      verificationChallenge: await challenge('register', userId),
-      adminVerificationCode: withCode ? ADMIN_CODE : undefined,
-    },
+export async function register(userId, role, { password = TEST_PASSWORD } = {}) {
+  if (!ADMIN_TOKEN) throw new Error('register(): set AUDIT_ADMIN_TOKEN (an MFA-verified admin session token); accounts are created by invitation.');
+  const inv = await call('POST', '/api/auth/invitations', {
+    token: ADMIN_TOKEN,
+    body: { email: `${userId}@example.com`, role, storeId: '', displayName: `QA ${role}` },
+  });
+  const invite = inv.json.link && new URL(inv.json.link).searchParams.get('invite');
+  if (!invite) return inv;
+  return call('POST', '/api/auth/invitations/accept', {
+    body: { token: invite, userId, displayName: `QA ${role}`, password, verificationChallenge: await challenge('register', userId) },
   });
 }
 
-export async function login(userId, password = TEST_PASSWORD, mfaCode, adminVerificationCode) {
+export async function login(userId, password = TEST_PASSWORD, mfaCode) {
   return call('POST', '/api/auth/login', {
-    body: { userId, password, verificationChallenge: await challenge('login', userId), mfaCode, adminVerificationCode },
+    body: { userId, password, verificationChallenge: await challenge('login', userId), mfaCode },
   });
 }
 
