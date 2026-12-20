@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   DEFAULT_RULE_CONDITIONS,
+  RETURN_REASONS,
+  sanitizeReasonAliases,
   RULE_CONDITION_FIELDS,
   resolveConditions,
   validateRuleConditions,
@@ -81,6 +83,27 @@ export function RulesSavePanel({ config, scope, scopeLabel, authToken, canEdit, 
   const cond = resolveConditions(config);
   const problems = validateRuleConditions(cond);
 
+  const [aliasText, setAliasText] = useState('');
+  const [aliasTouched, setAliasTouched] = useState(false);
+  // Show the saved words as text whenever the scope or the saved rules change (unless the user is typing).
+  useEffect(() => {
+    if (aliasTouched) return;
+    setAliasText(Object.entries(config.reasonAliases ?? {}).map(([k, v]) => `${k} = ${v}`).join('\n'));
+  }, [config.reasonAliases, aliasTouched]);
+  useEffect(() => setAliasTouched(false), [scope, saved]);
+  const parseAliases = (text: string) => {
+    const map: Record<string, string> = {};
+    for (const line of text.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      const [k, ...rest] = t.split('=');
+      map[(k ?? '').trim()] = rest.join('=').trim();
+    }
+    return sanitizeReasonAliases(map);
+  };
+  const aliasCheck = parseAliases(aliasText);
+  const allProblems = [...problems, ...aliasCheck.errors];
+
   const setCond = (patch: Partial<RuleConditions>) => onChangeConfig({ ...config, conditions: { ...cond, ...patch } });
 
   const call = async (path: string, method: string, body: unknown, okMsg: string) => {
@@ -128,7 +151,7 @@ export function RulesSavePanel({ config, scope, scopeLabel, authToken, canEdit, 
             />
             <button
               type="button"
-              disabled={!dirty || busy || problems.length > 0}
+              disabled={!dirty || busy || allProblems.length > 0}
               onClick={() => void call('/api/policy', 'PUT', { scope, policy: config, note }, 'Rules saved.')}
               className="px-3 py-1.5 text-xs font-medium rounded-md bg-white text-black disabled:opacity-40 cursor-pointer"
             >
@@ -188,13 +211,46 @@ export function RulesSavePanel({ config, scope, scopeLabel, authToken, canEdit, 
             />
           </label>
         </div>
-        {problems.length > 0 && (
+        {allProblems.length > 0 && (
           <ul className="mt-3 text-xs text-red-400 list-disc pl-5" role="alert">
-            {problems.map((p) => (
+            {allProblems.map((p) => (
               <li key={p}>{p}</li>
             ))}
           </ul>
         )}
+      </div>
+
+      <div className="px-5 py-4 border-b border-neutral-800 grid gap-4 md:grid-cols-2">
+        <label className="block">
+          <span className="block text-xs font-medium text-neutral-200">Always send to review at or above (USD)</span>
+          <span className="block text-[11px] text-neutral-400 mb-1">A return worth this much or more is never approved automatically. Leave empty to switch this off. Ask the client which amount to use.</span>
+          <input
+            type="number"
+            min={1}
+            disabled={!canEdit}
+            value={config.alwaysReviewAbove ?? ''}
+            onChange={(e) => onChangeConfig({ ...config, alwaysReviewAbove: e.target.value === '' ? null : Number(e.target.value) })}
+            className="w-40 bg-neutral-900 border border-neutral-700 rounded-md px-2 py-1 text-xs text-white"
+            placeholder="off"
+          />
+        </label>
+        <label className="block">
+          <span className="block text-xs font-medium text-neutral-200">This shop's own words for a return reason</span>
+          <span className="block text-[11px] text-neutral-400 mb-1">One per line: their word = our reason. Our reasons: {RETURN_REASONS.join(', ')}.</span>
+          <textarea
+            rows={4}
+            disabled={!canEdit}
+            value={aliasText}
+            onChange={(e) => {
+              setAliasTouched(true);
+              setAliasText(e.target.value);
+              const parsed = parseAliases(e.target.value);
+              if (parsed.errors.length === 0) onChangeConfig({ ...config, reasonAliases: parsed.value });
+            }}
+            placeholder={'too small = wrong_size\nnot what i wanted = changed_mind'}
+            className="w-full bg-neutral-900 border border-neutral-700 rounded-md px-2 py-1 text-xs text-white font-mono"
+          />
+        </label>
       </div>
 
       <div className="px-5 py-4">

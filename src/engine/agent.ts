@@ -4,6 +4,7 @@ import {
   DEFECT_REASONS,
   MITIGATION_ACTION_METADATA,
   REASON_CODE_CATALOG,
+  RETURN_REASONS,
   SIGNAL_METADATA,
   SUSPICIOUS_REASONS,
   resolveConditions,
@@ -105,6 +106,7 @@ export function assignDecisionReasonCodes(params: {
   signals: Signal[];
   highValueThreshold: number;
   automatedAbuseDeny?: boolean;
+  amountCeilingHit?: boolean;
 }): {
   reason_code: ReasonCode;
   escalation_code: ReasonCode | null;
@@ -118,6 +120,7 @@ export function assignDecisionReasonCodes(params: {
     signals,
     highValueThreshold,
     automatedAbuseDeny,
+    amountCeilingHit,
   } = params;
   const triggered = new Set(signals.map((s) => s.name));
   const hasAnyGiftCardFraud =
@@ -172,6 +175,8 @@ export function assignDecisionReasonCodes(params: {
       primary = REASON_CODE_CATALOG['REV-102'];
     } else if (triggered.has('return_velocity') || triggered.has('new_account')) {
       primary = REASON_CODE_CATALOG['REV-105'];
+    } else if (amountCeilingHit) {
+      primary = REASON_CODE_CATALOG['REV-106'];
     } else {
       primary = REASON_CODE_CATALOG['REV-101'];
     }
@@ -218,8 +223,10 @@ export function assignDecisionReasonCodes(params: {
       escalation = REASON_CODE_CATALOG['ESC-301'];
     } else if (triggered.has('ftid_carrier_anomaly') || triggered.has('empty_box_return')) {
       escalation = REASON_CODE_CATALOG['ESC-302'];
-    } else if (triggered.has('cross_account_ring') || triggered.has('fraud_history')) {
+    } else if (triggered.has('cross_account_ring')) {
       escalation = REASON_CODE_CATALOG['ESC-303'];
+    } else if (triggered.has('fraud_history')) {
+      escalation = REASON_CODE_CATALOG['ESC-309'];
     } else if (totalValue >= highValueThreshold * 3 || riskScore >= 85) {
       escalation = REASON_CODE_CATALOG['ESC-304'];
     } else {
@@ -340,7 +347,7 @@ export class ReturnsFraudAgent {
     }
 
     // 2. suspicious_reason: wardrobing, empty_box, counterfeit_swap -> 40 pts
-    const normalizedReason = String(reason || '').toLowerCase().trim();
+    const normalizedReason = String(reason || '').toLowerCase().trim().replace(/[\s-]+/g, '_');
     if (SUSPICIOUS_REASONS.has(normalizedReason)) {
       record(
         'suspicious_reason',
@@ -348,12 +355,20 @@ export class ReturnsFraudAgent {
         w.suspiciousReason,
         `Reason "${normalizedReason}" matches known abuse pattern`
       );
+    } else if (!(RETURN_REASONS as readonly string[]).includes(normalizedReason)) {
+      // SCORE-10: a missing or unknown reason is NOT harmless; it counts as a mild risk (a quarter of the full points).
+      record(
+        'suspicious_reason',
+        Math.round(w.suspiciousReason * 0.25),
+        w.suspiciousReason,
+        `Reason "${normalizedReason.slice(0, 40) || 'unspecified'}" is not a recognised reason (mild risk)`
+      );
     } else {
       record(
         'suspicious_reason',
         0,
         w.suspiciousReason,
-        `Reason "${normalizedReason || 'unspecified'}" is standard`
+        `Reason "${normalizedReason}" is standard`
       );
     }
 
@@ -1056,7 +1071,7 @@ export class ReturnsFraudAgent {
         `ML feature risk anomaly: ${mlParts}`
       );
       intakeNotes.push(
-        `ML Risk Model (${mlAssessment.model_version}) flagged ${mlAssessment.risk_band.toUpperCase()} risk (${mlAssessment.ml_risk_score.toFixed(1)}/100) on register ${mlFeatures.register_id} / store ${mlFeatures.store_id}.`
+        `Rule-based estimate (${mlAssessment.model_version}, a fixed formula and not a trained model) flagged ${mlAssessment.risk_band.toUpperCase()} risk (${mlAssessment.ml_risk_score.toFixed(1)}/100) on register ${mlFeatures.register_id} / store ${mlFeatures.store_id}.`
       );
     } else {
       record(
@@ -1843,6 +1858,18 @@ export class ReturnsFraudAgent {
       );
     }
 
+    // SCORE-11: very large returns are never approved automatically (the ceiling is set per shop).
+    const ceiling = this.config.alwaysReviewAbove;
+    let amountCeilingHit = false;
+    if (typeof ceiling === 'number' && ceiling > 0 && totalValue >= ceiling && action === 'approve') {
+      action = 'manual_review';
+      amountCeilingHit = true;
+      forceQcHoldGate = true;
+      intakeNotes.push(
+        `Amount ceiling: return value ${formatCurrency(totalValue)} is at or above ${formatCurrency(ceiling)}, so it goes to manual review instead of automatic approval.`
+      );
+    }
+
     let recommendedRefundGate: RefundReleaseGate = 'release_instant';
     if (
       action === 'deny' ||
@@ -1878,6 +1905,7 @@ export class ReturnsFraudAgent {
       signals,
       highValueThreshold: this.config.highValueThreshold,
       automatedAbuseDeny,
+      amountCeilingHit,
     });
 
     // Route Abuse Alerts to Customer Service & Fraud Operations teams

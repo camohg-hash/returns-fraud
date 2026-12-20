@@ -179,6 +179,8 @@ export function cloneRuleConfig(base: RuleConfig = DEFAULT_RULE_CONFIG): RuleCon
       },
     },
     automatedMitigations: base.automatedMitigations.map((m) => ({ ...m })),
+    alwaysReviewAbove: base.alwaysReviewAbove ?? null,
+    reasonAliases: { ...(base.reasonAliases ?? {}) },
     conditions: base.conditions ? { ...base.conditions, highAbuseCategories: [...base.conditions.highAbuseCategories] } : undefined,
     weights: { ...base.weights },
   };

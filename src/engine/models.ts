@@ -193,6 +193,59 @@ export const RETURN_REASONS: readonly ReturnReason[] = [
   'counterfeit_swap', 'stolen_merchandise', 'forged_receipt', 'gift_card_fraud', 'money_order_fraud',
 ];
 
+/** Lower-case, trim and turn spaces/hyphens into underscores: "Wrong Size" -> "wrong_size". */
+export function normalizeReasonWord(word: unknown): string {
+  return String(word ?? '').toLowerCase().trim().replace(/[\s-]+/g, '_');
+}
+
+function editDistance(a: string, b: string): number {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return dp[a.length][b.length];
+}
+
+/** The standard reason closest to a mistyped word, or null if nothing is close. */
+export function suggestReason(word: unknown): ReturnReason | null {
+  const w = normalizeReasonWord(word);
+  if (!w) return null;
+  let best: ReturnReason | null = null;
+  let bestD = 3;
+  for (const r of RETURN_REASONS) {
+    const d = editDistance(w, r);
+    if (d < bestD) {
+      bestD = d;
+      best = r;
+    }
+  }
+  return best;
+}
+
+/** Checks a shop's own reason words. Returns the cleaned map and any problems. */
+export function sanitizeReasonAliases(raw: unknown): { value: Record<string, string>; errors: string[] } {
+  const value: Record<string, string> = {};
+  const errors: string[] = [];
+  if (raw === undefined || raw === null) return { value, errors };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { value, errors: ['Reason words must be a list of "word = standard reason".'] };
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > 100) errors.push('At most 100 reason words are allowed.');
+  for (const [k, v] of entries.slice(0, 100)) {
+    const key = normalizeReasonWord(k);
+    if (!key || key.length > 60) {
+      errors.push(`Reason word "${String(k).slice(0, 30)}" must be 1 to 60 characters.`);
+    } else if (typeof v !== 'string' || !(RETURN_REASONS as readonly string[]).includes(v)) {
+      errors.push(`"${key}" must map to one of: ${RETURN_REASONS.join(', ')}.`);
+    } else {
+      value[key] = v;
+    }
+  }
+  return { value, errors };
+}
+
 export interface Customer {
   customer_id: string;
   email: string;
@@ -753,6 +806,10 @@ export interface RuleConfig {
   automatedMitigations: AutomatedMitigationRule[];
   /** Conditions behind the signals (RULE-03). Missing in older saved settings; use resolveConditions(). */
   conditions?: RuleConditions;
+  /** SCORE-11: a return worth at least this much (USD) is never approved automatically. null/missing = rule is off. */
+  alwaysReviewAbove?: number | null;
+  /** SCORE-10: this shop's own words for a reason, mapped to a standard reason (for example "too small" -> wrong_size). */
+  reasonAliases?: Record<string, string>;
   weights: {
     // Core 9
     fraudHistoryHigh: number;
@@ -896,9 +953,10 @@ export const DEFAULT_MITIGATION_RULES: AutomatedMitigationRule[] = [
 
 export const DEFAULT_ABUSE_ALERT_ROUTING: AbuseAlertRoutingConfig = {
   customerService: {
-    enabled: true,
+    // SCORE-12: no made-up addresses. A team is switched on only after real addresses are entered.
+    enabled: false,
     channel: 'CS Escalations Queue',
-    recipients: ['cs-escalations@company.com', 'returns-support@company.com'],
+    recipients: [],
     webhookUrl: '',
     minRiskScore: 12,
     signals: [
@@ -921,9 +979,9 @@ export const DEFAULT_ABUSE_ALERT_ROUTING: AbuseAlertRoutingConfig = {
     ],
   },
   fraudOperations: {
-    enabled: true,
+    enabled: false,
     channel: 'Fraud Ops Triage & SIU',
-    recipients: ['fraud-ops@company.com', 'siu-investigations@company.com'],
+    recipients: [],
     webhookUrl: '',
     minRiskScore: 15,
     signals: [
@@ -971,6 +1029,8 @@ export const DEFAULT_RULE_CONFIG: RuleConfig = {
   abuseAlertRouting: DEFAULT_ABUSE_ALERT_ROUTING,
   automatedMitigations: DEFAULT_MITIGATION_RULES,
   conditions: DEFAULT_RULE_CONDITIONS,
+  alwaysReviewAbove: null,
+  reasonAliases: {},
   weights: {
     fraudHistoryHigh: 70,
     fraudHistorySingle: 10,
@@ -1275,7 +1335,7 @@ export const SIGNAL_METADATA: Record<
     label: 'ML Feature Risk Anomaly',
     domain: 'refund_fraud',
     triggerDescription:
-      'ML model (payment_gap, activation_flag, employee/manager overrides, redemption_delay, employee/store risk) scored ≥65% fraud probability',
+      'Rule-based estimate (payment_gap, activation_flag, employee/manager overrides, redemption_delay, employee/store risk) scored ≥65% likelihood. It is a fixed formula, not a trained model',
     defaultPointsLabel: '30',
   },
 };
@@ -1331,6 +1391,12 @@ export const REASON_CODE_CATALOG: Record<string, ReasonCode> = {
     category: 'review',
     label: 'Velocity & Account Risk Review',
     description: 'Elevated 7-day return velocity or new-account high-value return flagged for analyst review.',
+  },
+  'REV-106': {
+    code: 'REV-106',
+    category: 'review',
+    label: 'Amount Ceiling Review',
+    description: 'Return value is at or above the shop\'s "always review above" amount, so it is never approved automatically.',
   },
 
   // DENY (DEN-2xx)
@@ -1420,7 +1486,13 @@ export const REASON_CODE_CATALOG: Record<string, ReasonCode> = {
     code: 'ESC-303',
     category: 'escalate',
     label: 'Organized Fraud Ring Escalation',
-    description: 'Escalate linked multi-account network, cross-store ring, or repeat fraudster to Special Investigations Unit.',
+    description: 'Escalate a linked multi-account network or cross-store ring to Special Investigations Unit. Used only when accounts are linked.',
+  },
+  'ESC-309': {
+    code: 'ESC-309',
+    category: 'escalate',
+    label: 'Repeat Fraud History Escalation',
+    description: 'A single customer with prior fraud flags is escalated to Fraud Operations. No link to other accounts was found.',
   },
   'ESC-304': {
     code: 'ESC-304',
@@ -1468,6 +1540,7 @@ export const REASON_CODES_BY_CATEGORY: Record<ReasonCodeCategory, ReasonCode[]> 
     REASON_CODE_CATALOG['REV-103'],
     REASON_CODE_CATALOG['REV-104'],
     REASON_CODE_CATALOG['REV-105'],
+    REASON_CODE_CATALOG['REV-106'],
   ],
   deny: [
     REASON_CODE_CATALOG['DEN-201'],
@@ -1491,6 +1564,7 @@ export const REASON_CODES_BY_CATEGORY: Record<ReasonCodeCategory, ReasonCode[]> 
     REASON_CODE_CATALOG['ESC-306'],
     REASON_CODE_CATALOG['ESC-307'],
     REASON_CODE_CATALOG['ESC-308'],
+    REASON_CODE_CATALOG['ESC-309'],
   ],
 };
 

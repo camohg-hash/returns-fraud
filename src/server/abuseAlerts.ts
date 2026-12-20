@@ -157,6 +157,11 @@ function sanitizeTeamConfig(
     next.signals = Array.from(new Set(filtered));
   }
 
+  // SCORE-12: a team that is switched on needs somewhere to send alerts to.
+  if (next.enabled && next.recipients.length === 0 && !next.webhookUrl) {
+    return { ok: false, error: `${teamLabel}: add at least one email address or a webhook URL before switching this team on.` };
+  }
+
   return { ok: true, config: next };
 }
 

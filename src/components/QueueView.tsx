@@ -508,8 +508,8 @@ const SIGNAL_CS_TRANSLATIONS: Record<
     if (f.employee_risk_score >= 60) factors.push(`elevated employee risk (${f.employee_risk_score})`);
     if (f.store_risk_score >= 60) factors.push(`elevated store risk (${f.store_risk_score})`);
     return {
-      headline: `Machine learning model flagged ${a.risk_band} fraud risk (${a.ml_risk_score.toFixed(1)}/100)`,
-      explanation: `Our risk model scored this transaction at ${(a.fraud_probability * 100).toFixed(1)}% fraud probability on register ${f.register_id} at store ${f.store_id}${factors.length > 0 ? ` due to ${factors.join(', ')}` : ''}.`,
+      headline: `Rule-based estimate flagged ${a.risk_band} fraud risk (${a.ml_risk_score.toFixed(1)}/100)`,
+      explanation: `This is a formula with fixed weights, not a trained model. It estimated ${(a.fraud_probability * 100).toFixed(1)}% likelihood on register ${f.register_id} at store ${f.store_id}${factors.length > 0 ? ` due to ${factors.join(', ')}` : ''}.`,
     };
   },
   gc_activated_then_voided: (_sig, req) => {
@@ -4059,10 +4059,10 @@ export function QueueView({
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <h3 className="text-xs font-semibold text-white">
-                        Machine Learning Features (12)
+                        Rule-based risk estimate (12 factors)
                       </h3>
                       <p className="text-[11px] font-mono text-neutral-500">
-                        {activeRow.decision.ml_assessment.model_version} · p=
+                        {activeRow.decision.ml_assessment.model_version} · estimate 
                         {(activeRow.decision.ml_assessment.fraud_probability * 100).toFixed(1)}%
                       </p>
                     </div>

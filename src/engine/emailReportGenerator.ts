@@ -185,14 +185,14 @@ export const BUILT_IN_EMAIL_TEMPLATES: EmailReportTemplate[] = [
     builtIn: true,
     createdAt: '2026-11-20T08:00:00Z',
     updatedAt: '2026-11-20T08:00:00Z',
-    recipients: ['fraud-ops@company.com', 'risk-analysts@company.com'],
-    cc: ['loss-prevention@company.com'],
+    recipients: [],
+    cc: [],
     subjectTemplate:
       '[Fraud Ops Daily] {{date}} — {{flag_count}} Flagged Returns ({{critical_count}} Critical · {{value_at_risk}} at Risk)',
     introNote:
       'Automated daily digest summarizing all flagged returns, critical escalations, and highest-risk cases detected by the Returns Fraud Agent.',
     footerNote:
-      'Review and action pending cases in the Returns Fraud Agent Review Queue. Reply to fraud-ops@company.com for threshold adjustments.',
+      'Review and action pending cases in the Returns Fraud Agent Review Queue. Reply to your fraud operations team for threshold adjustments.',
     topRiskLimit: 5,
     minRiskScore: 30,
     flaggedOnly: true,
@@ -219,7 +219,7 @@ export const BUILT_IN_EMAIL_TEMPLATES: EmailReportTemplate[] = [
     builtIn: true,
     createdAt: '2026-11-20T08:00:00Z',
     updatedAt: '2026-11-20T08:00:00Z',
-    recipients: ['vp-risk@company.com', 'finance-loss-prevention@company.com'],
+    recipients: [],
     cc: [],
     subjectTemplate:
       'Executive Returns Risk Brief ({{date}}): {{flag_count}} Flags · {{value_at_risk}} Protected',
@@ -253,8 +253,8 @@ export const BUILT_IN_EMAIL_TEMPLATES: EmailReportTemplate[] = [
     builtIn: true,
     createdAt: '2026-11-20T08:00:00Z',
     updatedAt: '2026-11-20T08:00:00Z',
-    recipients: ['cs-supervisors@company.com', 'returns-desk@company.com'],
-    cc: ['fraud-ops@company.com'],
+    recipients: [],
+    cc: [],
     subjectTemplate:
       'CS Shift Handoff ({{date}}): {{flag_count}} Flagged · {{deny_count}} Denied Returns',
     introNote:
@@ -287,8 +287,8 @@ export const BUILT_IN_EMAIL_TEMPLATES: EmailReportTemplate[] = [
     builtIn: true,
     createdAt: '2026-11-20T08:00:00Z',
     updatedAt: '2026-11-20T08:00:00Z',
-    recipients: ['pos-loss-prevention@company.com', 'fraud-ops@company.com'],
-    cc: ['store-audit@company.com'],
+    recipients: [],
+    cc: [],
     subjectTemplate:
       '[POS & Gift Card Alert] {{date}} — Top Score {{top_risk_score}}/100 · {{flag_count}} Daily Flags',
     introNote:
@@ -896,7 +896,7 @@ export function generateEmailReport(
   const sanitizeHeader = (v: string) => v.replace(/[\r\n]+/g, ' ').trim();
   const emlLines = [
     `From: Returns Fraud Agent <noreply@returnsfraud.local>`,
-    `To: ${sanitizeHeader(template.recipients.join(', ') || 'fraud-ops@company.com')}`,
+    `To: ${sanitizeHeader(template.recipients.join(', ') || 'undisclosed-recipients:;')}`,
     ...(template.cc.length > 0 ? [`Cc: ${sanitizeHeader(template.cc.join(', '))}`] : []),
     `Subject: ${sanitizeHeader(subject)}`,
     `Date: ${new Date(generatedAt).toUTCString()}`,

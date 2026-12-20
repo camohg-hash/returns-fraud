@@ -1155,7 +1155,7 @@ export function EventHubView({
                   <div className="p-3 bg-black border border-neutral-800 rounded-md space-y-2 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono font-semibold text-white">
-                        ML Features ({a.model_version})
+                        Rule-based estimate ({a.model_version})
                       </span>
                       <span
                         className={`font-mono text-[11px] font-semibold tabular-nums ${

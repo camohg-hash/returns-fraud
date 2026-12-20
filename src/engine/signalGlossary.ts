@@ -495,11 +495,11 @@ const SIGNAL_EDUCATION: Record<SignalName, SignalEducationEntry> = {
   ml_feature_anomaly: {
     slug: 'ml-feature-anomaly',
     summary:
-      'The 12-feature ML risk model scored ≥65% fraud probability across payment gap, overrides, redemption delay, and employee/store risk features.',
+      'The 12-factor rule-based estimate (a fixed formula, not a trained model) scored ≥65% likelihood across payment gap, overrides, redemption delay, and employee/store risk features.',
     whyItMatters:
-      'Machine-learning scoring captures subtle multi-feature combinations (e.g., high store risk + rapid redemption + override) even when individual rules look borderline.',
+      'The combined estimate captures multi-factor combinations (e.g., high store risk + rapid redemption + override) even when individual rules look borderline.',
     whatToCheck: [
-      'Inspect the top ML feature contributors in the Decision Inspector to see which telemetry fields drove the score.',
+      'Inspect the top estimate contributors in the Decision Inspector to see which telemetry fields drove the score.',
       'Corroborate the top features against POS, carrier, or warehouse records before overriding.',
     ],
     benignFalsePositives:

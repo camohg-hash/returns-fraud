@@ -288,7 +288,7 @@ export function scoreMachineLearningFeatures(
     .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution));
 
   return {
-    model_version: 'ml-gc-risk-v1.0',
+    model_version: 'rule-based-estimate-v1',
     ml_risk_score: mlRiskScore,
     fraud_probability: Number(probability.toFixed(4)),
     risk_band: riskBand,
