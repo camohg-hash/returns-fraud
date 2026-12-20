@@ -663,7 +663,7 @@ export function RulesAndTestsView({
     const recipients =
       previewRecipients.length > 0
         ? previewRecipients
-        : webhooks[0]?.recipients ?? ['fraud-ops@company.com'];
+        : webhooks[0]?.recipients ?? ['(your alert address)'];
     const payload: Record<string, unknown> = {
       event: 'decision.deny',
       triggered_at: '2026-11-24T14:32:10.000Z',

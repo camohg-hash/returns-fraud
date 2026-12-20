@@ -328,7 +328,7 @@ export function EmailReportsView({
       templateName: report.templateName,
       subject: report.subject,
       recipients:
-        report.recipients.length > 0 ? report.recipients : ['fraud-ops@company.com'],
+        report.recipients,
       dailyFlagCount: report.summary.dailyFlagCount,
       highestRiskCount: report.summary.topRiskReturns.length,
       mode,

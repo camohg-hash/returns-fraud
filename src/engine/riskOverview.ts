@@ -500,6 +500,8 @@ export function buildBaselineRejectionConfig(
       },
     },
     automatedMitigations: DEFAULT_RULE_CONFIG.automatedMitigations.map((rule) => ({ ...rule })),
+    alwaysReviewAbove: null,
+    reasonAliases: {},
     conditions: { ...DEFAULT_RULE_CONDITIONS, highAbuseCategories: [...DEFAULT_RULE_CONDITIONS.highAbuseCategories] },
     weights: { ...DEFAULT_RULE_CONFIG.weights },
   };

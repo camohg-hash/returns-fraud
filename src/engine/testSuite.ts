@@ -177,7 +177,15 @@ function makeRequest(cust: Customer, over: Partial<ReturnRequest> = {}): ReturnR
 }
 
 export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseResult[] {
-  const agent = new ReturnsFraudAgent(config);
+  // The built-in alert teams have no addresses by default (SCORE-12); the tests give them test addresses.
+  const baseRouting = (config?.abuseAlertRouting ?? DEFAULT_RULE_CONFIG.abuseAlertRouting);
+  const agent = new ReturnsFraudAgent({
+    ...config,
+    abuseAlertRouting: {
+      customerService: { ...baseRouting.customerService, enabled: true, recipients: ['cs@test.invalid'] },
+      fraudOperations: { ...baseRouting.fraudOperations, enabled: true, recipients: ['fraud@test.invalid'] },
+    },
+  });
   const results: TestCaseResult[] = [];
 
   const runTest = (
@@ -698,7 +706,14 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
     'abuse_refund',
     'Detected wardrobing + bracketing abuse routes tailored alerts to both Customer Service and Fraud Operations teams.',
     () => {
-      const d = agent.process(
+      const routedAgent = new ReturnsFraudAgent({
+        ...DEFAULT_RULE_CONFIG,
+        abuseAlertRouting: {
+          customerService: { ...DEFAULT_RULE_CONFIG.abuseAlertRouting.customerService, enabled: true, recipients: ['cs@test.invalid'] },
+          fraudOperations: { ...DEFAULT_RULE_CONFIG.abuseAlertRouting.fraudOperations, enabled: true, recipients: ['fraud@test.invalid'] },
+        },
+      });
+      const d = routedAgent.process(
         makeRequest(makeCustomer(), {
           tags_removed: true,
           bracketing_variant_count: 4,
@@ -1708,6 +1723,35 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
         expected: 'Analyst=full, StoreManager=scoped, Support=read-only, validation enforces blueprint rules',
         actual: `analyst=${analystFull}, manager=${managerScoped}, support=${supportReadOnly}, validReg=${validReg.ok}, badPwdRejected=${!badPwd.ok}, badRoleRejected=${!badRole.ok}`,
         signals: ['rbac:store_manager', 'rbac:fraud_analyst', 'rbac:support_agent'],
+      };
+    }
+  );
+
+  // SCORE-10 / SCORE-11 / SCORE-12 / AI-03
+  runTest(
+    'unit-score-10-11-12-rules',
+    'Unknown reason is a mild risk, an amount ceiling forces review, single customers are not called a fraud ring, the estimate is not called machine learning',
+    'unit',
+    'Verifies: "wardrobbing" scores above a normal reason, a $5,000 return with a $2,000 ceiling goes to review (REV-106), a single customer with prior flags gets ESC-309 not ESC-303, and the estimate label is rule-based',
+    () => {
+      const mk = (o: Record<string, unknown>) => makeRequest(makeCustomer(), o as never);
+      const typo = agent.process(mk({ reason: 'wardrobbing' }));
+      const normal = agent.process(mk({ reason: 'changed_mind' }));
+      const spaced = agent.process(mk({ reason: 'Changed Mind' }));
+      const typoMild = typo.risk_score > normal.risk_score && typo.risk_score - normal.risk_score <= 15;
+      const spacedSame = spaced.risk_score === normal.risk_score;
+      const big = makeRequest(makeCustomer(), { items: [{ sku: 'X', name: 'TV', category: 'misc', unit_price: 5000, quantity: 1 }] } as never);
+      const noCeiling = new ReturnsFraudAgent({ ...DEFAULT_RULE_CONFIG, highValueThreshold: 100000 }).process(big);
+      const withCeiling = new ReturnsFraudAgent({ ...DEFAULT_RULE_CONFIG, highValueThreshold: 100000, alwaysReviewAbove: 2000 }).process(big);
+      const ceilingOk = noCeiling.action === 'approve' && withCeiling.action === 'manual_review' && withCeiling.reason_code.code === 'REV-106';
+      const flagged = agent.process(makeRequest(makeCustomer({ prior_fraud_flags: 3 }), {} as never));
+      const noRing = flagged.escalation_code?.code !== 'ESC-303';
+      const labelOk = !/machine learning/i.test(REASON_CODE_CATALOG['ESC-309'].label);
+      return {
+        passed: typoMild && spacedSame && ceilingOk && noRing && labelOk,
+        expected: 'Unknown reason = mild risk; ceiling forces review; single customer not a ring; estimate not called ML',
+        actual: `typo=${typo.risk_score} normal=${normal.risk_score} spaced=${spaced.risk_score}, ceiling ${noCeiling.action}->${withCeiling.action}/${withCeiling.reason_code.code}, esc=${flagged.escalation_code?.code ?? 'none'}`,
+        signals: ['score:reason_ceiling'],
       };
     }
   );

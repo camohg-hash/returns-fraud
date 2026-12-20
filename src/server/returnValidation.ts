@@ -1,4 +1,4 @@
-import { RETURN_REASONS } from '../engine/models.ts';
+import { RETURN_REASONS, suggestReason } from '../engine/models.ts';
 
 // Input checks for return requests sent to the scoring API (SCORE-03 / SCORE-04).
 // A return with unknown, missing or impossible data is refused with a clear list,
@@ -57,6 +57,8 @@ export const REQUIRED_RETURN_FIELDS = ['order_date', 'return_date', 'reason'] as
 
 /** Largest accepted quantity of one line item. */
 export const MAX_ITEM_QUANTITY = 1000;
+/** Largest accepted price of one item (USD). A bigger number is almost always a typing mistake. */
+export const MAX_ITEM_PRICE = 1_000_000;
 /** A date may be at most this far ahead of the server clock (clock skew between systems). */
 const FUTURE_TOLERANCE_MS = 24 * 3600 * 1000;
 const EARLIEST_YEAR = 2000;
@@ -164,7 +166,10 @@ export function validateReturnData(
   // API-15: reason, email, other counts and yes/no flags
   if (raw.reason !== undefined && raw.reason !== null && raw.reason !== '') {
     if (typeof raw.reason !== 'string' || !(RETURN_REASONS as readonly string[]).includes(raw.reason)) {
-      errors.push(`reason "${String(raw.reason).slice(0, 40)}" is not allowed. Use one of: ${RETURN_REASONS.join(', ')}.`);
+      const hint = suggestReason(raw.reason);
+      errors.push(
+        `reason "${String(raw.reason).slice(0, 40)}" is not allowed.${hint ? ` Did you mean "${hint}"?` : ''} Use one of: ${RETURN_REASONS.join(', ')} (or a word your shop has set up under Rules).`
+      );
     }
   }
   if (customer.email !== undefined && customer.email !== null && customer.email !== '') {
@@ -205,6 +210,8 @@ export function validateReturnData(
         errors.push(`items[${i}].unit_price must be a number.`);
       } else if (typeof p === 'number' && p <= 0) {
         errors.push(`items[${i}].unit_price must be greater than 0.`);
+      } else if (typeof p === 'number' && p > MAX_ITEM_PRICE) {
+        errors.push(`items[${i}].unit_price is unrealistically high (the most accepted is ${MAX_ITEM_PRICE}).`);
       }
       if (it.quantity !== undefined) {
         const q = it.quantity;

@@ -1720,10 +1720,10 @@ export function EvaluatorView({
             <div className="pt-4 border-t border-neutral-800/80 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-white">
-                  Machine Learning Features (12-Feature Risk Vector)
+                  Rule-based risk estimate (12 factors)
                 </h3>
                 <span className="font-mono text-[11px] tabular-nums text-neutral-300">
-                  ML Score:{' '}
+                  Estimate:{' '}
                   <span
                     className={
                       decision.ml_assessment.ml_risk_score >= 65
@@ -2516,7 +2516,7 @@ export function EvaluatorView({
               <div className="mt-2 p-3 rounded-md border border-neutral-800 bg-black space-y-1.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-white">
-                    ML Feature Vector ({decision.ml_assessment.model_version})
+                    Rule-based estimate ({decision.ml_assessment.model_version}). Separate from the decision score
                   </span>
                   <span
                     className={`font-mono text-[11px] font-semibold tabular-nums ${

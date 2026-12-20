@@ -57,7 +57,11 @@ import {
   DEFAULT_RULE_CONFIG,
   DEFAULT_RULE_CONDITIONS,
   mergeConditions,
+  RETURN_REASONS,
   resolveConditions,
+  sanitizeReasonAliases,
+  normalizeReasonWord,
+  suggestReason,
   MITIGATION_ACTION_METADATA,
   SIGNAL_METADATA,
   validateReturnNoteInput,
@@ -669,6 +673,42 @@ function resolveReturnShop(req: ApiRequest, item: unknown): ShopResolution {
   return { ok: true, merchantId: shop.merchantId };
 }
 
+type PreparedReturn =
+  | { ok: true; merchantId: string | undefined; config: RuleConfig }
+  | { ok: false; status: number; code: string; message: string };
+
+/**
+ * ONE function every scoring route uses (SCORE-08, SCORE-09, SCORE-10):
+ *  1. finds the shop of the return (see resolveReturnShop),
+ *  2. loads the SAVED rules of that shop (or the platform rules when there is no shop),
+ *  3. refuses rules sent inside the request (only a signed-in operator may try other rules, for testing),
+ *  4. turns the reason into a standard one using the shop's own words.
+ */
+function prepareReturn(req: ApiRequest, item: unknown, bodyConfig: unknown): PreparedReturn {
+  const shop = resolveReturnShop(req, item);
+  if (!shop.ok) return shop;
+  const saved = getMerchantPolicy(shop.merchantId) ?? activePolicy;
+  let config = saved;
+  if (bodyConfig !== undefined && bodyConfig !== null) {
+    if (!req.operatorVerified) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'CONFIG_NOT_ALLOWED',
+        message: 'Scoring rules cannot be sent with a return. Remove "config"; the saved rules of the shop are always used.',
+      };
+    }
+    config = sanitizeRuleConfig(bodyConfig, saved) ?? saved;
+  }
+  if (item && typeof item === 'object' && typeof (item as { reason?: unknown }).reason === 'string') {
+    const word = normalizeReasonWord((item as { reason: string }).reason);
+    const alias = saved.reasonAliases?.[word];
+    if (alias) (item as { reason: string }).reason = alias;
+    else if ((RETURN_REASONS as readonly string[]).includes(word)) (item as { reason: string }).reason = word;
+  }
+  return { ok: true, merchantId: shop.merchantId, config };
+}
+
 function getRequestId(req: ApiRequest): string {
   return req.apiRequestId ?? `req_${crypto.randomBytes(6).toString('hex')}`;
 }
@@ -1020,8 +1060,28 @@ function sanitizeRuleConfig(
     abuseAlertRouting: cloneAbuseAlertRoutingConfig(base.abuseAlertRouting),
     automatedMitigations: base.automatedMitigations.map((r) => ({ ...r })),
     conditions: { ...resolveConditions(base), highAbuseCategories: [...resolveConditions(base).highAbuseCategories] },
+    alwaysReviewAbove: base.alwaysReviewAbove ?? null,
+    reasonAliases: { ...(base.reasonAliases ?? {}) },
     weights: { ...base.weights },
   };
+  if (raw.alwaysReviewAbove !== undefined) {
+    const v = raw.alwaysReviewAbove;
+    if (v === null || v === '') {
+      merged.alwaysReviewAbove = null;
+    } else if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 100_000_000) {
+      merged.alwaysReviewAbove = v;
+    } else if (strict) {
+      throw new PolicyValidationError(['"Always review above" must be an amount greater than 0, or empty to switch it off.']);
+    }
+  }
+  if (raw.reasonAliases !== undefined) {
+    const ra = sanitizeReasonAliases(raw.reasonAliases);
+    if (ra.errors.length) {
+      if (strict) throw new PolicyValidationError(ra.errors);
+    } else {
+      merged.reasonAliases = ra.value;
+    }
+  }
   if (raw.conditions !== undefined) {
     const mc = mergeConditions(raw.conditions, merged.conditions!);
     if (mc.errors.length) {
@@ -4760,9 +4820,7 @@ async function startServer() {
           : defaultEventType;
 
       // API-12/15: the shop must exist and the return data must make sense
-      const eventShop = resolveReturnShop(req, {
-        merchant_id: (normalized as { merchant_id?: unknown }).merchant_id ?? rawPayload.merchant_id ?? body.merchant_id,
-      });
+      const eventShop = prepareReturn(req, normalized, body.config);
       if (!eventShop.ok) {
         sendApiError(req, res, eventShop.status, eventShop.code, eventShop.message);
         return;
@@ -4777,8 +4835,7 @@ async function startServer() {
       // Sanitize untrusted event fields and correlate with recent return events from OTHER systems
       const sanitizedNormalized = sanitizeAndScanReturnRequest(normalized).sanitizedRequest;
       const { enriched, priorCount } = enrichWithCrossSystemHistory(sanitizedNormalized);
-      const eventBasePolicy = getMerchantPolicy(eventShop.merchantId) ?? activePolicy;
-      const effectiveConfig = sanitizeRuleConfig(body.config, eventBasePolicy) ?? eventBasePolicy;
+      const effectiveConfig = eventShop.config;
       const agent = new ReturnsFraudAgent(effectiveConfig);
       const decision = agent.process(enriched);
       const routingAction = resolveRoutingInstruction(
@@ -4861,11 +4918,6 @@ async function startServer() {
         return;
       }
 
-      const globalConfig =
-        !Array.isArray(body) && body && typeof body === 'object'
-          ? sanitizeRuleConfig((body as Record<string, unknown>).config, activePolicy) ?? activePolicy
-          : activePolicy;
-
       const results: ReturnEventEnvelope[] = [];
       const rejected: Array<{ index: number; error: string }> = [];
       const summary = { approve: 0, manual_review: 0, deny: 0 };
@@ -4904,9 +4956,11 @@ async function startServer() {
             ? evObj.event_type.trim().slice(0, 80)
             : defaultEventType;
 
-        const itemShop = resolveReturnShop(req, {
-          merchant_id: (normalized as { merchant_id?: unknown }).merchant_id ?? rawPayload.merchant_id ?? evObj.merchant_id,
-        });
+        const itemShop = prepareReturn(
+          req,
+          normalized,
+          !Array.isArray(body) && body && typeof body === 'object' ? (body as Record<string, unknown>).config : undefined
+        );
         const itemDataErrors = validateReturnData(normalized, { checkUnknown: false }).errors;
         if (!itemShop.ok || itemDataErrors.length > 0) {
           rejected.push({ index: itemIndex, error: !itemShop.ok ? itemShop.message : itemDataErrors[0] });
@@ -4916,12 +4970,7 @@ async function startServer() {
 
         const sanitizedNormalized = sanitizeAndScanReturnRequest(normalized).sanitizedRequest;
         const { enriched, priorCount } = enrichWithCrossSystemHistory(sanitizedNormalized);
-        const itemBasePolicy = getMerchantPolicy(itemShop.merchantId) ?? activePolicy;
-        const itemConfig =
-          !Array.isArray(body) && body && typeof body === 'object'
-            ? sanitizeRuleConfig((body as Record<string, unknown>).config, itemBasePolicy) ?? itemBasePolicy
-            : itemBasePolicy;
-        const agent = new ReturnsFraudAgent(itemConfig);
+        const agent = new ReturnsFraudAgent(itemShop.config);
         const decision = agent.process(enriched);
         const routingAction = resolveRoutingInstruction(decision, undefined);
         const itemLatency = Number((performance.now() - itemStart).toFixed(2));
@@ -5060,6 +5109,8 @@ async function startServer() {
       abuseAlertRouting: cloneAbuseAlertRoutingConfig(DEFAULT_RULE_CONFIG.abuseAlertRouting),
       automatedMitigations: DEFAULT_RULE_CONFIG.automatedMitigations.map((r) => ({ ...r })),
       conditions: { ...DEFAULT_RULE_CONDITIONS, highAbuseCategories: [...DEFAULT_RULE_CONDITIONS.highAbuseCategories] },
+      alwaysReviewAbove: null,
+      reasonAliases: {},
       weights: { ...DEFAULT_RULE_CONFIG.weights },
     };
     syncAbuseAlertRoutingFromPolicy(activePolicy.abuseAlertRouting);
@@ -5115,6 +5166,16 @@ async function startServer() {
         return;
       }
 
+      const prepared = prepareReturn(req, normalizedRequest, body.config);
+      if (!prepared.ok) {
+        sendApiError(req, res, prepared.status, prepared.code, prepared.message);
+        return;
+      }
+      const resolvedMerchantId = prepared.merchantId;
+      if (resolvedMerchantId) {
+        normalizedRequest.merchant_id = resolvedMerchantId;
+      }
+
       const validationErrors = validateCanonicalRequest(normalizedRequest);
       const dataCheck = validateReturnData(normalizedRequest, {
         checkUnknown: !(body.payload && body.mapping),
@@ -5132,16 +5193,6 @@ async function startServer() {
         return;
       }
 
-      const shopCheck = resolveReturnShop(req, normalizedRequest);
-      if (!shopCheck.ok) {
-        sendApiError(req, res, shopCheck.status, shopCheck.code, shopCheck.message);
-        return;
-      }
-      const resolvedMerchantId = shopCheck.merchantId;
-      if (resolvedMerchantId) {
-        normalizedRequest.merchant_id = resolvedMerchantId;
-      }
-
       if (await isRequestIdAlreadyScored(normalizedRequest.request_id, resolvedMerchantId)) {
         sendApiError(
           req,
@@ -5153,8 +5204,7 @@ async function startServer() {
         return;
       }
 
-      const tenantBasePolicy = getMerchantPolicy(resolvedMerchantId) ?? activePolicy;
-      const effectiveConfig = sanitizeRuleConfig(body.config, tenantBasePolicy) ?? tenantBasePolicy;
+      const effectiveConfig = prepared.config;
       normalizedRequest = sanitizeAndScanReturnRequest(normalizedRequest).sanitizedRequest;
       const agent = new ReturnsFraudAgent(effectiveConfig);
       const decision = agent.process(normalizedRequest);
@@ -5336,8 +5386,10 @@ async function startServer() {
       const fromMapping = !Array.isArray(body) && Array.isArray((body as Record<string, unknown>).payloads);
       let shopFailure: { status: number; code: string } | null = null;
       const shopOfItem: Array<string | undefined> = [];
+      const configOfItem: Array<RuleConfig | undefined> = [];
       normalizedList.forEach((item, i) => {
-        const shop = resolveReturnShop(req, item);
+        const shop = prepareReturn(req, item, batchConfigBody);
+        configOfItem.push(shop.ok ? shop.config : undefined);
         if (!shop.ok) {
           shopFailure = shopFailure ?? { status: shop.status, code: shop.code };
           batchErrors.push(`item ${i} (${item?.request_id ?? 'no id'}): ${shop.message}`);
@@ -5389,17 +5441,16 @@ async function startServer() {
       );
       // Each return is scored with the rules of its own shop (and counted for that shop).
       const agentsByShop = new Map<string, ReturnsFraudAgent>();
-      const agentFor = (shopId: string | undefined): ReturnsFraudAgent => {
-        const key = shopId ?? '';
+      const agentFor = (i: number): ReturnsFraudAgent => {
+        const key = shopOfItem[i] ?? '';
         let a = agentsByShop.get(key);
         if (!a) {
-          const base = getMerchantPolicy(shopId) ?? activePolicy;
-          a = new ReturnsFraudAgent(batchConfigBody !== undefined ? sanitizeRuleConfig(batchConfigBody, base) ?? base : base);
+          a = new ReturnsFraudAgent(configOfItem[i] ?? activePolicy);
           agentsByShop.set(key, a);
         }
         return a;
       };
-      const decisions = normalizedList.map((item, i) => agentFor(shopOfItem[i]).process(item));
+      const decisions = normalizedList.map((item, i) => agentFor(i).process(item));
       const summary: Record<DecisionAction, number> = { approve: 0, manual_review: 0, deny: 0 };
       for (const d of decisions) summary[d.action] += 1;
       const latencyMs = Number((performance.now() - start).toFixed(2));
@@ -5600,7 +5651,12 @@ async function startServer() {
         return;
       }
 
-      // API-12/14/15: same input and shop checks as the score route
+      // API-12/14/15 + SCORE-08/09: same shop, rules and input checks as the score route
+      const hookPrepared = prepareReturn(req, normalizedRequest, body.config);
+      if (!hookPrepared.ok) {
+        sendApiError(req, res, hookPrepared.status, hookPrepared.code, hookPrepared.message);
+        return;
+      }
       const hookErrors = [
         ...validateCanonicalRequest(normalizedRequest),
         // "source", "config" and "routingPolicy" are webhook settings, not return fields
@@ -5617,14 +5673,9 @@ async function startServer() {
         sendApiError(req, res, 400, 'VALIDATION_ERROR', hookErrors[0], hookErrors);
         return;
       }
-      const hookShop = resolveReturnShop(req, normalizedRequest);
-      if (!hookShop.ok) {
-        sendApiError(req, res, hookShop.status, hookShop.code, hookShop.message);
-        return;
-      }
+      const hookShop = hookPrepared;
       if (hookShop.merchantId) normalizedRequest.merchant_id = hookShop.merchantId;
-      const hookBasePolicy = getMerchantPolicy(hookShop.merchantId) ?? activePolicy;
-      const effectiveConfig = sanitizeRuleConfig(body.config, hookBasePolicy) ?? hookBasePolicy;
+      const effectiveConfig = hookPrepared.config;
       normalizedRequest = sanitizeAndScanReturnRequest(normalizedRequest).sanitizedRequest;
       const agent = new ReturnsFraudAgent(effectiveConfig);
       const decision = agent.process(normalizedRequest);

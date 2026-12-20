@@ -5,6 +5,7 @@ import {
   DEFAULT_RULE_CONFIG,
   mergeConditions,
   resolveConditions,
+  sanitizeReasonAliases,
   RuleConfig,
 } from './models';
 
@@ -41,6 +42,8 @@ export function deepCloneRuleConfig(config: RuleConfig): RuleConfig {
       },
     },
     automatedMitigations: config.automatedMitigations.map((rule) => ({ ...rule })),
+    alwaysReviewAbove: config.alwaysReviewAbove ?? null,
+    reasonAliases: { ...(config.reasonAliases ?? {}) },
     conditions: config.conditions ? { ...config.conditions, highAbuseCategories: [...config.conditions.highAbuseCategories] } : undefined,
     weights: { ...config.weights },
   };
@@ -69,6 +72,13 @@ export function normalizeStoredRuleConfig(raw: unknown): RuleConfig {
     base.serialSwapMinPrice = Math.max(1, obj.serialSwapMinPrice);
   }
 
+  if (typeof obj.alwaysReviewAbove === 'number' && Number.isFinite(obj.alwaysReviewAbove) && obj.alwaysReviewAbove > 0) {
+    base.alwaysReviewAbove = obj.alwaysReviewAbove;
+  }
+  if (obj.reasonAliases) {
+    const ra = sanitizeReasonAliases(obj.reasonAliases);
+    if (ra.errors.length === 0) base.reasonAliases = ra.value;
+  }
   if (obj.conditions) {
     const merged = mergeConditions(obj.conditions, resolveConditions(base));
     if (merged.errors.length === 0) base.conditions = merged.value;
