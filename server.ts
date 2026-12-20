@@ -46,6 +46,8 @@ import type { NextFunction, Request, Response } from 'express';
 import { checkNewPassword } from './src/server/passwordPolicy.ts';
 import { isMailConfigured } from './src/server/mailer.ts';
 import { GoogleGenAI } from '@google/genai';
+import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
+import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from './src/server/transcribe.ts';
 import {
   ReturnsFraudAgent,
   formatCliBatch,
@@ -592,6 +594,9 @@ function emitUnifiedReturnEvent(params: {
   return envelope;
 }
 
+// Google serves these models only on the v1beta API. Change it with GEMINI_API_VERSION if that ever changes.
+const GEMINI_API_VERSION = (process.env.GEMINI_API_VERSION ?? '').trim() || GEMINI_API_VERSION_DEFAULT;
+
 function createGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
@@ -600,7 +605,7 @@ function createGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      apiVersion: 'v1beta', // AUDIT TEST PATCH (AI-04): revert before sharing code
+      apiVersion: GEMINI_API_VERSION,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -2555,55 +2560,39 @@ async function startServer() {
         return;
       }
 
-      try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: validated.mimeType,
-                  data: validated.audioBase64,
-                },
-              },
-              {
-                text: 'Transcribe this fraud analyst investigation note accurately into plain text with standard punctuation. Return only the transcribed words with no preamble or commentary.',
-              },
-            ],
-          },
-        });
-
-        const rawText = sanitizeModelTextOutput(response.text ?? '').slice(0, 1200).trim();
-        if (!rawText) {
+      const result = await transcribeAudio(ai as unknown as GeminiLike, validated, {
+        apiVersion: GEMINI_API_VERSION,
+        secrets: [process.env.GEMINI_API_KEY ?? ''],
+      });
+      if (!result.ok) {
+        if (result.empty) {
           res.status(422).json({
             ok: false,
             error: 'No speech could be transcribed from the recording. Please speak clearly and retry.',
           });
           return;
         }
-
-        const injectionCheck = analyzePromptInjection(rawText);
-        const safeTranscript = injectionCheck.cleanedText.trim();
-        res.json({
-          ok: true,
-          transcript: safeTranscript,
-          model: 'gemini-3.5-transcribe',
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Transcription failed.';
-        const status = /403|PERMISSION_DENIED/i.test(msg)
-          ? 403
-          : /429|RESOURCE_EXHAUSTED/i.test(msg)
-            ? 429
-            : 502;
-        res.status(status).json({
+        res.status(result.failure.httpStatus).json({
           ok: false,
-          error:
-            status === 429
-              ? 'Transcription quota exceeded. Please try again shortly or use Live dictation.'
-              : 'Unable to transcribe audio recording. Please try again or use Live dictation.',
+          error: result.failure.userMessage,
+          error_code: result.failure.kind,
         });
+        return;
       }
+      const rawText = sanitizeModelTextOutput(result.text).slice(0, 1200).trim();
+      if (!rawText) {
+        res.status(422).json({
+          ok: false,
+          error: 'No speech could be transcribed from the recording. Please speak clearly and retry.',
+        });
+        return;
+      }
+      const injectionCheck = analyzePromptInjection(rawText);
+      res.json({
+        ok: true,
+        transcript: injectionCheck.cleanedText.trim(),
+        model: TRANSCRIBE_MODEL,
+      });
     }
   );
 
@@ -5730,13 +5719,14 @@ async function startServer() {
         imageSize,
       });
     } catch (err: unknown) {
-      const safeMessage = sanitizeUpstreamErrorMessage(err, 'Image generation failed.');
-      const status =
-        typeof (err as { status?: unknown })?.status === 'number'
-          ? (err as { status: number }).status
-          : 500;
-      const safeStatus = status >= 400 && status < 600 ? status : 500;
-      res.status(safeStatus).json({ error: safeMessage });
+      const failure = describeGeminiError(err, {
+        feature: 'image generation',
+        model: 'gemini-nano-banana-2.1',
+        apiVersion: GEMINI_API_VERSION,
+        secrets: [process.env.GEMINI_API_KEY ?? ''],
+      });
+      console.error(failure.logLine);
+      res.status(failure.httpStatus).json({ error: failure.userMessage, error_code: failure.kind });
     }
   });
 

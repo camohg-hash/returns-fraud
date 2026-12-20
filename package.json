@@ -13,7 +13,8 @@
     "backup": "bash scripts/backup.sh",
     "restore": "bash scripts/restore.sh",
     "restore:test": "bash scripts/restore-test.sh",
-    "test:openapi": "tsx scripts/test-openapi.ts"
+    "test:openapi": "tsx scripts/test-openapi.ts",
+    "test:ai": "tsx scripts/test-transcribe.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
