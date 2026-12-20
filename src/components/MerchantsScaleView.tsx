@@ -397,6 +397,59 @@ export function MerchantsScaleView({
     }
   };
 
+  // FUNC-01: edit a shop's name and domain (its ID and keys stay), and delete test shops.
+  const shopHeaders = (): Record<string, string> => ({
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${authToken ?? ''}`,
+    'X-Requested-With': 'ReturnsFraudConsole',
+  });
+
+  const handleEditShopDetails = async (tenant: MerchantTenant) => {
+    if (!canManageTenants || !authToken) return;
+    const name = window.prompt('Shop name (the shop ID and API keys do not change):', tenant.name);
+    if (name === null) return;
+    const domain = window.prompt('Shop domain:', tenant.domain);
+    if (domain === null) return;
+    setErrorBanner(null);
+    setStatusBanner(null);
+    const res = await fetch(`/api/tenants/${encodeURIComponent(tenant.merchantId)}/details`, {
+      method: 'PATCH',
+      headers: shopHeaders(),
+      body: JSON.stringify({ name, domain }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; tenant?: MerchantTenant; fleet?: FleetScaleSummary; error?: string };
+    if (!res.ok || !data.ok || !data.tenant) {
+      setErrorBanner(data.error ?? 'Unable to save the shop details.');
+      return;
+    }
+    const nextTenants = tenants.map((t) => (t.merchantId === tenant.merchantId ? data.tenant! : t));
+    onTenantsUpdated(nextTenants, data.fleet ?? computeFleetSummary(nextTenants));
+    setStatusBanner(`Saved details for ${data.tenant.name}. The change is recorded in the audit trail.`);
+  };
+
+  const handleDeleteShop = async (tenant: MerchantTenant) => {
+    if (!canManageTenants || !authToken) return;
+    const typed = window.prompt(
+      `Delete test shop "${tenant.name}"? This cannot be undone. Only deactivated shops with no scored returns can be deleted.\n\nType the shop ID (${tenant.merchantId}) to confirm:`
+    );
+    if (typed === null) return;
+    setErrorBanner(null);
+    setStatusBanner(null);
+    const res = await fetch(`/api/tenants/${encodeURIComponent(tenant.merchantId)}`, {
+      method: 'DELETE',
+      headers: shopHeaders(),
+      body: JSON.stringify({ confirm: typed.trim() }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; fleet?: FleetScaleSummary; error?: string };
+    if (!res.ok || !data.ok) {
+      setErrorBanner(data.error ?? 'Unable to delete the shop.');
+      return;
+    }
+    const nextTenants = tenants.filter((t) => t.merchantId !== tenant.merchantId);
+    onTenantsUpdated(nextTenants, data.fleet ?? computeFleetSummary(nextTenants));
+    setStatusBanner(`Deleted test shop ${tenant.name}.`);
+  };
+
   const handlePatchTenant = async (
     merchantId: string,
     patch: {
@@ -1320,15 +1373,34 @@ export function MerchantsScaleView({
                     {selectedTenant.status === 'active' ? (
                       <>
                         <PauseCircle size={13} aria-hidden="true" />
-                        <span>Suspend</span>
+                        <span>Deactivate</span>
                       </>
                     ) : (
                       <>
                         <PlayCircle size={13} aria-hidden="true" />
-                        <span>Activate</span>
+                        <span>Reactivate</span>
                       </>
                     )}
                   </button>
+                  {canManageTenants && authToken && (
+                    <button
+                      type="button"
+                      onClick={() => void handleEditShopDetails(selectedTenant)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-neutral-800 bg-black text-neutral-200 hover:border-neutral-600 cursor-pointer"
+                    >
+                      Edit details
+                    </button>
+                  )}
+                  {canManageTenants && authToken && selectedTenant.status === 'suspended' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteShop(selectedTenant)}
+                      title="Test shops only"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-red-500/40 bg-red-950/40 text-red-300 hover:bg-red-950/70 cursor-pointer"
+                    >
+                      Delete test shop
+                    </button>
+                  )}
                 </div>
               )}
             </div>

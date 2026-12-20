@@ -503,6 +503,52 @@ export function provisionMerchantTenant(input: {
   };
 }
 
+/** FUNC-01: change a shop's name or domain. The shop ID and its keys stay the same. */
+export function editMerchantDetails(
+  merchantId: string,
+  patch: { name?: unknown; domain?: unknown }
+): { ok: true; tenant: MerchantTenant; changes: string[] } | { ok: false; status: number; error: string } {
+  const cleanId = merchantId.trim().toLowerCase();
+  const tenant = tenantsById.get(cleanId);
+  if (!tenant) return { ok: false, status: 404, error: `Shop "${cleanId}" not found.` };
+  const changes: string[] = [];
+  let nextName = tenant.name;
+  let nextDomain = tenant.domain;
+  if (patch.name !== undefined) {
+    nextName = typeof patch.name === 'string' ? patch.name.trim() : '';
+    if (nextName.length < MERCHANT_NAME_MIN_LEN || nextName.length > MERCHANT_NAME_MAX_LEN) {
+      return { ok: false, status: 400, error: `Shop name must be between ${MERCHANT_NAME_MIN_LEN} and ${MERCHANT_NAME_MAX_LEN} characters.` };
+    }
+  }
+  if (patch.domain !== undefined) {
+    const check = normalizeStoreDomain(patch.domain);
+    if (!check.ok) return { ok: false, status: 400, error: check.error };
+    nextDomain = check.domain;
+  }
+  for (const other of tenantsById.values()) {
+    if (other.merchantId === tenant.merchantId) continue;
+    if (other.domain === nextDomain) return { ok: false, status: 409, error: `A shop for the domain "${nextDomain}" already exists.` };
+    if (other.name.trim().toLowerCase() === nextName.toLowerCase()) {
+      return { ok: false, status: 409, error: `A shop named "${other.name}" already exists.` };
+    }
+  }
+  if (nextName !== tenant.name) changes.push(`name "${tenant.name}" -> "${nextName}"`);
+  if (nextDomain !== tenant.domain) changes.push(`domain "${tenant.domain}" -> "${nextDomain}"`);
+  tenant.name = nextName;
+  tenant.domain = nextDomain;
+  if (changes.length > 0) tenant.updatedAt = new Date().toISOString();
+  return { ok: true, tenant: toPublicTenant(tenant), changes };
+}
+
+/** FUNC-01: delete a test shop. The caller has already checked it has no saved decisions or linked people. */
+export function deleteMerchantTenant(merchantId: string): { ok: true; name: string } | { ok: false; status: number; error: string } {
+  const cleanId = merchantId.trim().toLowerCase();
+  const tenant = tenantsById.get(cleanId);
+  if (!tenant) return { ok: false, status: 404, error: `Shop "${cleanId}" not found.` };
+  tenantsById.delete(cleanId);
+  return { ok: true, name: tenant.name };
+}
+
 export function updateMerchantTenant(
   merchantId: string,
   patch: {

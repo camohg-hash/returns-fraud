@@ -1,4 +1,7 @@
 import 'dotenv/config';
+import { resolveRoutingInstruction, isCanonicalReturnRequest, validateCanonicalRequest } from './src/server/routingChecks.ts';
+import { registerRecordRoutes } from './src/server/recordRoutes.ts';
+import { log, recordRequestMetric, getMetrics, setAlertSender, sendAlert } from './src/server/logger.ts';
 import type { AuthenticatedUser, RbacPermission } from './src/engine/rbac.ts';
 import { assertEncryptionConfigured } from './src/server/dataCrypto.ts';
 import {
@@ -44,7 +47,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { checkNewPassword } from './src/server/passwordPolicy.ts';
-import { isMailConfigured } from './src/server/mailer.ts';
+import { isMailConfigured, sendEmail } from './src/server/mailer.ts';
 import { GoogleGenAI } from '@google/genai';
 import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
 import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from './src/server/transcribe.ts';
@@ -911,110 +914,6 @@ function storeIdempotentResponse(
   });
 }
 
-function resolveSafeRoutingString(candidate: unknown, fallback: string): string {
-  if (typeof candidate !== 'string') return fallback;
-  const cleaned = sanitizeSingleLineText(candidate, 180);
-  if (!cleaned) return fallback;
-  if (analyzePromptInjection(cleaned).blocked) {
-    return fallback;
-  }
-  return cleaned;
-}
-
-function resolveRoutingInstruction(
-  decision: Decision,
-  policy: Partial<RmsRoutingPolicy> | undefined
-): string {
-  const merged: RmsRoutingPolicy = {
-    approveAction: resolveSafeRoutingString(policy?.approveAction, DEFAULT_ROUTING_POLICY.approveAction),
-    manualReviewAction: resolveSafeRoutingString(
-      policy?.manualReviewAction,
-      DEFAULT_ROUTING_POLICY.manualReviewAction
-    ),
-    denyAction: resolveSafeRoutingString(policy?.denyAction, DEFAULT_ROUTING_POLICY.denyAction),
-    timeoutFallback:
-      policy?.timeoutFallback === 'approve' ||
-      policy?.timeoutFallback === 'manual_review' ||
-      policy?.timeoutFallback === 'deny'
-        ? policy.timeoutFallback
-        : DEFAULT_ROUTING_POLICY.timeoutFallback,
-    enforceSerialGate:
-      typeof policy?.enforceSerialGate === 'boolean'
-        ? policy.enforceSerialGate
-        : DEFAULT_ROUTING_POLICY.enforceSerialGate,
-  };
-  let base =
-    decision.action === 'approve'
-      ? merged.approveAction
-      : decision.action === 'manual_review'
-        ? merged.manualReviewAction
-        : merged.denyAction;
-
-  const hasSerialRisk = decision.signals.some((s) => s.name === 'serial_swap_risk');
-  if (merged.enforceSerialGate && hasSerialRisk) {
-    base += ' [Intake Gate: Verify hardware serial number before releasing refund]';
-  }
-  if (decision.recommended_refund_gate === 'block_and_escalate') {
-    base += ' [Refund Gate: Block payout & escalate]';
-  } else if (decision.recommended_refund_gate === 'hold_until_warehouse_qc') {
-    base += ' [Refund Gate: Hold payout until warehouse QC]';
-  }
-  if (Array.isArray(decision.automated_mitigations) && decision.automated_mitigations.length > 0) {
-    const tags = decision.automated_mitigations.map((m) => {
-      if (m.action_type === 'restocking_delay' && m.restocking_delay_days) {
-        return `Restocking Delay (${m.restocking_delay_days}d)`;
-      }
-      if (m.action_type === 'partial_refund' && m.partial_refund_pct) {
-        return `Partial Refund (${m.partial_refund_pct}%)`;
-      }
-      return m.action_label;
-    });
-    base += ` [Auto-Mitigation: ${tags.join('; ')}]`;
-  }
-  if (Array.isArray(decision.abuse_alert_routes) && decision.abuse_alert_routes.length > 0) {
-    base += ` [Team Alerts: ${decision.abuse_alert_routes.map((r) => r.team_label).join(' & ')}]`;
-  }
-  return base;
-}
-
-function isCanonicalReturnRequest(obj: unknown): obj is ReturnRequest {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
-  const candidate = obj as Record<string, unknown>;
-  return (
-    typeof candidate.request_id === 'string' &&
-    candidate.request_id.trim().length > 0 &&
-    candidate.customer !== null &&
-    typeof candidate.customer === 'object' &&
-    !Array.isArray(candidate.customer) &&
-    Array.isArray(candidate.items) &&
-    candidate.items.length > 0
-  );
-}
-
-function validateCanonicalRequest(reqObj: ReturnRequest): string[] {
-  const errors: string[] = [];
-  if (!reqObj.request_id || reqObj.request_id.length > 120) {
-    errors.push('request_id must be a non-empty string up to 120 characters.');
-  }
-  if (!reqObj.customer?.customer_id || typeof reqObj.customer.customer_id !== 'string') {
-    errors.push('customer.customer_id is required.');
-  }
-  if (!Array.isArray(reqObj.items) || reqObj.items.length === 0) {
-    errors.push('items must contain at least one item.');
-  } else if (reqObj.items.length > 100) {
-    errors.push('items cannot exceed 100 line items per return request.');
-  } else {
-    reqObj.items.forEach((item, idx) => {
-      if (!item || typeof item !== 'object') {
-        errors.push(`items[${idx}] must be an object.`);
-      } else if (typeof item.unit_price !== 'number' || !Number.isFinite(item.unit_price) || item.unit_price < 0) {
-        errors.push(`items[${idx}].unit_price must be a non-negative number.`);
-      }
-    });
-  }
-  return errors;
-}
-
 const ALLOWED_ABUSE_SIGNALS = new Set([
   'wardrobing_pattern',
   'bracketing_abuse',
@@ -1316,7 +1215,7 @@ async function startServer() {
   const appUrl = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
   if (isProduction && process.env.FORCE_HTTPS !== 'false') {
     if (!/^https:\/\//i.test(appUrl)) {
-      console.warn('[security] APP_URL must start with https:// in production; http requests are NOT being redirected.');
+      log.warn('insecure_app_url', { message: 'APP_URL must start with https:// in production; http requests are NOT being redirected.' });
     } else {
       app.set('trust proxy', 1);
       app.use((req: Request, res: Response, next: NextFunction) => {
@@ -1392,11 +1291,30 @@ async function startServer() {
   applyRetention();
   setInterval(applyRetention, 6 * 60 * 60 * 1000).unref();
   const shutdown = (signal: string) => {
-    console.log(`${signal} received: saving and closing the database.`);
+    log.info('shutdown', { signal });
     closeDatabase().finally(() => process.exit(0));
   };
   process.once('SIGINT', () => shutdown('SIGINT'));
   process.once('SIGTERM', () => shutdown('SIGTERM'));
+
+  // CODE-02: one structured log line and one metric per API call (no bodies, no keys, no query strings).
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const t0 = performance.now();
+    res.on('finish', () => {
+      const ms = Number((performance.now() - t0).toFixed(1));
+      recordRequestMetric(res.statusCode, ms);
+      if (req.path === '/v1/health') return;
+      const level = res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info';
+      log[level]('http_request', {
+        method: req.method,
+        path: `/api${req.path}`.replace(/[A-Za-z0-9_-]{24,}/g, ':id'),
+        status: res.statusCode,
+        ms,
+        request_id: res.getHeader('x-request-id') ?? undefined,
+      });
+    });
+    next();
+  });
 
   // 1. REST API Correlation ID, CORS Allowlist, and Sliding-Window Rate Limiter
   app.use('/api/v1', (req: ApiRequest, res: Response, next: NextFunction) => {
@@ -3127,6 +3045,29 @@ async function startServer() {
   // Tenant provisioning, isolated quotas, per-merchant policies & API key rotation
   // =========================================================================
   app.use('/api/tenants', express.json({ limit: '64kb' }));
+
+  registerRecordRoutes(app, {
+    authenticate: (r) => authenticateBearerToken(extractBearerToken(r.header('authorization'))),
+    authorize: (user, permission) => authorizePermission(user, permission),
+    notes: collaborativeNotes,
+    countDecisionsForShop: async (shopId) => {
+      await flushDatabase();
+      const r = await getPool().query('SELECT count(*)::int AS n FROM decisions WHERE merchant_id = $1', [shopId]);
+      return Number(r.rows[0]?.n ?? 0);
+    },
+  });
+
+  // Administrator-only health numbers (CODE-02).
+  app.get('/api/admin/metrics', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor || !isPlatformAdminActor(actor)) {
+      res.status(actor ? 403 : 401).json({ ok: false, error: 'Only the Platform Administrator can read metrics.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, metrics: getMetrics() });
+  });
+
 
   app.use('/api/tenants', (req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -5933,7 +5874,7 @@ async function startServer() {
         apiVersion: GEMINI_API_VERSION,
         secrets: [process.env.GEMINI_API_KEY ?? ''],
       });
-      console.error(failure.logLine);
+      log.error('ai_image_failed', { detail: failure.logLine });
       res.status(failure.httpStatus).json({ error: failure.userMessage, error_code: failure.kind });
     }
   });
@@ -6136,9 +6077,13 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
     const status =
       typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 500;
     const safeStatus = status >= 400 && status < 600 ? status : 500;
-    if (safeStatus >= 500) console.error('[server] unhandled error:', err);
+    const errorId = `err_${crypto.randomBytes(5).toString('hex')}`;
+    if (safeStatus >= 500) {
+      log.error('unhandled_error', { error_id: errorId, method: _req.method, path: _req.path, error: err });
+    }
     res.status(safeStatus).json({
       ok: false,
+      ...(safeStatus >= 500 ? { error_id: errorId } : {}),
       error:
         safeStatus === 400
           ? 'Malformed request.'
@@ -6150,12 +6095,28 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
     });
   });
 
+  // CODE-02: alerts go to the log, to ALERT_WEBHOOK_URL (if set) and by email to the administrator (if mail is set up).
+  setAlertSender((subject, text) => {
+    if (isMailConfigured() && VERIFICATION_ADMIN_EMAIL) {
+      void sendEmail({ to: VERIFICATION_ADMIN_EMAIL, subject: `[Returns Fraud Agent] ${subject}`, text });
+    }
+  });
+  process.on('unhandledRejection', (reason) => {
+    log.error('unhandled_rejection', { error: reason });
+    sendAlert('unhandled_rejection', reason instanceof Error ? reason.message : String(reason));
+  });
+  process.on('uncaughtException', (err) => {
+    log.error('uncaught_exception', { error: err });
+    sendAlert('uncaught_exception', err.message);
+    setTimeout(() => process.exit(1), 1500); // the process manager restarts it
+  });
+
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Returns Fraud Agent server listening on http://0.0.0.0:${port}`);
+    log.info('server_started', { port, node: process.version });
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  log.error('server_start_failed', { error: err });
   process.exit(1);
 });

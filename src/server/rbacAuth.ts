@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { log, recordFailedSignIn } from './logger.ts';
 import { registerCollection, registerValue } from './db.ts';
 import { getAppBaseUrl, renderEmailHtml, sendEmail } from './mailer.ts';
 import { checkPasswordLocally } from './passwordPolicy.ts';
@@ -715,6 +716,14 @@ export function recordRbacAudit(entry: Omit<RbacAuditRecord, 'eventId' | 'create
     ...entry,
     createdAt: new Date().toISOString(),
   };
+  // CODE-02: every sign-in, admin action and security event is also written to the structured log.
+  log.info('audit', {
+    audit_event: record.action,
+    actor: record.actorUserId,
+    actor_role: record.actorRole,
+    target: record.targetId,
+    summary: record.summary,
+  });
   rbacAuditLog.unshift(record);
   if (rbacAuditLog.length > MAX_RBAC_AUDIT_EVENTS) {
     rbacAuditLog.length = MAX_RBAC_AUDIT_EVENTS;
@@ -1142,12 +1151,15 @@ export function loginAccount(input: {
 
   if (!identifier || password.length < 1 || password.length > PASSWORD_MAX_LEN) {
     recordIpFailure(clientIp, nowMs);
+    recordFailedSignIn(identifier || 'unknown');
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
   }
 
   const account = findAccountByIdentifier(identifier);
   if (!account || account.authSource !== 'server_password' || account.isAdmin || isSuperAdminEmail(account.email)) {
     recordIpFailure(clientIp, nowMs);
+    recordFailedSignIn(identifier);
+    log.warn('sign_in_failed', { user: identifier, reason: 'unknown_account_or_not_password_login' });
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
   }
 
@@ -1164,6 +1176,8 @@ export function loginAccount(input: {
 
   if (!verifyPassword(password, account.passwordSalt, account.passwordHash, account.passwordKdf ?? 1)) {
     recordIpFailure(clientIp, nowMs);
+    recordFailedSignIn(account.userId);
+    log.warn('sign_in_failed', { user: account.userId, reason: 'wrong_password' });
     account.failedLogins = (account.failedLogins ?? 0) + 1;
     if (account.failedLogins >= MAX_FAILED_LOGINS) {
       account.failedLogins = 0;
@@ -2402,6 +2416,113 @@ export function adminSignOutUser(params: {
     summary: `Administrator ${params.actor.userId} signed ${target.userId} out of all sessions`,
   });
   return { ok: true, userId: target.userId };
+}
+
+/** FUNC-01: the administrator edits a person's name, email or shop link. The user ID never changes. */
+export function adminEditAccount(params: {
+  actor: AuthenticatedUser;
+  targetUserId: string;
+  displayName?: unknown;
+  email?: unknown;
+  storeId?: unknown;
+}): { ok: true; user: AuthenticatedUser } | { ok: false; status: number; error: string } {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can edit accounts.' };
+  }
+  const target = accountsByUserId.get(normalizeUserId(params.targetUserId));
+  if (!target) return { ok: false, status: 404, error: 'Account not found.' };
+  const changes: string[] = [];
+  if (params.displayName !== undefined) {
+    const name = typeof params.displayName === 'string' ? params.displayName.trim().replace(/\s+/g, ' ') : '';
+    if (name.length < 2 || name.length > 80) {
+      return { ok: false, status: 400, error: 'Name must be between 2 and 80 characters.' };
+    }
+    if (name !== target.displayName) changes.push(`name "${target.displayName}" -> "${name}"`);
+    target.displayName = name;
+  }
+  if (params.email !== undefined) {
+    const email = normalizeEmail(typeof params.email === 'string' ? params.email : '');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 160) {
+      return { ok: false, status: 400, error: 'Enter a valid email address.' };
+    }
+    if (target.isAdmin || isSuperAdminEmail(target.email)) {
+      return { ok: false, status: 400, error: 'The administrator email is set in the server settings (ADMIN_EMAIL), not here.' };
+    }
+    const owner = findAccountByEmail(email);
+    if (owner && owner.userId !== target.userId) {
+      return { ok: false, status: 409, error: 'Another account already uses that email.' };
+    }
+    if (email !== (target.email ?? '')) changes.push(`email "${target.email ?? ''}" -> "${email}"`);
+    target.email = email;
+  }
+  if (params.storeId !== undefined) {
+    const link = validateShopLink(target.role, params.storeId);
+    if (!link.ok) return { ok: false, status: 400, error: link.error };
+    if (link.storeId !== target.storeId) changes.push(`shop "${target.storeId || 'none'}" -> "${link.storeId || 'none'}"`);
+    target.storeId = link.storeId;
+  }
+  if (changes.length === 0) return { ok: true, user: toPublicUser(target, target.userId === params.actor.userId) };
+  target.updatedAt = new Date().toISOString();
+  recordRbacAudit({
+    actorUid: params.actor.uid,
+    actorUserId: params.actor.userId,
+    actorRole: params.actor.role,
+    action: 'account_edited',
+    targetId: target.userId,
+    summary: `Administrator ${params.actor.userId} edited ${target.userId}: ${changes.join('; ')}`.slice(0, 240),
+  });
+  return { ok: true, user: toPublicUser(target, target.userId === params.actor.userId) };
+}
+
+/**
+ * FUNC-01: delete is for test accounts only. The account must already be deactivated (suspended), must never have
+ * done anything that was logged, and the administrator must type the user ID to confirm. Everyone else is deactivated.
+ */
+export function adminDeleteAccount(params: {
+  actor: AuthenticatedUser;
+  targetUserId: string;
+  confirm: unknown;
+}): { ok: true; userId: string } | { ok: false; status: number; error: string } {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can delete accounts.' };
+  }
+  const target = accountsByUserId.get(normalizeUserId(params.targetUserId));
+  if (!target) return { ok: false, status: 404, error: 'Account not found.' };
+  if (target.userId === params.actor.userId || target.isAdmin || isSuperAdminEmail(target.email)) {
+    return { ok: false, status: 400, error: 'The administrator account cannot be deleted.' };
+  }
+  if (params.confirm !== target.userId) {
+    return { ok: false, status: 400, error: `Type the user ID "${target.userId}" to confirm the deletion.` };
+  }
+  if (target.status !== 'suspended') {
+    return { ok: false, status: 409, error: 'Deactivate the account first. Only deactivated test accounts can be deleted.' };
+  }
+  const setupOnly = new Set(['account_created', 'verification_challenge_issued', 'account_verified', 'account_verification_rejected']);
+  if (rbacAuditLog.some((e) => e.actorUserId === target.userId && !setupOnly.has(e.action))) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'This account has activity in the audit trail, so it cannot be deleted. Keep it deactivated instead.',
+    };
+  }
+  accountsByUserId.delete(target.userId);
+  recordRbacAudit({
+    actorUid: params.actor.uid,
+    actorUserId: params.actor.userId,
+    actorRole: params.actor.role,
+    action: 'account_deleted',
+    targetId: target.userId,
+    summary: `Administrator ${params.actor.userId} deleted test account ${target.userId} (${target.role})`,
+  });
+  return { ok: true, userId: target.userId };
+}
+
+/** How many accounts are linked to this shop (a shop with people linked to it cannot be deleted). */
+export function countAccountsForShop(shopId: string): number {
+  const id = shopId.trim().toLowerCase();
+  let n = 0;
+  for (const a of accountsByUserId.values()) if ((a.storeId || '').trim().toLowerCase() === id) n += 1;
+  return n;
 }
 
 function findLiveResetToken(token: string): PasswordResetRecord | null {

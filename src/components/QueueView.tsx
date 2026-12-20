@@ -245,6 +245,10 @@ interface QueueViewProps {
     content: string;
     category: ReturnNoteCategory;
   }) => Promise<{ ok: true; note: ReturnRequestNote } | { ok: false; error: string }>;
+  /** FUNC-01: the signed-in person can change or delete only notes they wrote. */
+  currentUserUid?: string;
+  onNoteUpdated?: (note: ReturnRequestNote) => void;
+  onNoteDeleted?: (noteId: string) => void;
   shortcutsDisabled?: boolean;
   onShortcutFeedback?: (message: string) => void;
   permissions?: {
@@ -685,6 +689,9 @@ export function QueueView({
   authToken = null,
   notes = [],
   onAddNote,
+  currentUserUid,
+  onNoteUpdated,
+  onNoteDeleted,
   shortcutsDisabled = false,
   onShortcutFeedback,
   permissions = {
@@ -1197,6 +1204,43 @@ export function QueueView({
     setApplyOverrideWithNote(shouldApplyOverride);
     setNoteError(null);
     setNoteComposerOpen(true);
+  };
+
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingNoteText, setEditingNoteText] = useState('');
+  const [noteActionError, setNoteActionError] = useState<string | null>(null);
+  const noteHeaders = (): Record<string, string> => ({
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ReturnsFraudConsole',
+    ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+  });
+
+  const handleSaveNoteEdit = async (note: ReturnRequestNote) => {
+    setNoteActionError(null);
+    const res = await fetch(`/api/notes/${encodeURIComponent(note.noteId)}`, {
+      method: 'PATCH',
+      headers: noteHeaders(),
+      body: JSON.stringify({ content: editingNoteText }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; note?: ReturnRequestNote; error?: string };
+    if (!res.ok || !data.ok || !data.note) {
+      setNoteActionError(data.error ?? 'Could not save the note.');
+      return;
+    }
+    onNoteUpdated?.(data.note);
+    setEditingNoteId(null);
+  };
+
+  const handleDeleteNote = async (note: ReturnRequestNote) => {
+    if (!window.confirm('Delete this note? The deletion is recorded in the audit trail.')) return;
+    setNoteActionError(null);
+    const res = await fetch(`/api/notes/${encodeURIComponent(note.noteId)}`, { method: 'DELETE', headers: noteHeaders() });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok || !data.ok) {
+      setNoteActionError(data.error ?? 'Could not delete the note.');
+      return;
+    }
+    onNoteDeleted?.(note.noteId);
   };
 
   const handleSubmitNote = async () => {
@@ -4042,9 +4086,36 @@ export function QueueView({
                               {formatShortDate(note.createdAt)} · {formatClockTime(note.createdAt)}
                             </span>
                           </div>
-                          <p className="text-neutral-200 leading-relaxed whitespace-pre-wrap break-words">
-                            {note.content}
-                          </p>
+                          {editingNoteId === note.noteId ? (
+                            <div className="space-y-1.5">
+                              <textarea
+                                value={editingNoteText}
+                                onChange={(e) => setEditingNoteText(e.target.value)}
+                                rows={3}
+                                maxLength={600}
+                                aria-label="Edit note"
+                                className="w-full p-2 text-xs bg-neutral-950 border border-neutral-700 rounded-md text-neutral-100 focus:outline-none focus:border-neutral-500"
+                              />
+                              <div className="flex gap-2">
+                                <button type="button" onClick={() => void handleSaveNoteEdit(note)} className="px-2 py-1 text-[11px] font-semibold text-black bg-white rounded-md cursor-pointer">Save</button>
+                                <button type="button" onClick={() => setEditingNoteId(null)} className="px-2 py-1 text-[11px] text-neutral-300 border border-neutral-700 rounded-md cursor-pointer">Cancel</button>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-neutral-200 leading-relaxed whitespace-pre-wrap break-words">
+                              {note.content}
+                              {note.editedAt && <span className="ml-1 text-[10px] text-neutral-500">(edited)</span>}
+                            </p>
+                          )}
+                          {currentUserUid && note.authorUid === currentUserUid && editingNoteId !== note.noteId && (
+                            <div className="flex gap-3 text-[11px]">
+                              <button type="button" onClick={() => { setEditingNoteId(note.noteId); setEditingNoteText(note.content); }} className="text-neutral-400 hover:text-white underline cursor-pointer">Edit</button>
+                              <button type="button" onClick={() => void handleDeleteNote(note)} className="text-red-400 hover:text-red-300 underline cursor-pointer">Delete</button>
+                            </div>
+                          )}
+                          {noteActionError && editingNoteId === note.noteId && (
+                            <p className="text-[11px] text-red-300">{noteActionError}</p>
+                          )}
                         </li>
                       );
                     })}

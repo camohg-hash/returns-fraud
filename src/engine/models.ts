@@ -83,6 +83,8 @@ export interface ReturnRequestNote {
   category: ReturnNoteCategory;
   content: string;
   createdAt: string;
+  /** Set when the author changed the note after posting it. */
+  editedAt?: string;
 }
 
 export const NOTE_CONTENT_MIN_LEN = 2;

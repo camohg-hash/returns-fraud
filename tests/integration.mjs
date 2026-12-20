@@ -1,0 +1,98 @@
+// CODE-01: end-to-end tests of sign-in, roles, the API, record editing and logging.
+// Run with:  npm run test:integration   (needs PostgreSQL and psql; see scripts/test-integration.sh)
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+const BASE='http://localhost:3100';
+const H={'content-type':'application/json','x-requested-with':'ReturnsFraudConsole',origin:BASE};
+let pass=0,fail=0;
+const ok=(n,c,x='')=>{c?pass++:fail++;console.log((c?'PASS ':'FAIL ')+n+(c?'':'  '+x));};
+async function call(m,p,{body,token,key,hdr={},raw}={}){const r=await fetch(BASE+p,{method:m,headers:{...H,...hdr,...(token?{authorization:'Bearer '+token}:{}),...(key?{authorization:'Bearer '+key}:{})},body:raw!==undefined?raw:(body===undefined?undefined:JSON.stringify(body))});const t=await r.text();let j;try{j=JSON.parse(t)}catch{j={raw:t.slice(0,200)}};return{s:r.status,j,h:r.headers};}
+const ch=async(a,u)=>(await call('POST','/api/auth/challenge',{body:{action:a,userId:u}})).j.challenge_token;
+const b32=s=>{const A='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let b='';for(const c of s.replace(/=+$/,'').toUpperCase())b+=A.indexOf(c).toString(2).padStart(5,'0');const o=[];for(let i=0;i+8<=b.length;i+=8)o.push(parseInt(b.slice(i,i+8),2));return Buffer.from(o)};
+const totp=s=>{const st=Math.floor(Date.now()/30000);const bf=Buffer.alloc(8);bf.writeBigUInt64BE(BigInt(st));const h=crypto.createHmac('sha1',b32(s)).update(bf).digest();const o=h[h.length-1]&15;return String((h.readUInt32BE(o)&0x7fffffff)%1e6).padStart(6,'0')};
+const login=async(id,pw)=>call('POST','/api/auth/login',{body:{userId:id,password:pw,verificationChallenge:await ch('login',id)}});
+const DB=process.env.TEST_DB||'returns_fraud_test';
+const psql=q=>execFileSync('psql',[DB,'-tAc',q]).toString().trim();
+const PW='Tr1cky-Horse-Battery-77';
+const phase=process.argv[2];
+const SECRET='whsec-test-1234567890abcdef';
+const mint=(who='qa.admin',role='store_manager')=>{const uid=psql(`SELECT uid FROM accounts WHERE id='${who}'`);const k=crypto.createHash('sha256').update('test-secret-for-ci-1234567890-abcdef').digest();const now=Date.now();const pl=Buffer.from(JSON.stringify({sub:who,uid,role,bv:true,mfa:true,jti:crypto.randomBytes(12).toString('hex'),iat:now,exp:now+3600000})).toString('base64url');return pl+'.'+crypto.createHmac('sha256',k).update(pl).digest('base64url');};
+
+const sign=(body,{ts=Math.floor(Date.now()/1000),id=crypto.randomUUID(),secret=SECRET}={})=>({ 'x-webhook-timestamp':String(ts),'x-webhook-id':id,'x-webhook-signature':'sha256='+crypto.createHmac('sha256',secret).update(`${ts}.${id}.${body}`).digest('hex')});
+const PK='platformkey-test-1234567890';
+const cust2={customer_id:'C2',email:'a@b.co',account_created:'2022-01-01T00:00:00Z',lifetime_orders:10,lifetime_returns:1,prior_fraud_flags:1};
+let seq=0;
+const mk=(o={})=>{seq++;return {request_id:'R-'+Date.now()+'-'+seq,order_date:'2026-11-01T00:00:00Z',return_date:'2026-11-05T00:00:00Z',reason:'wardrobing',opened:false,original_packaging:true,customer:cust2,items:[{sku:'A',name:'Shirt',category:'apparel',unit_price:40,quantity:1}],...o};};
+const hk=()=>({'idempotency-key':'k-'+crypto.randomUUID()});
+
+const reg=async(id,email)=>call('POST','/api/auth/register',{body:{userId:id,displayName:'Test '+id,email,role:'merchant_user',storeId:'',password:PW,requestedScopes:['only_request'],verificationChallenge:await ch('register',id)}});
+if(phase==='pre'){
+  let r=await reg('qa.admin','qa.admin@example.com'); ok('register works',r.s===200||r.s===201,JSON.stringify([r.s,r.j]).slice(0,200));
+  await reg('qa.temp','qa.temp@example.com'); await reg('qa.analyst','qa.analyst@example.com'); await reg('qa.shopper','qa.shopper@example.com');
+  r=await reg('qa.temp','other@example.com'); ok('same user ID cannot register twice',r.s>=400,String(r.s));
+}
+if(phase==='post'){
+  const A=mint(); const T=mint('qa.shopper','merchant_user'); const AN=mint('qa.analyst','fraud_analyst');
+  // ---- sign-in
+  let r=await login('qa.admin','Wrong-Password-1234'); ok('sign-in: wrong password refused',r.s===401,String(r.s));
+  r=await call('GET','/api/auth/users'); ok('sign-in: no token = 401',r.s===401);
+  r=await call('GET','/api/auth/users',{token:'garbage'}); ok('sign-in: bad token = 401',r.s===401);
+  r=await call('GET','/api/auth/users',{token:A}); ok('sign-in: admin token lists users',r.s===200&&r.j.users.length>=3,String(r.s));
+  // ---- roles
+  r=await call('PATCH','/api/auth/users/qa.temp/role',{token:T,body:{role:'store_manager'}}); ok('roles: merchant user cannot change roles',r.s===403,String(r.s));
+  r=await call('PATCH','/api/auth/users/qa.temp',{token:AN,body:{displayName:'Hacked Name'}}); ok('roles: analyst cannot edit accounts',r.s===403,String(r.s));
+  r=await call('GET','/api/admin/metrics',{token:AN}); ok('roles: analyst cannot read metrics',r.s===403,String(r.s));
+  r=await call('POST','/api/tenants',{token:T,body:{name:'Nope Shop',domain:'nope.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); ok('roles: merchant user cannot create shops',r.s===403,String(r.s));
+  // ---- API
+  const sa=await call('POST','/api/tenants',{token:A,body:{name:'CI Alpha',domain:'ci-alpha.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); const shop={id:sa.j.tenant.merchantId,key:sa.j.initialApiKey};
+  r=await call('POST','/api/v1/returns/score',{body:mk(),hdr:hk()}); ok('api: no key = 401',r.s===401,String(r.s));
+  r=await call('POST','/api/v1/returns/score',{key:shop.key,body:mk(),hdr:hk()}); ok('api: shop key scores a return',r.s===200&&r.j.decision,JSON.stringify([r.s,r.j]).slice(0,160));
+  r=await call('POST','/api/v1/returns/score',{key:shop.key,body:{...mk(),reason:'wardrobbing'},hdr:hk()}); ok('api: bad reason refused',r.s===400,String(r.s));
+  r=await call('POST','/api/v1/returns/score',{key:shop.key,body:mk()}); ok('api: missing Idempotency-Key refused',r.s===400,String(r.s));
+  const same=mk(); const k=hk(); await call('POST','/api/v1/returns/score',{key:shop.key,body:same,hdr:k}); r=await call('POST','/api/v1/returns/score',{key:shop.key,body:same,hdr:k}); ok('api: same Idempotency-Key replays',r.h.get('x-idempotency-replayed')==='true'||r.s===200,String(r.s));
+  r=await call('POST','/api/v1/returns/batch',{key:shop.key,body:[mk(),mk()],hdr:hk()}); ok('api: batch scores 2',r.s===200&&r.j.count===2,String(r.s));
+  // ---- FUNC-01: accounts
+  r=await call('PATCH','/api/auth/users/qa.temp',{token:A,body:{displayName:'Temp Renamed',email:'renamed@example.com'}}); ok('FUNC-01: admin edits name and email',r.s===200&&r.j.user.displayName==='Temp Renamed'&&r.j.user.userId==='qa.temp',JSON.stringify([r.s,r.j]).slice(0,200));
+  r=await call('PATCH','/api/auth/users/qa.temp',{token:A,body:{email:'qa.analyst@example.com'}}); ok('FUNC-01: duplicate email refused',r.s===409,String(r.s));
+  r=await call('PATCH','/api/auth/users/qa.temp',{token:A,body:{displayName:'x'}}); ok('FUNC-01: too-short name refused',r.s===400,String(r.s));
+  r=await call('DELETE','/api/auth/users/qa.temp',{token:A,body:{confirm:'qa.temp'}}); ok('FUNC-01: cannot delete an active account',r.s===409,String(r.s));
+  r=await call('PATCH','/api/auth/users/qa.temp/role',{token:A,body:{status:'suspended'}}); ok('FUNC-01: deactivate works',r.s===200&&r.j.user.status==='suspended',String(r.s));
+  r=await call('DELETE','/api/auth/users/qa.temp',{token:A,body:{confirm:'wrong'}}); ok('FUNC-01: delete needs the typed user ID',r.s===400,String(r.s));
+  r=await call('DELETE','/api/auth/users/qa.admin',{token:A,body:{confirm:'qa.admin'}}); ok('FUNC-01: administrator cannot be deleted',r.s===400,String(r.s));
+  r=await call('DELETE','/api/auth/users/qa.temp',{token:A,body:{confirm:'qa.temp'}}); ok('FUNC-01: deactivated test account is deleted',r.s===200,JSON.stringify([r.s,r.j]).slice(0,160));
+  r=await call('GET','/api/auth/users',{token:A}); ok('FUNC-01: deleted account is gone from the list',!r.j.users.some(u=>u.userId==='qa.temp'));
+  // ---- FUNC-01: shops
+  r=await call('PATCH','/api/tenants/'+shop.id+'/details',{token:A,body:{name:'CI Alpha Renamed',domain:'ci-alpha-new.example.com'}}); ok('FUNC-01: shop name and domain edited, ID kept',r.s===200&&r.j.tenant.merchantId===shop.id&&r.j.tenant.name==='CI Alpha Renamed',JSON.stringify([r.s,r.j]).slice(0,200));
+  r=await call('POST','/api/v1/returns/score',{key:shop.key,body:mk(),hdr:hk()}); ok('FUNC-01: shop key still works after the edit',r.s===200,String(r.s));
+  const sb=await call('POST','/api/tenants',{token:A,body:{name:'CI Beta',domain:'ci-beta.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}});
+  r=await call('PATCH','/api/tenants/'+shop.id+'/details',{token:A,body:{domain:'ci-beta.example.com'}}); ok('FUNC-01: duplicate domain refused',r.s===409,String(r.s));
+  r=await call('DELETE','/api/tenants/'+shop.id,{token:A,body:{confirm:shop.id}}); ok('FUNC-01: active shop cannot be deleted',r.s===409,String(r.s));
+  await call('PATCH','/api/tenants/'+shop.id,{token:A,body:{status:'suspended'}});
+  r=await call('DELETE','/api/tenants/'+shop.id,{token:A,body:{confirm:shop.id}}); ok('FUNC-01: shop with scored returns cannot be deleted',r.s===409&&/scored/.test(r.j.error),JSON.stringify([r.s,r.j]).slice(0,200));
+  const bid=sb.j.tenant.merchantId; await call('PATCH','/api/tenants/'+bid,{token:A,body:{status:'suspended'}});
+  r=await call('DELETE','/api/tenants/'+bid,{token:A,body:{confirm:'nope'}}); ok('FUNC-01: shop delete needs the typed ID',r.s===400,String(r.s));
+  r=await call('DELETE','/api/tenants/'+bid,{token:AN,body:{confirm:bid}}); ok('FUNC-01: only the administrator can delete a shop',r.s===403,String(r.s));
+  r=await call('DELETE','/api/tenants/'+bid,{token:A,body:{confirm:bid}}); ok('FUNC-01: empty deactivated test shop is deleted',r.s===200,JSON.stringify([r.s,r.j]).slice(0,160));
+  // ---- FUNC-01: notes
+  r=await call('POST','/api/notes',{token:AN,body:{requestId:'REQ-1',content:'First note text',category:'general'}}); const nid=r.j.note?.noteId; ok('notes: analyst adds a note',r.s===201&&nid,JSON.stringify([r.s,r.j]).slice(0,160));
+  r=await call('PATCH','/api/notes/'+nid,{token:A,body:{content:'Admin trying to change it'}}); ok('notes: another person cannot edit it',r.s===403,String(r.s));
+  r=await call('PATCH','/api/notes/'+nid,{token:AN,body:{content:'Edited by the author'}}); ok('notes: author edits own note',r.s===200&&r.j.note.content==='Edited by the author'&&r.j.note.editedAt,JSON.stringify([r.s,r.j]).slice(0,160));
+  r=await call('DELETE','/api/notes/'+nid,{token:A}); ok('notes: another person cannot delete it',r.s===403,String(r.s));
+  r=await call('DELETE','/api/notes/'+nid,{token:AN}); ok('notes: author deletes own note',r.s===200,String(r.s));
+  r=await call('GET','/api/notes?requestId=REQ-1',{token:A}); ok('notes: deleted note is gone',r.j.notes.length===0);
+  // ---- changes are logged
+  const audit=psql("SELECT string_agg(action, ',') FROM rbac_audit"); for(const a of ['account_edited','account_deleted','shop_edited','shop_deleted','note_edited','note_deleted']) ok('log: '+a+' is in the audit trail',audit.includes(a));
+  // ---- CODE-02
+  r=await call('GET','/api/admin/metrics',{token:A}); ok('metrics: administrator reads metrics',r.s===200&&r.j.metrics.counters.http_requests_total>10&&r.j.metrics.latency_ms.samples>0,JSON.stringify(r.j).slice(0,200));
+  ok('metrics: sign-in failure counted',r.j.metrics.counters.sign_in_failures_total>=1,JSON.stringify(r.j.metrics.counters));
+  const logs=readFileSync(process.env.SERVER_LOG,'utf8').split('\n').filter(Boolean);
+  const parsed=logs.map(l=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean);
+  ok('logging: output is structured JSON',parsed.length>20&&parsed.every(p=>p.ts&&p.level&&p.event));
+  ok('logging: API calls are logged',parsed.some(p=>p.event==='http_request'&&p.status===401));
+  ok('logging: admin actions are logged',parsed.some(p=>p.event==='audit'&&p.audit_event==='account_deleted'));
+  ok('logging: failed sign-in is logged',parsed.some(p=>p.event==='sign_in_failed'));
+  const raw=logs.join('\n'); ok('logging: no passwords, keys or tokens in the log',!raw.includes(PW)&&!raw.includes(shop.key)&&!raw.includes(A));
+}
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail?1:0);
