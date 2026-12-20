@@ -36,11 +36,14 @@ import {
 } from './engine/sampleData';
 import {
   canAccessWorkspaceView,
+  canPerformMutation,
   getAllowedWorkspaceViews,
   hasPermission,
   isAdminOnlyView,
+  isExemptOperationalRole,
   isPlatformAdmin,
   type AuthenticatedUser,
+  type RbacPermission,
   type WorkspaceViewId,
 } from './engine/rbac';
 import {
@@ -84,6 +87,7 @@ import {
 import {
   deleteWorkspaceMany,
   listWorkspace,
+  loadPermissionMatrix,
   putWorkspaceBulk,
   setWorkspaceAuthToken,
 } from './workspaceApi';
@@ -231,7 +235,10 @@ function WorkspaceApp({
 
   const [config, setConfig] = useState<RuleConfig>(() => cloneRuleConfig(DEFAULT_RULE_CONFIG));
   // The queue starts with the built-in demo returns, or empty when VITE_DEMO_DATA=false.
-  const startingReturns = DEMO_DATA_ENABLED ? EXTENDED_SAMPLE_RETURNS : [];
+  const startingReturns =
+    DEMO_DATA_ENABLED && (isPlatformAdmin(authUser) || isExemptOperationalRole(authUser.role))
+      ? EXTENDED_SAMPLE_RETURNS
+      : [];
   const [requests, setRequests] = useState<ReturnRequest[]>(() => [...startingReturns]);
   const [isPromptOnly, setIsPromptOnly] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -245,7 +252,13 @@ function WorkspaceApp({
   const [flagOverrides, setFlagOverrides] = useState<Record<string, boolean>>({});
   const [notes, setNotes] = useState<ReturnRequestNote[]>([]);
 
-  const queueAdmin = isPlatformAdmin(authUser);
+  // Everyone who may see the queue loads it; only people allowed to change it save it back.
+  const queueAdmin = canAccessWorkspaceView(authUser, 'queue');
+  const queueWriter =
+    isPlatformAdmin(authUser) ||
+    (['queue:override_decision', 'queue:flag', 'queue:simulate_incoming', 'evaluator:add_to_queue', 'queue:remove'] as const).some(
+      (perm) => hasPermission(authUser.role, perm)
+    );
   // The review queue (returns added, manual decisions, flags) is saved on the server in PostgreSQL.
   const [queueLoaded, setQueueLoaded] = useState(false);
   const savedQueue = useRef<{
@@ -301,7 +314,7 @@ function WorkspaceApp({
   }, [authToken, queueAdmin]);
 
   useEffect(() => {
-    if (!queueLoaded || !queueAdmin) return;
+    if (!queueLoaded || !queueWriter) return;
     const now = Date.now();
     const present = new Set<string>();
     const returnItems: Array<{ id: string; data: object }> = [];
@@ -339,7 +352,7 @@ function WorkspaceApp({
     void sync('queue_return', 'returns', returnItems, goneReturns);
     void sync('queue_override', 'overrides', overrideItems, goneOverrides);
     void sync('queue_flag', 'flags', flagItems, goneFlags);
-  }, [queueLoaded, queueAdmin, requests, manualOverrides, flagOverrides]);
+  }, [queueLoaded, queueWriter, requests, manualOverrides, flagOverrides]);
 
   // VITE_DEMO_DATA=false starts with no demo shops.
   const [tenants, setTenants] = useState<MerchantTenant[]>(() =>
@@ -451,6 +464,24 @@ function WorkspaceApp({
 
   const isAdmin = isPlatformAdmin(authUser);
 
+  // What this user may do comes from the permissions of their role (editable by the administrator).
+  // The matrix is loaded from the server and reloaded whenever the administrator changes it.
+  const [permVersion, setPermVersion] = useState(0);
+  const canRef = useRef<(permission: RbacPermission) => boolean>(() => false);
+  canRef.current = (permission) => canPerformMutation(authUser, permission);
+  useEffect(() => {
+    if (!authToken) return;
+    const refresh = () => {
+      void loadPermissionMatrix().then(() => setPermVersion((v) => v + 1));
+    };
+    refresh();
+    window.addEventListener('rbac-permissions-changed', refresh);
+    return () => window.removeEventListener('rbac-permissions-changed', refresh);
+  }, [authToken]);
+  // A merchant user sees only the returns of the shop linked to their account.
+  const isShopUser = !isAdmin && !isExemptOperationalRole(authUser.role);
+  const myShopId = (authUser.storeId || '').trim().toLowerCase();
+
   // Admin alerts: accounts waiting for approval and recent security events (locks, blocked addresses, bad invitation codes).
   const [alertCount, setAlertCount] = useState(0);
   useEffect(() => {
@@ -554,8 +585,8 @@ function WorkspaceApp({
 
   const handleChangeConfig = useCallback(
     (next: RuleConfig) => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can modify policies.');
+      if (!canRef.current('rules:edit')) {
+        showFeedback('Read-only mode: your role does not have permission to modify policies.');
         return;
       }
       const prevCfg = activeMerchant ? activeMerchant.policy : config;
@@ -623,8 +654,8 @@ function WorkspaceApp({
   );
 
   const handleResetConfig = useCallback(() => {
-    if (!isAdmin) {
-      showFeedback('Read-only mode: Only the Platform Administrator can reset policies.');
+    if (!canRef.current('rules:edit')) {
+      showFeedback('Read-only mode: your role does not have permission to reset policies.');
       return;
     }
     handleChangeConfig(cloneRuleConfig(DEFAULT_RULE_CONFIG));
@@ -656,11 +687,15 @@ function WorkspaceApp({
   }, [requests, tenants, config, activeMerchantId]);
 
   const scopedRows = useMemo(() => {
-    if (activeMerchantId === 'all') return allEvaluatedRows;
-    return allEvaluatedRows.filter(
-      (row) => resolveRequestMerchantId(row.request) === activeMerchantId
-    );
-  }, [allEvaluatedRows, activeMerchantId]);
+    // A merchant user never sees another shop's returns. No shop assigned = nothing.
+    const visible = isShopUser
+      ? allEvaluatedRows.filter(
+          (row) => Boolean(myShopId) && (row.request.merchant_id ?? '').trim().toLowerCase() === myShopId
+        )
+      : allEvaluatedRows;
+    if (activeMerchantId === 'all') return visible;
+    return visible.filter((row) => resolveRequestMerchantId(row.request) === activeMerchantId);
+  }, [allEvaluatedRows, activeMerchantId, isShopUser, myShopId]);
 
   const appendAuditEntry = useCallback(
     (request: ReturnRequest, decision: Decision, source: string, routingOverride?: string) => {
@@ -694,8 +729,8 @@ function WorkspaceApp({
 
   const handleBulkDecision = useCallback(
     (requestIds: string[], action: 'approve' | 'deny') => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can override decisions.');
+      if (!canRef.current('queue:override_decision')) {
+        showFeedback('Read-only mode: your role does not have permission to override decisions.');
         return;
       }
       if (requestIds.length === 0) return;
@@ -728,8 +763,8 @@ function WorkspaceApp({
 
   const handleBulkFlag = useCallback(
     (requestIds: string[], flagged: boolean) => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can flag returns.');
+      if (!canRef.current('queue:flag')) {
+        showFeedback('Read-only mode: your role does not have permission to flag returns.');
         return;
       }
       if (requestIds.length === 0) return;
@@ -750,8 +785,8 @@ function WorkspaceApp({
   );
 
   const handleFlagAllSuspicious = useCallback(() => {
-    if (!isAdmin) {
-      showFeedback('Read-only mode: Only the Platform Administrator can flag returns.');
+    if (!canRef.current('queue:flag')) {
+      showFeedback('Read-only mode: your role does not have permission to flag returns.');
       return 0;
     }
     const toFlag: string[] = [];
@@ -774,8 +809,8 @@ function WorkspaceApp({
 
   const handleClearOverrides = useCallback(
     (requestIds: string[]) => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can clear overrides.');
+      if (!canRef.current('queue:override_decision')) {
+        showFeedback('Read-only mode: your role does not have permission to clear overrides.');
         return;
       }
       if (requestIds.length === 0) return;
@@ -800,8 +835,8 @@ function WorkspaceApp({
 
   const handleIngestIncomingRequests = useCallback(
     (incoming: ReturnRequest[], sourceLabel = 'live_ingest') => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can ingest returns.');
+      if (!canRef.current('queue:simulate_incoming')) {
+        showFeedback('Read-only mode: your role does not have permission to ingest returns.');
         return [];
       }
       if (incoming.length === 0) return [];
@@ -826,8 +861,8 @@ function WorkspaceApp({
 
   const handlePushToQueue = useCallback(
     (request: ReturnRequest) => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can modify the queue.');
+      if (!canRef.current('evaluator:add_to_queue')) {
+        showFeedback('Read-only mode: your role does not have permission to modify the queue.');
         return;
       }
       handleIngestIncomingRequests([request], 'simulator_push');
@@ -840,8 +875,8 @@ function WorkspaceApp({
 
   const handleRemoveRequest = useCallback(
     (id: string) => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can remove returns.');
+      if (!canRef.current('queue:remove')) {
+        showFeedback('Read-only mode: your role does not have permission to remove returns.');
         return;
       }
       setRequests((prev) => prev.filter((r) => r.request_id !== id));
@@ -867,7 +902,7 @@ function WorkspaceApp({
         typeof requestIdOrRequest === 'string'
           ? requestIdOrRequest
           : requestIdOrRequest.request_id;
-      if (typeof requestIdOrRequest !== 'string' && isAdmin) {
+      if (typeof requestIdOrRequest !== 'string' && canRef.current('evaluator:add_to_queue')) {
         setRequests((prev) =>
           prev.some((r) => r.request_id === requestId) ? prev : [requestIdOrRequest, ...prev]
         );
@@ -881,8 +916,8 @@ function WorkspaceApp({
   );
 
   const handleLoadPromptSamplesOnly = useCallback(() => {
-    if (!isAdmin) {
-      showFeedback('Read-only mode: Only the Platform Administrator can change queue datasets.');
+    if (!canRef.current('queue:remove')) {
+      showFeedback('Read-only mode: your role does not have permission to change queue datasets.');
       return;
     }
     setRequests([...PROMPT_SAMPLE_RETURNS]);
@@ -892,8 +927,8 @@ function WorkspaceApp({
   }, [isAdmin, showFeedback]);
 
   const handleResetExtendedSamples = useCallback(() => {
-    if (!isAdmin) {
-      showFeedback('Read-only mode: Only the Platform Administrator can reset queue datasets.');
+    if (!canRef.current('queue:remove')) {
+      showFeedback('Read-only mode: your role does not have permission to reset queue datasets.');
       return;
     }
     setRequests([...startingReturns]);
@@ -906,8 +941,8 @@ function WorkspaceApp({
 
   const handleImportBatchToQueue = useCallback(
     (imported: ReturnRequest[], replace: boolean) => {
-      if (!isAdmin) {
-        showFeedback('Read-only mode: Only the Platform Administrator can import batch data.');
+      if (!canRef.current('batch:execute')) {
+        showFeedback('Read-only mode: your role does not have permission to import batch data.');
         return;
       }
       const agent = new ReturnsFraudAgent(effectiveConfig);
@@ -939,10 +974,10 @@ function WorkspaceApp({
       content: string;
       category: ReturnNoteCategory;
     }): Promise<{ ok: true; note: ReturnRequestNote } | { ok: false; error: string }> => {
-      if (!isAdmin) {
+      if (!canRef.current('queue:add_note')) {
         return {
           ok: false,
-          error: 'Read-only mode: Only the Platform Administrator can add notes.',
+          error: 'Read-only mode: your role does not have permission to add notes.',
         };
       }
 
@@ -1055,14 +1090,15 @@ function WorkspaceApp({
 
   const queuePermissions = useMemo(
     () => ({
-      canOverrideDecisions: isAdmin,
-      canFlag: isAdmin,
-      canRemove: isAdmin,
-      canAddNote: isAdmin,
-      canExportCsv: hasPermission(authUser.role, 'queue:export_csv'),
-      canSimulateIncoming: isAdmin,
+      canOverrideDecisions: canPerformMutation(authUser, 'queue:override_decision'),
+      canFlag: canPerformMutation(authUser, 'queue:flag'),
+      canRemove: canPerformMutation(authUser, 'queue:remove'),
+      canAddNote: canPerformMutation(authUser, 'queue:add_note'),
+      canExportCsv: isAdmin || hasPermission(authUser.role, 'queue:export_csv'),
+      canSimulateIncoming: canPerformMutation(authUser, 'queue:simulate_incoming'),
     }),
-    [authUser.role, isAdmin]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [authUser, isAdmin, permVersion]
   );
 
   const sidebarContent = (
@@ -1370,15 +1406,14 @@ function WorkspaceApp({
               workspaceLogs={workspaceLogs}
               config={effectiveConfig}
               canExportCsv={hasPermission(authUser.role, 'audit_logs:export_csv')}
-              canClearLogs={isAdmin}
+              canClearLogs={false}
               onSimulateRequest={handleSimulateRequest}
               onInspectInQueue={handleInspectInQueue}
               onOpenEvaluator={() => navigateToView('evaluator')}
               onClearWorkspaceLogs={() => {
-                if (!isAdmin) {
-                  showFeedback('Read-only mode: Only the Platform Administrator can clear audit logs.');
-                  return;
-                }
+                showFeedback('The audit history cannot be cleared.');
+                return;
+                // eslint-disable-next-line no-unreachable
                 setWorkspaceLogs([]);
               }}
             />
@@ -1413,7 +1448,7 @@ function WorkspaceApp({
           )}
 
           {activeView === 'images' && (
-            <ImageStudioView authToken={authToken} readOnly={!isAdmin} />
+            <ImageStudioView authToken={authToken} readOnly={!canPerformMutation(authUser, 'images:use')} />
           )}
 
           {activeView === 'admin_panel' && (
@@ -1439,7 +1474,7 @@ function WorkspaceApp({
                 );
               }}
               onTenantsUpdated={(nextTenants, nextFleet) => {
-                if (!isAdmin) return;
+                if (!canRef.current('tenants:manage')) return;
                 setTenants(nextTenants);
                 setFleet(nextFleet ?? computeFleetSummary(nextTenants));
               }}

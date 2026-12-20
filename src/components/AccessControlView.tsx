@@ -20,6 +20,7 @@ import {
   ALL_USER_ROLES,
   DISPLAY_NAME_MAX_LEN,
   MERCHANT_NAME_MAX_LEN,
+  MUTATION_PERMISSIONS,
   ONBOARDING_READ_ONLY_SCOPES,
   PASSWORD_MIN_LEN,
   PERMISSION_CATALOG,
@@ -28,10 +29,12 @@ import {
   STORE_DOMAIN_MAX_LEN,
   STORE_ID_MAX_LEN,
   USER_ID_MAX_LEN,
+  getRolePermissions,
   hasPermission,
   isExemptOperationalRole,
   validateRegistrationFields,
 } from '../engine/rbac';
+import { loadPermissionMatrix } from '../workspaceApi';
 import type {
   AccountStatus,
   AuthenticatedUser,
@@ -122,7 +125,7 @@ export function AccessControlView({
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('merchant_user');
-  const [newStoreId, setNewStoreId] = useState(currentUser.storeId || '');
+  const [newStoreId, setNewStoreId] = useState('');
   const [creating, setCreating] = useState(false);
 
   // Merchant Onboarding form (enforces only_request, read_orders, read_customers, read_returns, read_users)
@@ -148,6 +151,12 @@ export function AccessControlView({
   const [inviteEmail, setInviteEmail] = useState('');
   const [mailConfigured, setMailConfigured] = useState(true);
   const [shownLink, setShownLink] = useState<string | null>(null);
+  // Real shops (for the shop dropdowns) and the editable permission matrix
+  const [shops, setShops] = useState<Array<{ merchantId: string; name: string }>>([]);
+  const [shopChoice, setShopChoice] = useState<Record<string, string>>({});
+  const [, setMatrixTick] = useState(0);
+  const [matrixLocked, setMatrixLocked] = useState<string[]>(['rbac:manage_users', 'admin:panel', 'audit_logs:clear']);
+  const [savingPerm, setSavingPerm] = useState(false);
   const [verifyingUserId, setVerifyingUserId] = useState<string | null>(null);
 
   // MFA & Sandbox Rules Enforcement state
@@ -269,6 +278,31 @@ export function AccessControlView({
   }, [loadDirectory]);
 
   useEffect(() => {
+    if (!authToken) return;
+    void (async () => {
+      if (canManageUsers) {
+        try {
+          const res = await fetch('/api/tenants', { headers: authedHeaders() });
+          const data = (await res.json().catch(() => ({}))) as {
+            tenants?: Array<{ merchantId: string; name: string }>;
+          };
+          if (res.ok && Array.isArray(data.tenants)) {
+            setShops(data.tenants.map((t) => ({ merchantId: t.merchantId, name: t.name })));
+          }
+        } catch {
+          // The dropdown stays empty; the server still refuses unknown shops.
+        }
+      }
+      const matrix = await loadPermissionMatrix();
+      if (matrix) {
+        setMatrixLocked(matrix.locked);
+        setMatrixTick((n) => n + 1);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authToken, canManageUsers]);
+
+  useEffect(() => {
     if (!feedback) return;
     const timer = window.setTimeout(() => setFeedback(null), 5000);
     return () => window.clearTimeout(timer);
@@ -277,7 +311,8 @@ export function AccessControlView({
   const handleUpdateUser = async (
     target: AuthenticatedUser,
     nextRole: UserRole,
-    nextStatus: AccountStatus
+    nextStatus: AccountStatus,
+    nextStoreId?: string
   ) => {
     if (!canManageUsers) return;
     setError(null);
@@ -292,7 +327,11 @@ export function AccessControlView({
               Authorization: `Bearer ${authToken}`,
               'X-Requested-With': 'ReturnsFraudConsole',
             },
-            body: JSON.stringify({ role: nextRole, status: nextStatus }),
+            body: JSON.stringify({
+              role: nextRole,
+              status: nextStatus,
+              ...(nextStoreId !== undefined ? { storeId: nextStoreId } : {}),
+            }),
           }
         );
         const data = (await res.json()) as {
@@ -308,7 +347,11 @@ export function AccessControlView({
         if (target.userId === currentUser.userId) {
           onUserUpdated(data.user);
         }
-        setFeedback(`Updated ${target.userId} to ${ROLE_DEFINITIONS[nextRole].label}.`);
+        setFeedback(
+          nextStoreId !== undefined
+            ? `Linked ${target.userId} to shop "${nextStoreId || 'none'}".`
+            : `Updated ${target.userId} to ${ROLE_DEFINITIONS[nextRole].label}.`
+        );
         void loadDirectory();
       }
     } catch (err) {
@@ -322,6 +365,11 @@ export function AccessControlView({
   ) => {
     if (!canManageUsers || !authToken || verifyingUserId) return;
     setError(null);
+    const chosenShop = shopChoice[target.userId] ?? target.storeId ?? '';
+    if (decision === 'approve' && target.role === 'merchant_user' && !chosenShop) {
+      setError('Choose the shop for this merchant user before approving.');
+      return;
+    }
     setVerifyingUserId(target.userId);
     try {
       const res = await fetch(
@@ -333,7 +381,7 @@ export function AccessControlView({
             Authorization: `Bearer ${authToken}`,
             'X-Requested-With': 'ReturnsFraudConsole',
           },
-          body: JSON.stringify({ decision }),
+          body: JSON.stringify({ decision, ...(decision === 'approve' ? { storeId: chosenShop } : {}) }),
         }
       );
       const data = (await res.json().catch(() => ({}))) as {
@@ -512,6 +560,60 @@ export function AccessControlView({
       window.setTimeout(() => setCopiedPhoneField(null), 2000);
     } catch {
       // Clipboard unavailable
+    }
+  };
+
+  const savePermissions = async (role: UserRole, permissions: string[]) => {
+    if (!authToken || savingPerm) return;
+    setSavingPerm(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/auth/permissions/${encodeURIComponent(role)}`, {
+        method: 'PUT',
+        headers: authedHeaders(),
+        body: JSON.stringify({ permissions }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? 'Unable to save the permission change.');
+        return;
+      }
+      await loadPermissionMatrix();
+      window.dispatchEvent(new Event('rbac-permissions-changed'));
+      setMatrixTick((n) => n + 1);
+      setFeedback(`Saved permissions for ${ROLE_DEFINITIONS[role].label}. They apply from the next request.`);
+      void loadDirectory();
+    } catch {
+      setError('Network error saving the permission change.');
+    } finally {
+      setSavingPerm(false);
+    }
+  };
+
+  const handleTogglePermission = (role: UserRole, permission: string, allowed: boolean) => {
+    const current: string[] = getRolePermissions(role);
+    const next = allowed ? Array.from(new Set([...current, permission])) : current.filter((p) => p !== permission);
+    void savePermissions(role, next);
+  };
+
+  const handleResetRolePermissions = async (role: UserRole) => {
+    if (!authToken || savingPerm) return;
+    setSavingPerm(true);
+    try {
+      const res = await fetch(`/api/auth/permissions/${encodeURIComponent(role)}/reset`, {
+        method: 'POST',
+        headers: authedHeaders(),
+      });
+      if (!res.ok) {
+        setError('Unable to reset the permissions.');
+        return;
+      }
+      await loadPermissionMatrix();
+      window.dispatchEvent(new Event('rbac-permissions-changed'));
+      setMatrixTick((n) => n + 1);
+      setFeedback(`${ROLE_DEFINITIONS[role].label} permissions are back to the defaults.`);
+    } finally {
+      setSavingPerm(false);
     }
   };
 
@@ -1091,6 +1193,7 @@ export function AccessControlView({
       </section>
 
       {/* Merchant Onboarding — Strict Read-Only Scopes Enforcer */}
+      {canManageUsers && (
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -1281,6 +1384,7 @@ export function AccessControlView({
           </div>
         )}
       </section>
+      )}
 
       {/* Workspace Accounts Directory */}
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
@@ -1346,8 +1450,22 @@ export function AccessControlView({
               </select>
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-neutral-400 mb-1">Store ID (optional)</label>
-              <input type="text" maxLength={STORE_ID_MAX_LEN} value={newStoreId} onChange={(e) => setNewStoreId(e.target.value)} className="w-full h-9 px-2 text-xs font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+              <label className="block text-[11px] font-medium text-neutral-400 mb-1">
+                Shop{newRole === 'merchant_user' ? ' (required)' : ' (optional)'}
+              </label>
+              <select
+                value={newStoreId}
+                required={newRole === 'merchant_user'}
+                onChange={(e) => setNewStoreId(e.target.value)}
+                className="w-full h-9 px-2 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none cursor-pointer"
+              >
+                <option value="">{newRole === 'merchant_user' ? 'Choose a shop…' : 'No shop'}</option>
+                {shops.map((sh) => (
+                  <option key={sh.merchantId} value={sh.merchantId}>
+                    {sh.name}
+                  </option>
+                ))}
+              </select>
             </div>
             <button type="submit" disabled={creating} className="h-9 px-3 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 whitespace-nowrap cursor-pointer">
               {creating ? 'Sending...' : mailConfigured ? 'Send invitation' : 'Create invitation link'}
@@ -1437,6 +1555,25 @@ export function AccessControlView({
                     {canManageUsers && (
                       <td className="py-3 px-5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
+                          {(u.role === 'merchant_user' || isPending) && (
+                            <select
+                              aria-label={`Shop for ${u.userId}`}
+                              value={shopChoice[u.userId] ?? u.storeId ?? ''}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                setShopChoice((prev) => ({ ...prev, [u.userId]: v }));
+                                if (!isPending) void handleUpdateUser(u, u.role, u.status, v);
+                              }}
+                              className="h-7 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none cursor-pointer max-w-[10rem]"
+                            >
+                              <option value="">No shop</option>
+                              {shops.map((sh) => (
+                                <option key={sh.merchantId} value={sh.merchantId}>
+                                  {sh.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           {isPending && authToken && (
                             <>
                               <button
@@ -1511,6 +1648,7 @@ export function AccessControlView({
       </section>
 
       {/* Role-Based Permission Matrix */}
+      {canManageUsers && (
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800">
           <div className="flex items-center gap-2">
@@ -1520,8 +1658,9 @@ export function AccessControlView({
             </h3>
           </div>
           <p className="mt-0.5 text-xs text-neutral-400">
-            Non-exempt merchant/onboarding accounts are restricted to read-only scopes; Store
-            Managers, Fraud Analysts, and Customer Support Agents are exempt.
+            {canManageUsers
+              ? 'Tick or untick a box to change what a role may do. Changes are saved at once, logged, and apply from the next request. Locked rows cannot be changed.'
+              : 'What each role may do. Only the Platform Administrator can change this.'}
           </p>
         </div>
 
@@ -1539,6 +1678,17 @@ export function AccessControlView({
                     }`}
                   >
                     {ROLE_DEFINITIONS[r].shortLabel}
+                    {canManageUsers && (
+                      <button
+                        type="button"
+                        onClick={() => void handleResetRolePermissions(r)}
+                        disabled={savingPerm}
+                        title={`Reset ${ROLE_DEFINITIONS[r].label} to the default permissions`}
+                        className="block mx-auto mt-0.5 text-[10px] font-normal text-neutral-500 hover:text-white underline cursor-pointer"
+                      >
+                        reset
+                      </button>
+                    )}
                   </th>
                 ))}
               </tr>
@@ -1546,12 +1696,39 @@ export function AccessControlView({
             <tbody className="divide-y divide-neutral-800/60 text-xs">
               {PERMISSION_CATALOG.map((perm) => (
                 <tr key={perm.id} className="hover:bg-neutral-900/40">
-                  <td className="py-2.5 px-5 text-neutral-200">{perm.label}</td>
+                  <td className="py-2.5 px-5 text-neutral-200">
+                    {perm.label}
+                    {matrixLocked.includes(perm.id) && (
+                      <span className="ml-2 inline-flex items-center gap-1 text-[10px] font-mono text-amber-300">
+                        <Lock size={10} aria-hidden="true" />
+                        locked
+                      </span>
+                    )}
+                  </td>
                   <td className="py-2.5 px-4 font-mono text-neutral-500 whitespace-nowrap">
                     {perm.group}
                   </td>
                   {ALL_USER_ROLES.map((r) => {
                     const allowed = hasPermission(r, perm.id);
+                    const locked = matrixLocked.includes(perm.id);
+                    const readOnlyRole = r === 'auditor' && MUTATION_PERMISSIONS.has(perm.id);
+                    if (canManageUsers && !locked && !readOnlyRole) {
+                      return (
+                        <td
+                          key={r}
+                          className={`py-2.5 px-4 text-center ${currentUser.role === r ? 'bg-neutral-900/60' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={allowed}
+                            disabled={savingPerm}
+                            onChange={(e) => handleTogglePermission(r, perm.id, e.target.checked)}
+                            aria-label={`${ROLE_DEFINITIONS[r].label}: ${perm.label}`}
+                            className="w-3.5 h-3.5 accent-pink-500 cursor-pointer"
+                          />
+                        </td>
+                      );
+                    }
                     return (
                       <td
                         key={r}
@@ -1581,8 +1758,10 @@ export function AccessControlView({
           </table>
         </div>
       </section>
+      )}
 
       {/* RBAC Audit Trail */}
+      {canManageUsers && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <section className="lg:col-span-7 bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-neutral-800 flex items-center justify-between">
@@ -1625,6 +1804,7 @@ export function AccessControlView({
         </section>
 
       </div>
+      )}
     </div>
   );
 }
