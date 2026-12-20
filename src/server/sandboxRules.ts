@@ -209,6 +209,74 @@ export function evaluateSandboxRequest(params: {
     }
   }
 
+  // Size limits apply to every caller, including the master API key and MFA-verified operators (SCORE-06)
+  // 5. Enforce batch size cap on /returns/batch and /events/batch
+  if (method === 'POST' && (routePath === '/returns/batch' || routePath === '/events/batch')) {
+    const b = params.body as
+      | { requests?: unknown; events?: unknown; payloads?: unknown }
+      | unknown[]
+      | null;
+    const list = Array.isArray(b)
+      ? b
+      : Array.isArray(b?.requests)
+        ? b.requests
+        : Array.isArray(b?.payloads)
+          ? b.payloads
+          : Array.isArray(b?.events)
+            ? b.events
+            : null;
+    if (list && list.length > rules.maxBatchSize) {
+      const reason = `Sandbox batch cap exceeded (${list.length} > ${rules.maxBatchSize} items max per batch).`;
+      recordSandboxViolation({
+        method,
+        path: routePath,
+        rule: 'maxBatchSize',
+        reason,
+        actor: params.actorLabel,
+      });
+      return {
+        allowed: false,
+        status: 400,
+        code: 'SANDBOX_BATCH_LIMIT_EXCEEDED',
+        rule: 'maxBatchSize',
+        error: reason,
+      };
+    }
+  }
+
+  // 6. Enforce single-return USD ceiling on sandbox scoring requests
+  if (method === 'POST' && routePath === '/returns/score') {
+    type Line = { unit_price?: unknown; quantity?: unknown };
+    const raw = params.body as { items?: Line[]; request?: { items?: Line[] } } | null;
+    const lines = Array.isArray(raw?.items) ? raw!.items : Array.isArray(raw?.request?.items) ? raw!.request!.items : null;
+    if (lines) {
+      const totalValue = lines.reduce((sum, item) => {
+        const price = Number(item?.unit_price ?? 0);
+        const qty = Number(item?.quantity ?? 1);
+        if (!Number.isFinite(price) || !Number.isFinite(qty) || price < 0 || qty < 0) return sum;
+        return sum + price * qty;
+      }, 0);
+      if (totalValue > rules.maxSingleReturnValueUsd) {
+        const reason = `Sandbox single-return value cap exceeded ($${totalValue.toFixed(2)} > $${rules.maxSingleReturnValueUsd.toLocaleString()} limit).`;
+        recordSandboxViolation({
+          method,
+          path: routePath,
+          rule: 'maxSingleReturnValueUsd',
+          reason,
+          actor: params.actorLabel,
+        });
+        return {
+          allowed: false,
+          status: 400,
+          code: 'SANDBOX_VALUE_LIMIT_EXCEEDED',
+          rule: 'maxSingleReturnValueUsd',
+          error: reason,
+        };
+      }
+    }
+  }
+
+
   // MFA-verified operators or production API key callers are authorized for privileged mutations
   if (params.isProductionApiKey || params.isMfaVerifiedOperator) {
     return { allowed: true };
@@ -272,65 +340,6 @@ export function evaluateSandboxRequest(params: {
       rule: 'allowExternalWebhooksInSandbox',
       error: reason,
     };
-  }
-
-  // 5. Enforce batch size cap on /returns/batch and /events/batch
-  if (method === 'POST' && (routePath === '/returns/batch' || routePath === '/events/batch')) {
-    const b = params.body as { requests?: unknown; events?: unknown } | unknown[] | null;
-    const list = Array.isArray(b)
-      ? b
-      : Array.isArray(b?.requests)
-        ? b.requests
-        : Array.isArray(b?.events)
-          ? b.events
-          : null;
-    if (list && list.length > rules.maxBatchSize) {
-      const reason = `Sandbox batch cap exceeded (${list.length} > ${rules.maxBatchSize} items max per batch in sandbox mode).`;
-      recordSandboxViolation({
-        method,
-        path: routePath,
-        rule: 'maxBatchSize',
-        reason,
-        actor: params.actorLabel,
-      });
-      return {
-        allowed: false,
-        status: 400,
-        code: 'SANDBOX_BATCH_LIMIT_EXCEEDED',
-        rule: 'maxBatchSize',
-        error: reason,
-      };
-    }
-  }
-
-  // 6. Enforce single-return USD ceiling on sandbox scoring requests
-  if (method === 'POST' && routePath === '/returns/score') {
-    const b = params.body as { items?: Array<{ unit_price?: unknown; quantity?: unknown }> } | null;
-    if (b && Array.isArray(b.items)) {
-      const totalValue = b.items.reduce((sum, item) => {
-        const price = Number(item?.unit_price ?? 0);
-        const qty = Number(item?.quantity ?? 1);
-        if (!Number.isFinite(price) || !Number.isFinite(qty) || price < 0 || qty < 0) return sum;
-        return sum + price * qty;
-      }, 0);
-      if (totalValue > rules.maxSingleReturnValueUsd) {
-        const reason = `Sandbox single-return value cap exceeded ($${totalValue.toFixed(2)} > $${rules.maxSingleReturnValueUsd.toLocaleString()} limit).`;
-        recordSandboxViolation({
-          method,
-          path: routePath,
-          rule: 'maxSingleReturnValueUsd',
-          reason,
-          actor: params.actorLabel,
-        });
-        return {
-          allowed: false,
-          status: 400,
-          code: 'SANDBOX_VALUE_LIMIT_EXCEEDED',
-          rule: 'maxSingleReturnValueUsd',
-          error: reason,
-        };
-      }
-    }
   }
 
   return { allowed: true };

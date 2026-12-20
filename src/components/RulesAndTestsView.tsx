@@ -2018,7 +2018,7 @@ export function RulesAndTestsView({
               {config.automatedMitigations.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-8 px-5 text-center text-neutral-500">
-                    No automated mitigation rules configured. Add a rule above or pick a quick preset to handle fraud scenarios automatically without manual review.
+                    No automated mitigation rules configured. Add a rule above or pick a quick preset to handle fraud scenarios automatically. Automation never approves a return that policy sent to manual review.
                   </td>
                 </tr>
               ) : (
@@ -2152,7 +2152,7 @@ export function RulesAndTestsView({
                             className="h-3.5 w-3.5 accent-white bg-black border-neutral-700 rounded-sm cursor-pointer"
                           />
                           <span>
-                            {rule.bypassManualReview ? 'Zero Human Review' : 'Keep Review Queue'}
+                            {rule.bypassManualReview ? 'Skip review (never approves)' : 'Keep Review Queue'}
                           </span>
                         </label>
                       </td>

@@ -789,10 +789,9 @@ export function RestApiView({
           method: activeEndpoint.method,
           path: resolvedPath,
           body: activeEndpoint.supportsBody ? parsedBody : undefined,
-          idempotencyKey:
-            activeEndpoint.supportsIdempotency && idempotencyKey.trim()
-              ? idempotencyKey.trim()
-              : undefined,
+          idempotencyKey: activeEndpoint.supportsIdempotency
+            ? idempotencyKey.trim() || generateIdempotencyKey()
+            : undefined,
           sourceHeader: 'api-explorer',
         }),
       });
@@ -1745,7 +1744,7 @@ echo $httpCode . PHP_EOL . $response . PHP_EOL;`;
                     htmlFor="api-idempotency-key"
                     className="block text-[11px] font-medium text-neutral-400 mb-1"
                   >
-                    Idempotency-Key Header (optional retry safety)
+                    Idempotency-Key Header (required; one per return)
                   </label>
                   <div className="flex items-center gap-2">
                     <input
@@ -1753,7 +1752,7 @@ echo $httpCode . PHP_EOL . $response . PHP_EOL;`;
                       type="text"
                       value={idempotencyKey}
                       onChange={(e) => setIdempotencyKey(e.target.value)}
-                      placeholder="Leave blank or generate key to test replay"
+                      placeholder="Leave blank to auto-generate; reuse a key to test replay"
                       className="flex-1 h-8 px-2.5 font-mono text-xs bg-black text-white border border-neutral-800 rounded-md focus:border-neutral-400 focus:outline-none"
                     />
                     <button

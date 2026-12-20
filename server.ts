@@ -14,6 +14,7 @@ import { registerTenantPersistence } from './src/server/tenantManager.ts';
 import { registerDenyAlertPersistence } from './src/server/denyAlerts.ts';
 import { registerAbuseAlertPersistence } from './src/server/abuseAlerts.ts';
 import { registerSandboxPersistence } from './src/server/sandboxRules.ts';
+import { validateReturnData } from './src/server/returnValidation.ts';
 import { registerRateLimitPersistence } from './src/server/rateLimiter.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -695,6 +696,24 @@ function getIdempotencyKey(req: Request): string | null {
   if (!raw) return null;
   if (raw.length > 128) return null;
   return raw;
+}
+
+/** SCORE-05: a return that was already scored cannot be scored (and recorded) a second time. */
+function isRequestIdAlreadyScored(requestId: string, merchantId: string | null | undefined): boolean {
+  const mid = merchantId ?? null;
+  return decisionLedger.some((e) => e.request_id === requestId && (e.merchant_id ?? null) === mid);
+}
+
+function requireIdempotencyKey(req: Request, res: Response): boolean {
+  if (getIdempotencyKey(req)) return true;
+  sendApiError(
+    req,
+    res,
+    400,
+    'IDEMPOTENCY_KEY_REQUIRED',
+    'The Idempotency-Key header is required (1 to 128 characters). Use one unique value per return, and send the same value when you retry.'
+  );
+  return false;
 }
 
 function lookupIdempotentResponse(cacheKey: string): CachedIdempotencyResponse | null {
@@ -4405,6 +4424,7 @@ async function startServer() {
     const start = performance.now();
     const idempotencyKey = getIdempotencyKey(req);
     const cacheKey = idempotencyKey ? `POST:/returns/score:${idempotencyKey}` : null;
+    if (!requireIdempotencyKey(req, res)) return;
 
     if (cacheKey) {
       const cached = lookupIdempotentResponse(cacheKey);
@@ -4445,6 +4465,10 @@ async function startServer() {
       }
 
       const validationErrors = validateCanonicalRequest(normalizedRequest);
+      const dataCheck = validateReturnData(normalizedRequest, {
+        checkUnknown: !(body.payload && body.mapping),
+      });
+      validationErrors.push(...dataCheck.errors);
       if (validationErrors.length > 0) {
         sendApiError(
           req,
@@ -4453,6 +4477,17 @@ async function startServer() {
           'VALIDATION_ERROR',
           validationErrors[0],
           validationErrors
+        );
+        return;
+      }
+
+      if (isRequestIdAlreadyScored(normalizedRequest.request_id, req.merchantId)) {
+        sendApiError(
+          req,
+          res,
+          409,
+          'DUPLICATE_REQUEST_ID',
+          `Return ${normalizedRequest.request_id} has already been scored. Use a new request_id for a new return, or replay with the original Idempotency-Key.`
         );
         return;
       }
@@ -4544,6 +4579,7 @@ async function startServer() {
     const start = performance.now();
     const idempotencyKey = getIdempotencyKey(req);
     const cacheKey = idempotencyKey ? `POST:/returns/batch:${idempotencyKey}` : null;
+    if (!requireIdempotencyKey(req, res)) return;
 
     if (cacheKey) {
       const cached = lookupIdempotentResponse(cacheKey);
@@ -4639,6 +4675,37 @@ async function startServer() {
           400,
           'INVALID_BATCH_BODY',
           'Provide a canonical ReturnRequest array, { requests, config }, or { payloads, mapping }.'
+        );
+        return;
+      }
+
+      // SCORE-03/04/05: the whole batch is refused (nothing is recorded) if any return is bad or already scored
+      const batchErrors: string[] = [];
+      const seenIds = new Set<string>();
+      const fromMapping = !Array.isArray(body) && Array.isArray((body as Record<string, unknown>).payloads);
+      normalizedList.forEach((item, i) => {
+        const itemErrors = [
+          ...validateCanonicalRequest(item),
+          ...validateReturnData(item, { checkUnknown: !fromMapping }).errors,
+        ];
+        itemErrors.forEach((e) => batchErrors.push(`item ${i} (${item?.request_id ?? 'no id'}): ${e}`));
+        if (typeof item?.request_id === 'string') {
+          if (seenIds.has(item.request_id)) {
+            batchErrors.push(`item ${i}: request_id ${item.request_id} appears more than once in this batch.`);
+          } else if (isRequestIdAlreadyScored(item.request_id, req.merchantId)) {
+            batchErrors.push(`item ${i}: request_id ${item.request_id} has already been scored.`);
+          }
+          seenIds.add(item.request_id);
+        }
+      });
+      if (batchErrors.length > 0) {
+        sendApiError(
+          req,
+          res,
+          400,
+          'VALIDATION_ERROR',
+          `${batchErrors.length} problem(s) found; nothing was scored. First: ${batchErrors[0]}`,
+          batchErrors.slice(0, 50)
         );
         return;
       }
