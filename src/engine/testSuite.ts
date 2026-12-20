@@ -1,3 +1,4 @@
+import { describeGeminiError, redactSecrets } from './geminiErrors.ts';
 import { validateReturnData } from '../server/returnValidation.ts';
 import { ReturnsFraudAgent } from './agent.ts';
 import { normalizeSystemEventPayload } from './eventHub.ts';
@@ -3618,6 +3619,40 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
         expected: 'Commas are quoted and formula starters are neutralised in both exports',
         actual: `commaSafe=${commaSafe}, formulaSafe=${formulaSafe}, eventsSafe=${eventsSafe}`,
         signals: ['export:csv_safety'],
+      };
+    }
+  );
+
+  // 67b. AI-04: Gemini failures are explained clearly and the real error is kept for the log
+  runTest(
+    'unit-gemini-error-explanations',
+    'Gemini failures give a clear message (wrong API version is not blamed on the key or quota) and the log never contains the API key',
+    'unit',
+    'Verifies describeGeminiError for wrong model/version (404), rejected key, quota, permission, network and unknown errors, and that API keys are removed from log lines',
+    () => {
+      const ctx = { feature: 'voice transcription', model: 'gemini-3.5-transcribe', apiVersion: 'v1', secrets: ['SECRET-KEY-VALUE-1234'] };
+      const notFound = describeGeminiError(Object.assign(new Error('models/gemini-3.5-transcribe is not found for API version v1'), { status: 404 }), ctx);
+      const badKey = describeGeminiError(new Error('API key not valid. Please pass a valid API key. SECRET-KEY-VALUE-1234'), ctx);
+      const quota = describeGeminiError(Object.assign(new Error('RESOURCE_EXHAUSTED'), { status: 429 }), ctx);
+      const denied = describeGeminiError(Object.assign(new Error('PERMISSION_DENIED'), { status: 403 }), ctx);
+      const net = describeGeminiError(new Error('fetch failed ENOTFOUND generativelanguage.googleapis.com'), ctx);
+      const other = describeGeminiError(new Error('something odd'), ctx);
+      const ok =
+        notFound.kind === 'model_or_version_not_found' &&
+        /API version v1/.test(notFound.userMessage) &&
+        !/quota|key/i.test(notFound.userMessage.replace(/GEMINI_API_VERSION/g, '').replace(/not your key or quota/, '')) &&
+        badKey.kind === 'api_key_rejected' &&
+        !badKey.logLine.includes('SECRET-KEY-VALUE-1234') &&
+        quota.kind === 'quota_exceeded' && quota.httpStatus === 429 &&
+        denied.kind === 'permission_denied' && denied.httpStatus === 403 &&
+        net.kind === 'timeout_or_network' &&
+        other.kind === 'unknown' && other.logLine.includes('something odd') &&
+        redactSecrets('https://x?key=AIzaSyA1234567890123456789012345').includes('[key removed]');
+      return {
+        passed: ok,
+        expected: 'Each Gemini failure maps to a distinct, clear message; the log keeps the real error without secrets',
+        actual: `kinds=${[notFound, badKey, quota, denied, net, other].map((f) => f.kind).join(',')}`,
+        signals: ['ai:gemini_errors'],
       };
     }
   );
