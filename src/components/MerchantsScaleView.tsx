@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { useFormErrors } from '../formErrors';
 import { copyText } from '../copyText';
 import {
   Activity,
@@ -125,7 +126,8 @@ export function MerchantsScaleView({
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  useToast(errorBanner, 'error');
+  const formRoot = useRef<HTMLDivElement | null>(null);
+  useFormErrors(formRoot, errorBanner);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   useToast(statusBanner, 'success');
   const [revealedKey, setRevealedKey] = useState<{
@@ -863,7 +865,7 @@ export function MerchantsScaleView({
     : '';
 
   return (
-    <div className="space-y-6">
+    <div ref={formRoot} className="space-y-6">
       {/* Header Row */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">

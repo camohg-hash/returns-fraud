@@ -92,16 +92,26 @@ function maskClientIp(ip: string): string {
   return 'masked';
 }
 
-function resolveBucketKey(clientIp: string, rmsSource: string): string {
-  switch (activeRateLimitConfig.key_scope) {
-    case 'rms_source':
-      return `src:${rmsSource}`;
-    case 'ip':
-      return `ip:${clientIp}`;
-    case 'ip_and_source':
-    default:
-      return `${rmsSource}@${clientIp}`;
+// API-03: the X-RMS-Source header is written by the caller, so it must never decide which bucket is used.
+// Every scope is counted per real connection address; the source name is only a label.
+function resolveBucketKey(clientIp: string, _rmsSource: string): string {
+  return `ip:${clientIp}`;
+}
+
+// API-03: a second limit per API key, so one key cannot use everyone's allowance from many addresses.
+const keyWindows = new Map<string, { startedMs: number; count: number }>();
+export function consumeKeyBudget(keyId: string, limitPerMinute: number): { allowed: boolean; retryAfterSeconds: number } {
+  const now = Date.now();
+  let w = keyWindows.get(keyId);
+  if (!w || now - w.startedMs >= 60_000) {
+    w = { startedMs: now, count: 0 };
+    keyWindows.set(keyId, w);
+    if (keyWindows.size > 5000) {
+      for (const [k, v] of keyWindows) if (now - v.startedMs >= 60_000) keyWindows.delete(k);
+    }
   }
+  w.count += 1;
+  return { allowed: w.count <= limitPerMinute, retryAfterSeconds: Math.max(1, Math.ceil((w.startedMs + 60_000 - now) / 1000)) };
 }
 
 function refillBucket(bucket: InternalTokenBucket, now: number): void {

@@ -16,7 +16,8 @@ interface ToastItem {
 }
 
 const MAX_VISIBLE = 5;
-const DURATION_MS: Record<ToastKind, number> = { success: 3500, info: 3500, warning: 6000, error: 7000 };
+// 0 = stays until the person closes it or the problem is fixed (UX-01). Errors never disappear on their own.
+const DURATION_MS: Record<ToastKind, number> = { success: 6000, info: 5000, warning: 8000, error: 0 };
 
 let items: ToastItem[] = [];
 let nextId = 1;
@@ -43,13 +44,20 @@ function show(kind: ToastKind, message: string) {
   if (existing) {
     const t = timers.get(existing.id);
     if (t !== undefined) window.clearTimeout(t);
-    timers.set(existing.id, window.setTimeout(() => dismiss(existing.id), DURATION_MS[kind]));
+    if (DURATION_MS[kind] > 0) timers.set(existing.id, window.setTimeout(() => dismiss(existing.id), DURATION_MS[kind]));
     return;
   }
   const id = nextId++;
   items = [...items, { id, kind, message: text }].slice(-MAX_VISIBLE);
-  timers.set(id, window.setTimeout(() => dismiss(id), DURATION_MS[kind]));
+  if (DURATION_MS[kind] > 0) timers.set(id, window.setTimeout(() => dismiss(id), DURATION_MS[kind]));
   emit();
+}
+
+/** Closes a toast with exactly this text (used when the problem it reported is fixed). */
+function dismissMessage(kind: ToastKind, message: string) {
+  const text = String(message ?? '').trim().slice(0, 300);
+  const found = items.find((i) => i.kind === kind && i.message === text);
+  if (found) dismiss(found.id);
 }
 
 export const toast = {
@@ -124,6 +132,8 @@ export function useToast(message: string | null | undefined, kind: ToastKind) {
   const last = useRef<string | null>(null);
   useEffect(() => {
     if (message && message !== last.current) show(kind, message);
+    // The problem is gone (the message was cleared): close its error toast too.
+    if (!message && last.current && kind === 'error') dismissMessage(kind, last.current);
     last.current = message || null;
   }, [message, kind]);
 }

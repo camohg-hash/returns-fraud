@@ -490,9 +490,20 @@ export function buildOpenApiSpec(baseUrl: string) {
       '/health': {
         get: {
           tags: ['Discovery'],
-          summary: 'Health check and runtime capabilities',
+          summary: 'Public health check (only {"status":"ok"})',
           responses: {
-            '200': { description: 'Service is healthy and ready to score returns.' },
+            '200': { description: 'Service is up.' },
+          },
+        },
+      },
+      '/health/details': {
+        get: {
+          tags: ['Discovery'],
+          summary: 'Runtime details (Platform Administrator signed in with the 6-digit code)',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          responses: {
+            '200': { description: 'Auth mode, policy summary, limits and endpoint list.' },
+            '403': { description: 'Administrator sign-in required.' },
           },
         },
       },

@@ -81,6 +81,46 @@ if(phase==='post'){
   r=await call('DELETE','/api/notes/'+nid,{token:A}); ok('notes: another person cannot delete it',r.s===403,String(r.s));
   r=await call('DELETE','/api/notes/'+nid,{token:AN}); ok('notes: author deletes own note',r.s===200,String(r.s));
   r=await call('GET','/api/notes?requestId=REQ-1',{token:A}); ok('notes: deleted note is gone',r.j.notes.length===0);
+  // ---- Module 4: server and API security
+  const OP={'x-operator-token':A};
+  const sh2=await call('POST','/api/tenants',{token:A,body:{name:'Sec Shop',domain:'sec-shop.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); const ss={id:sh2.j.tenant.merchantId,key:sh2.j.initialApiKey};
+  r=await call('POST','/api/console/try',{body:{method:'GET',path:'/api/v1/decisions'}}); ok('API-01: console read needs sign-in',r.s===401,String(r.s));
+  r=await call('POST','/api/console/try',{body:{method:'POST',path:'/api/v1/returns/score',body:mk({merchant_id:ss.id})}}); ok('API-02: console submit needs sign-in',r.s===401,String(r.s));
+  r=await call('POST','/api/console/try',{token:A,body:{method:'POST',path:'/api/v1/returns/score',idempotencyKey:'tst-'+Date.now(),body:mk({merchant_id:ss.id})}});
+  const tdec=r.j.decision; ok('API-02: console test return is scored',r.s===200&&tdec,JSON.stringify([r.s,r.j]).slice(0,160));
+  const led=await call('GET','/api/v1/decisions?limit=5&merchant_id='+ss.id,{key:PK,hdr:OP}); ok('API-02: console return is marked as test',led.j.decisions?.[0]?.source?.startsWith('test:'),JSON.stringify(led.j).slice(0,200));
+  const tl=await call('GET','/api/tenants',{token:A}); const row=tl.j.tenants.find(t=>t.merchantId===ss.id); ok('API-02: test return is not counted as shop activity',row.metrics.evaluatedReturns===0,String(row.metrics.evaluatedReturns));
+  const rem=[];for(let i=0;i<4;i++){const x=await call('GET','/api/v1/signals',{key:PK,hdr:{'x-forwarded-for':'8.8.8.'+i,'x-rms-source':'fake-'+i}});rem.push(Number(x.h.get('x-ratelimit-remaining')));}
+  ok('API-03: faking X-Forwarded-For or the source name does not skip the limit',rem[3]<rem[0],rem.join(','));
+  r=await call('PUT','/api/v1/policy',{key:PK,body:{manualReviewThreshold:20,denyThreshold:60}}); ok('API-04: master key alone cannot change rules',r.s===403&&r.j.error_code==='ADMIN_SIGNIN_REQUIRED',JSON.stringify([r.s,r.j]).slice(0,160));
+  r=await call('DELETE','/api/v1/events',{key:PK}); ok('API-04: master key alone cannot delete events',r.s===403,String(r.s));
+  r=await call('PUT','/api/v1/rate-limit',{key:PK,body:{enabled:false}}); ok('API-04: master key alone cannot change the rate limit',r.s===403,String(r.s));
+  r=await call('POST','/api/v1/policy/reset',{key:PK}); ok('API-04: master key alone cannot reset rules',r.s===403,String(r.s));
+  r=await call('PUT','/api/v1/policy',{key:PK,hdr:OP,body:{manualReviewThreshold:30,denyThreshold:70}}); ok('API-04: signed-in administrator can change rules',r.s===200,JSON.stringify([r.s,r.j]).slice(0,160));
+  await call('POST','/api/v1/policy/reset',{key:PK,hdr:OP});
+  r=await call('PUT','/api/v1/policy',{key:PK,hdr:{'x-operator-token':AN},body:{manualReviewThreshold:30,denyThreshold:70}}); ok('API-04: another signed-in role cannot change rules',r.s===403,String(r.s));
+  ok('API-04: refusals and changes are logged',/scope_denied/.test(psql("SELECT string_agg(action, ',') FROM rbac_audit"))&&/api_admin_action/.test(psql("SELECT string_agg(action, ',') FROM rbac_audit")));
+  for(const [m,pth] of [['GET','/api/v1/decisions?merchant_id=other'],['PUT','/api/v1/policy'],['DELETE','/api/v1/events'],['DELETE','/api/v1/decisions'],['PUT','/api/v1/rate-limit'],['GET','/api/v1/health/details']]){
+    r=await call(m,pth,{key:ss.key,body:m==='PUT'?{}:undefined});
+    ok(`API-05: shop key cannot ${m} ${pth.split('?')[0]}`,(m==='GET'&&pth.startsWith('/api/v1/decisions'))?(r.s===200&&r.j.decisions.every(d=>(d.merchant_id??ss.id)===ss.id)):r.s===403,String(r.s));
+  }
+  r=await call('GET','/api/v1/health'); const hk2=[...r.h.keys()];
+  ok('API-06: security headers are set',r.h.get('x-frame-options')==='DENY'&&r.h.get('x-content-type-options')==='nosniff'&&r.h.get('referrer-policy')==='no-referrer');
+  ok('API-06: the server does not announce Express',!r.h.get('x-powered-by'));
+  for(const f of ['/server.ts','/package.json','/.env','/src/server/rbacAuth.ts','/src/server/migrations.ts','/scripts/backup.sh','/scripts/test-integration.sh','/tests/integration.mjs','/vite.config.ts','/tsconfig.json','/.git/config','/data/sample_returns.json','/.github/workflows/tests.yml','/%2e%2e/server.ts','/src/server/../server/db.ts']){
+    const x=await fetch(BASE+f); const t=await x.text(); ok('API-08: '+f+' is not served',x.status===404||(!t.includes('import ')&&!t.includes('#!/')&&!t.includes('FRAUD_AGENT')),x.status+' '+t.slice(0,40));
+  }
+  r=await call('GET','/api/v1/health'); ok('API-10: public health shows only ok',JSON.stringify(r.j)==='{"status":"ok"}',JSON.stringify(r.j));
+  r=await call('GET','/api/v1/health/details',{key:PK}); ok('API-10: details refused without administrator sign-in',r.s===403,String(r.s));
+  r=await call('GET','/api/v1/health/details',{key:PK,hdr:OP}); ok('API-10: administrator sees details',r.s===200&&r.j.active_policy_summary,String(r.s));
+  r=await call('GET','/api/tenants'); ok('API-11: shop list needs sign-in',r.s===401,String(r.s));
+  r=await call('GET','/api/tenants',{token:T}); ok('API-11: a merchant user with no shop sees no shops',r.s===200&&r.j.tenants.length===0,JSON.stringify(r.j).slice(0,120));
+  r=await call('GET','/api/tenants',{token:A}); ok('API-11: administrator sees all shops and key prefixes',r.s===200&&r.j.tenants.length>=2&&r.j.tenants[0].apiKeys[0].keyPrefix,String(r.s));
+  // API-09: start-up check
+  const run=(env)=>{try{execFileSync('npx',['tsx','scripts/check-env.ts'],{env:{PATH:process.env.PATH,DOTENV_CONFIG_PATH:'/nonexistent.env',...env},stdio:'pipe'});return 0}catch(e){return e.status}};
+  ok('API-09: check fails with no secrets',run({})===1);
+  ok('API-09: check fails with a short secret',run({FRAUD_AGENT_API_KEY:'short',RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===1);
+  ok('API-09: check passes with all three',run({FRAUD_AGENT_API_KEY:'k'.repeat(30),RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===0);
   // ---- changes are logged
   const audit=psql("SELECT string_agg(action, ',') FROM rbac_audit"); for(const a of ['account_edited','account_deleted','shop_edited','shop_deleted','note_edited','note_deleted']) ok('log: '+a+' is in the audit trail',audit.includes(a));
   // ---- CODE-02

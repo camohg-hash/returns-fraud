@@ -476,7 +476,7 @@ const ENDPOINTS: EndpointSpec[] = [
     path: '/api/v1/health',
     summary: 'Health & capabilities',
     description:
-      'Unauthenticated service health check returning auth mode, active policy summary, and rate-limit quota.',
+      'Public service check: it answers only {"status":"ok"}. Auth mode, policy summary and limits are on /api/v1/health/details for the signed-in administrator.',
     supportsBody: false,
   },
   {
@@ -599,7 +599,12 @@ export function RestApiView({
     try {
       const consoleHeaders = buildConsoleHeaders();
       const [healthRes, ledgerRes, rlRes] = await Promise.all([
-        fetch('/api/v1/health'),
+        // The details page is for the signed-in administrator only; the public page just says "ok".
+        fetch('/api/console/try', {
+          method: 'POST',
+          headers: consoleHeaders,
+          body: JSON.stringify({ method: 'GET', path: '/api/v1/health/details', sourceHeader: 'api-explorer' }),
+        }),
         fetch('/api/console/try', {
           method: 'POST',
           headers: consoleHeaders,
