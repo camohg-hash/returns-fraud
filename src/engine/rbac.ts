@@ -186,7 +186,8 @@ export interface RbacAuditRecord {
     | 'shop_edited'
     | 'shop_deleted'
     | 'note_edited'
-    | 'note_deleted';
+    | 'note_deleted'
+    | 'api_admin_action';
   targetId: string;
   summary: string;
   createdAt: string;

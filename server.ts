@@ -1,5 +1,7 @@
 import 'dotenv/config';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { resolveRoutingInstruction, isCanonicalReturnRequest, validateCanonicalRequest } from './src/server/routingChecks.ts';
+import { assertRequiredSecrets } from './src/server/startupChecks.ts';
 import { registerRecordRoutes } from './src/server/recordRoutes.ts';
 import { log, recordRequestMetric, getMetrics, setAlertSender, sendAlert } from './src/server/logger.ts';
 import type { AuthenticatedUser, RbacPermission } from './src/engine/rbac.ts';
@@ -39,7 +41,7 @@ import {
 } from './src/server/billing.ts';
 import { registerWebhookReplayPersistence, signWebhook, verifyWebhook } from './src/server/webhookSecurity.ts';
 import type { WebhookCheck } from './src/server/webhookSecurity.ts';
-import { registerRateLimitPersistence } from './src/server/rateLimiter.ts';
+import { consumeKeyBudget, registerRateLimitPersistence } from './src/server/rateLimiter.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -249,6 +251,8 @@ const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const VALID_ACTIONS = new Set<DecisionAction>(['approve', 'manual_review', 'deny']);
 const VALID_DOMAINS = new Set<SignalDomain>(['core', 'return_abuse', 'refund_fraud']);
 
+const requestContext = new AsyncLocalStorage<{ isTest: boolean }>();
+
 interface ApiRequest extends Request {
   rawBody?: Buffer;
   apiRequestId?: string;
@@ -256,6 +260,11 @@ interface ApiRequest extends Request {
   tenantKeyId?: string;
   /** True when a signed-in operator (not just an API key) made the call. */
   operatorVerified?: boolean;
+  /** True when the signed-in operator is the MFA-verified Platform Administrator. */
+  operatorAdmin?: boolean;
+  operatorId?: string;
+  /** Console/trial data: saved, but marked as test and never counted as real shop activity. */
+  isTestData?: boolean;
 }
 
 interface WebhookDeliveryLog {
@@ -286,6 +295,8 @@ interface DecisionLedgerRecord {
   request: ReturnRequest;
   /** Which shop's API key sent this return (null for the platform key). */
   merchant_id?: string | null;
+  /** API-02: trial data sent from the console. Never counted as real shop activity. */
+  is_test?: boolean;
 }
 
 interface CachedIdempotencyResponse {
@@ -840,9 +851,10 @@ function returnsInCall(req: Request): number {
   return Math.max(1, n);
 }
 
+// API-03: the caller's address is the real connection address. Express only reads X-Forwarded-For when
+// 'trust proxy' is set (TRUSTED_PROXIES, or one hop in production behind https), so a caller cannot invent it.
 function getClientIp(req: Request): string {
-  const forwarded = req.header('x-forwarded-for')?.split(',')[0]?.trim();
-  return forwarded || req.ip || req.socket.remoteAddress || 'unknown';
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function getIdempotencyKey(req: Request): string | null {
@@ -1131,6 +1143,12 @@ function sanitizeRuleConfig(
   return merged;
 }
 
+/** Trial (console) returns are saved but never counted as a shop's real activity. */
+function recordRealTenantMetric(merchantId: string | undefined, decision: Decision, latencyMs: number): void {
+  if (requestContext.getStore()?.isTest) return;
+  recordTenantDecisionMetric(merchantId, decision, latencyMs);
+}
+
 function recordDecision(params: {
   source: string;
   endpoint: string;
@@ -1155,11 +1173,17 @@ function recordDecision(params: {
     request: params.request,
     merchant_id: params.merchantId ?? null,
   };
+  const isTest = Boolean(requestContext.getStore()?.isTest);
+  if (isTest) {
+    entry.is_test = true;
+    entry.source = `test:${entry.source}`.slice(0, 80);
+  }
   decisionLedger.unshift(entry);
   if (decisionLedger.length > MAX_DECISION_LEDGER) {
     decisionLedger.length = MAX_DECISION_LEDGER;
   }
   const signingSecret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
+  if (isTest) return entry; // trial data never sends real alerts or emails
   if (params.decision.action === 'deny') {
     triggerDenyEmailWebhooks({
       decision: params.decision,
@@ -1191,6 +1215,7 @@ async function startServer() {
   // Database first: everything below reads from the stores it loads.
   assertEncryptionConfigured();
   assertSessionSecretConfigured();
+  assertRequiredSecrets(); // API-09: no master key or webhook secret = no start
   registerAuthPersistence();
   registerTenantPersistence();
   registerDenyAlertPersistence();
@@ -1207,6 +1232,12 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
   app.disable('x-powered-by');
+  // TRUSTED_PROXIES: a number of proxy hops (for example 1), or a comma list of proxy addresses / ranges.
+  // Empty = trust nothing, so X-Forwarded-For from callers is ignored.
+  const trustedProxies = (process.env.TRUSTED_PROXIES ?? '').trim();
+  if (trustedProxies) {
+    app.set('trust proxy', /^\d+$/.test(trustedProxies) ? Number(trustedProxies) : trustedProxies.split(',').map((x) => x.trim()));
+  }
   const isProduction = process.env.NODE_ENV === 'production';
 
   // AUTH-07: in production everything must use https. Plain http requests are sent to the https
@@ -1217,7 +1248,7 @@ async function startServer() {
     if (!/^https:\/\//i.test(appUrl)) {
       log.warn('insecure_app_url', { message: 'APP_URL must start with https:// in production; http requests are NOT being redirected.' });
     } else {
-      app.set('trust proxy', 1);
+      if (!trustedProxies) app.set('trust proxy', 1);
       app.use((req: Request, res: Response, next: NextFunction) => {
         if (req.secure || req.header('x-forwarded-proto') === 'https') {
           next();
@@ -1501,6 +1532,17 @@ async function startServer() {
       return;
     }
 
+    // API-03: a limit for this key on its own, whatever addresses it is used from.
+    {
+      const perKey = Number(process.env.API_KEY_RATE_PER_MINUTE ?? 600);
+      const budget = consumeKeyBudget(`platform:${crypto.createHash('sha256').update(candidateKey).digest('hex').slice(0, 12)}`, Number.isFinite(perKey) && perKey > 0 ? perKey : 600);
+      if (!budget.allowed) {
+        res.setHeader('Retry-After', String(budget.retryAfterSeconds));
+        sendApiError(req, res, 429, 'KEY_RATE_LIMITED', `This API key exceeded its limit. Retry in ${budget.retryAfterSeconds}s.`);
+        return;
+      }
+    }
+
     // Optional explicit X-Merchant-Id scoping for global/operator callers
     const headerMerchant = (req.header('x-merchant-id') || '').trim().toLowerCase();
     if (headerMerchant && MERCHANT_ID_REGEX.test(headerMerchant)) {
@@ -1563,6 +1605,10 @@ async function startServer() {
     );
 
     req.operatorVerified = Boolean(verifiedOperator);
+    req.operatorAdmin = isMfaVerifiedOperator;
+    req.operatorId = verifiedOperator?.userId;
+    // Only a signed-in operator can mark a call as trial data (the console does this for explorer calls).
+    req.isTestData = Boolean(verifiedOperator) && req.header('x-test-data') === 'true';
     res.setHeader('X-Sandbox-Enforced', 'true');
     res.setHeader(
       'X-Sandbox-Mode',
@@ -3120,7 +3166,12 @@ async function startServer() {
       merchantIdFilter = (actor.storeId || '').trim().toLowerCase() || '__no_access__';
     }
 
-    const { tenants, fleet } = listMerchantTenants({ merchantIdFilter });
+    const { tenants: allTenants, fleet } = listMerchantTenants({ merchantIdFilter });
+    // API-11: only the administrator sees key prefixes.
+    const seesKeys = isPlatformAdminActor(actor);
+    const tenants = seesKeys
+      ? allTenants
+      : allTenants.map((t) => ({ ...t, apiKeys: t.apiKeys.map((k) => ({ ...k, keyPrefix: '' })) }));
     res.json({ ok: true, tenants, fleet });
   });
 
@@ -3747,6 +3798,10 @@ async function startServer() {
     if (params.merchantId) {
       headers['X-Merchant-Id'] = params.merchantId;
     }
+    // API-02: calls from the API explorer are trial data. Only the Batch screen's real save is live.
+    if (params.sourceHeader !== 'batch-console') {
+      headers['X-Test-Data'] = 'true';
+    }
 
     const apiKey = getConfiguredSecret('FRAUD_AGENT_API_KEY');
     if (apiKey) {
@@ -4078,8 +4133,56 @@ async function startServer() {
     sendApiError(req, res, 403, 'FORBIDDEN', 'This route is not available to a shop API key. Use the platform key.');
   });
 
-  // Discovery: Health & Runtime Capabilities
-  app.get('/api/v1/health', (req: ApiRequest, res: Response) => {
+  // API-04: changing the fraud rules, the rate limit, or deleting history needs the signed-in Platform
+  // Administrator (with the 6-digit code). The master API key only sends returns. Every attempt is logged.
+  const ADMIN_ONLY_API = new Set([
+    'PUT /policy',
+    'POST /policy/reset',
+    'DELETE /events',
+    'DELETE /decisions',
+    'PUT /rate-limit',
+    'POST /rate-limit/reset',
+    'PUT /sandbox-rules',
+    'GET /health/details',
+  ]);
+  app.use('/api/v1', (req: ApiRequest, res: Response, next: NextFunction) => {
+    const route = `${req.method} ${req.path.replace(/\/+$/, '')}`;
+    if (ADMIN_ONLY_API.has(route)) {
+      const who = req.operatorId ?? req.merchantId ?? 'api_key';
+      if (!req.operatorAdmin) {
+        recordRbacAudit({
+          actorUid: 'api',
+          actorUserId: who,
+          actorRole: 'merchant_user',
+          action: 'scope_denied',
+          targetId: route.slice(0, 120),
+          summary: `Refused ${route}: Platform Administrator sign-in with the 6-digit code is required (caller: ${who}).`,
+        });
+        sendApiError(req, res, 403, 'ADMIN_SIGNIN_REQUIRED', 'This action needs the Platform Administrator signed in with the 6-digit code. The API key alone is not enough.');
+        return;
+      }
+      if (route !== 'GET /health/details') {
+        recordRbacAudit({
+          actorUid: 'api',
+          actorUserId: who,
+          actorRole: 'store_manager',
+          action: 'api_admin_action',
+          targetId: route.slice(0, 120),
+          summary: `Administrator ${who} ran ${route} through the API.`,
+        });
+      }
+    }
+    // Trial data (console) is tracked through the whole request, so the ledger can mark it as test.
+    requestContext.run({ isTest: Boolean(req.isTestData) }, next);
+  });
+
+  // Discovery: Health & Runtime Capabilities.
+  // API-10: the public answer says only that the service is up. Details are in /health/details (administrator only).
+  app.get('/api/v1/health', (_req: ApiRequest, res: Response) => {
+    res.json({ status: 'ok' });
+  });
+
+  app.get('/api/v1/health/details', (req: ApiRequest, res: Response) => {
     const apiKeyConfigured = Boolean(getConfiguredSecret('FRAUD_AGENT_API_KEY'));
     const baseUrl = resolveBaseUrl(req);
     const rlCfg = getActiveRateLimitConfig();
@@ -4785,7 +4888,7 @@ async function startServer() {
       );
       const latencyMs = Number((performance.now() - start).toFixed(2));
 
-      recordTenantDecisionMetric(eventShop.merchantId, decision, latencyMs);
+      recordRealTenantMetric(eventShop.merchantId, decision, latencyMs);
       const ledgerEntry = recordDecision({
         merchantId: eventShop.merchantId ?? null,
         source: sourceName,
@@ -4916,7 +5019,7 @@ async function startServer() {
         const routingAction = resolveRoutingInstruction(decision, undefined);
         const itemLatency = Number((performance.now() - itemStart).toFixed(2));
 
-        recordTenantDecisionMetric(itemShop.merchantId, decision, itemLatency);
+        recordRealTenantMetric(itemShop.merchantId, decision, itemLatency);
         const ledgerEntry = recordDecision({
           merchantId: itemShop.merchantId ?? null,
           source: sourceName,
@@ -5154,7 +5257,7 @@ async function startServer() {
         body.routingPolicy as Partial<RmsRoutingPolicy> | undefined
       );
       const latencyMs = Number((performance.now() - start).toFixed(2));
-      recordTenantDecisionMetric(resolvedMerchantId, decision, latencyMs);
+      recordRealTenantMetric(resolvedMerchantId, decision, latencyMs);
 
       const source =
         typeof body.source === 'string' && body.source.trim().length > 0
@@ -5400,7 +5503,7 @@ async function startServer() {
       const decisionIds: string[] = [];
       decisions.forEach((dec, idx) => {
         const routingAction = resolveRoutingInstruction(dec, routingPolicyObj);
-        recordTenantDecisionMetric(shopOfItem[idx], dec, perItemLatency);
+        recordRealTenantMetric(shopOfItem[idx], dec, perItemLatency);
         const entry = recordDecision({
           merchantId: shopOfItem[idx] ?? null,
           source,
@@ -5624,7 +5727,7 @@ async function startServer() {
       normalizedRequest = sanitizeAndScanReturnRequest(normalizedRequest).sanitizedRequest;
       const agent = new ReturnsFraudAgent(effectiveConfig);
       const decision = agent.process(normalizedRequest);
-      recordTenantDecisionMetric(hookShop.merchantId, decision, Number((performance.now() - start).toFixed(2)));
+      recordRealTenantMetric(hookShop.merchantId, decision, Number((performance.now() - start).toFixed(2)));
       const routingAction = resolveRoutingInstruction(
         decision,
         body.routingPolicy as Partial<RmsRoutingPolicy> | undefined
@@ -5883,7 +5986,7 @@ async function startServer() {
   // configuration, documents, test data, version history and secrets are never served,
   // however the path is written (encoded dots, double slashes, upper case ...).
   const BLOCKED_PATH =
-    /^\/(server\.ts|package(-lock)?\.json|tsconfig[^/]*|vite\.config\.[^/]*|eslint\.config\.[^/]*|\.[^/]*|audit-[^/]*|src\/server(\/|$)|node_modules\/(?!\.vite\/)|dist\/[^?]*\.map)/i;
+    /^\/(server\.ts|package(-lock)?\.json|tsconfig[^/]*|vite\.config\.[^/]*|eslint\.config\.[^/]*|\.[^/]*|audit-[^/]*|scripts(\/|$)|tests?(\/|$)|data(\/|$)|docs?(\/|$)|backups?(\/|$)|src\/server(\/|$)|node_modules\/(?!\.vite\/)|dist\/[^?]*\.map)/i;
   const BLOCKED_EXT = /\.(md|mdx|docx?|xlsx?|tsv|csv|mjs|cjs|sql|log|pem|key|crt|p12|bak|env|ya?ml|toml|lock)$/i;
   app.use((req: Request, res: Response, next: NextFunction) => {
     let decoded = req.path;
@@ -6111,8 +6214,11 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
     setTimeout(() => process.exit(1), 1500); // the process manager restarts it
   });
 
-  app.listen(port, '0.0.0.0', () => {
-    log.info('server_started', { port, node: process.version });
+  // API-07: on a developer laptop the server listens on the laptop only. Set HOST=0.0.0.0 to open it to the
+  // network on purpose. In production it listens on all addresses (it sits behind the hosting platform).
+  const host = (process.env.HOST ?? '').trim() || (isProduction ? '0.0.0.0' : '127.0.0.1');
+  app.listen(port, host, () => {
+    log.info('server_started', { port, host, node: process.version });
   });
 }
 

@@ -43,3 +43,6 @@
 }
 .toast-enter { animation: toast-in 160ms ease-out; }
 @media (prefers-reduced-motion: reduce) { .toast-enter { animation: none; } }
+
+/* UX-01: a field that has an error */
+.field-invalid { border-color: rgb(239 68 68 / 0.8) !important; box-shadow: 0 0 0 1px rgb(239 68 68 / 0.4); }

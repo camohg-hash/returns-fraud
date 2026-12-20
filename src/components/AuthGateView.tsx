@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useFormErrors } from '../formErrors';
 import { copyText } from '../copyText';
 import type { FormEvent } from 'react';
 import {
@@ -179,7 +180,8 @@ export function AuthGateView({
   const [inviteInfo, setInviteInfo] = useState<{ email: string; role: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useToast(error, 'error');
+  const formRoot = useRef<HTMLElement | null>(null);
+  useFormErrors(formRoot, error);
   const [notice, setNotice] = useState<string | null>(null);
   useToast(notice, 'success');
   const [submitting, setSubmitting] = useState(false);
@@ -775,7 +777,7 @@ export function AuthGateView({
   }
 
   return (
-    <main className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
+    <main ref={formRoot} className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
       <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6">
         <div className="flex justify-center mb-5">
           <TuduLogo size="md" />

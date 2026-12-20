@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useFormErrors } from '../formErrors';
 import { copyText } from '../copyText';
 import type { FormEvent } from 'react';
 import {
@@ -118,7 +119,8 @@ export function AccessControlView({
   const [auditEvents, setAuditEvents] = useState<RbacAuditRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useToast(error, 'error');
+  const formRoot = useRef<HTMLDivElement | null>(null);
+  useFormErrors(formRoot, error);
   const [feedback, setFeedback] = useState<string | null>(null);
   useToast(feedback, 'success');
 
@@ -833,7 +835,7 @@ export function AccessControlView({
   const currentRoleDef = ROLE_DEFINITIONS[currentUser.role];
 
   return (
-    <div className="space-y-6">
+    <div ref={formRoot} className="space-y-6">
       {/* Active Session Summary Strip */}
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
