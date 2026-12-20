@@ -6,10 +6,8 @@ import type { Decision, ReturnRegion, ReturnRequest, RuleConfig } from '../engin
 import {
   MERCHANT_NAME_MAX_LEN,
   MERCHANT_NAME_MIN_LEN,
+  normalizeStoreDomain,
   ONBOARDING_READ_ONLY_SCOPES,
-  STORE_DOMAIN_MAX_LEN,
-  STORE_DOMAIN_MIN_LEN,
-  STORE_DOMAIN_REGEX,
   enforceMerchantOnboardingScopes,
 } from '../engine/rbac.ts';
 import type { OnboardingReadOnlyScope } from '../engine/rbac.ts';
@@ -68,6 +66,10 @@ interface StoredMerchantTenant {
   flaggedExposureUsd: number;
   riskScoreSum: number;
   latenciesMs: number[];
+  /** Returns scored in one calendar month (month = YYYY-MM). */
+  returnsUsage?: { month: string; count: number };
+  /** A plan change takes effect on the request rate from the next minute (SHOP-09). */
+  pendingQuota?: { quota: MerchantQuotaConfig; effectiveAtMs: number };
   createdAt: string;
   updatedAt: string;
 }
@@ -105,7 +107,8 @@ function mintHashedApiKey(
   slug: string,
   label: string,
   scopes: OnboardingReadOnlyScope[],
-  nowIso: string
+  nowIso: string,
+  expiresAt: string | null = null
 ): { stored: StoredTenantApiKey; plaintext: string } {
   const randomSecret = crypto.randomBytes(24).toString('hex');
   const shortSlug = slug.replace(/[^a-z0-9]/g, '').slice(0, 10) || 'mch';
@@ -120,11 +123,22 @@ function mintHashedApiKey(
     status: 'active',
     createdAt: nowIso,
     lastUsedAt: null,
+    expiresAt,
   };
   return { stored, plaintext };
 }
 
 function refillTenantBucket(tenant: StoredMerchantTenant, nowMs: number): void {
+  if (tenant.pendingQuota && nowMs >= tenant.pendingQuota.effectiveAtMs) {
+    // Fill up to the moment of the change at the old rate, then switch to the new plan's rate.
+    const at = tenant.pendingQuota.effectiveAtMs;
+    const oldRate = tenant.quota.requestsPerMinute / 60_000;
+    tenant.bucket.tokens = Math.min(tenant.quota.burstCapacity, tenant.bucket.tokens + Math.max(0, at - tenant.bucket.lastRefillMs) * oldRate);
+    tenant.bucket.lastRefillMs = Math.max(tenant.bucket.lastRefillMs, at);
+    tenant.quota = tenant.pendingQuota.quota;
+    tenant.bucket.tokens = Math.min(tenant.bucket.tokens, tenant.quota.burstCapacity);
+    tenant.pendingQuota = undefined;
+  }
   const windowMs = 60_000;
   const refillPerMs = tenant.quota.requestsPerMinute / windowMs;
   const elapsed = Math.max(0, nowMs - tenant.bucket.lastRefillMs);
@@ -139,6 +153,14 @@ function refillTenantBucket(tenant: StoredMerchantTenant, nowMs: number): void {
     tenant.bucket.windowStartedMs = nowMs;
     tenant.bucket.requestsInWindow = 0;
   }
+}
+
+function monthKey(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 7);
+}
+
+function currentMonthUsage(tenant: StoredMerchantTenant, nowMs: number): number {
+  return tenant.returnsUsage && tenant.returnsUsage.month === monthKey(nowMs) ? tenant.returnsUsage.count : 0;
 }
 
 function computeP95(samples: number[]): number {
@@ -185,6 +207,7 @@ function toPublicTenant(tenant: StoredMerchantTenant, nowMs = Date.now()): Merch
       totalRequests: tenant.bucket.totalRequests,
       throttledRequests: tenant.bucket.throttledRequests,
       remainingTokens,
+      returnsThisMonth: currentMonthUsage(tenant, nowMs),
       utilizationPct,
       avgRiskScore:
         tenant.evaluatedReturns > 0
@@ -328,7 +351,9 @@ export function authenticateTenantApiKey(
     for (const key of tenant.apiKeys) {
       if (key.status !== 'active') continue;
       if (timingSafeHexEquals(incomingHash, key.keyHash)) {
-        key.lastUsedAt = nowIso;
+        if (key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) return null; // expired key
+        // Record "last used" at most once a minute so normal traffic does not rewrite the shop every call.
+        if (!key.lastUsedAt || Date.now() - Date.parse(key.lastUsedAt) > 60_000) key.lastUsedAt = nowIso;
         return { tenant: toPublicTenant(tenant), keyId: key.keyId };
       }
     }
@@ -363,25 +388,25 @@ export function provisionMerchantTenant(input: {
     };
   }
 
-  const cleanDomain = typeof input.domain === 'string' ? input.domain.trim().toLowerCase() : '';
-  if (
-    cleanDomain.length < STORE_DOMAIN_MIN_LEN ||
-    cleanDomain.length > STORE_DOMAIN_MAX_LEN ||
-    !STORE_DOMAIN_REGEX.test(cleanDomain)
-  ) {
-    return {
-      ok: false,
-      status: 400,
-      error: 'Store domain must be 3–120 valid domain characters (letters, numbers, dots, hyphens).',
-    };
+  const domainCheck = normalizeStoreDomain(input.domain);
+  if (!domainCheck.ok) {
+    return { ok: false, status: 400, error: domainCheck.error };
   }
+  const cleanDomain = domainCheck.domain;
 
   for (const existing of tenantsById.values()) {
     if (existing.domain === cleanDomain) {
       return {
         ok: false,
         status: 409,
-        error: `A merchant tenant for domain "${cleanDomain}" already exists.`,
+        error: `A shop for the domain "${cleanDomain}" already exists.`,
+      };
+    }
+    if (existing.name.trim().toLowerCase() === cleanName.toLowerCase()) {
+      return {
+        ok: false,
+        status: 409,
+        error: `A shop named "${existing.name}" already exists. Choose a different name.`,
       };
     }
   }
@@ -394,14 +419,18 @@ export function provisionMerchantTenant(input: {
     };
   }
 
-  const planTier: MerchantPlanTier = isValidMerchantPlanTier(input.planTier)
-    ? input.planTier
-    : 'growth';
-
-  const region: ReturnRegion =
-    typeof input.region === 'string' && VALID_REGIONS.has(input.region as ReturnRegion)
-      ? (input.region as ReturnRegion)
-      : 'Northeast';
+  // A missing plan or region gets the default; a wrong one is refused (it is not silently replaced).
+  if (input.planTier !== undefined && input.planTier !== null && input.planTier !== '' && !isValidMerchantPlanTier(input.planTier)) {
+    return { ok: false, status: 400, error: 'Plan must be starter, growth or enterprise.' };
+  }
+  if (
+    input.region !== undefined && input.region !== null && input.region !== '' &&
+    !(typeof input.region === 'string' && VALID_REGIONS.has(input.region as ReturnRegion))
+  ) {
+    return { ok: false, status: 400, error: `Region must be one of: ${Array.from(VALID_REGIONS).join(', ')}.` };
+  }
+  const planTier: MerchantPlanTier = isValidMerchantPlanTier(input.planTier) ? input.planTier : 'growth';
+  const region: ReturnRegion = (typeof input.region === 'string' && VALID_REGIONS.has(input.region as ReturnRegion) ? input.region : 'Northeast') as ReturnRegion;
 
   // Enforce strict read-only onboarding scopes on every newly provisioned merchant tenant
   const scopeCheck = enforceMerchantOnboardingScopes(input.requestedScopes);
@@ -475,7 +504,7 @@ export function updateMerchantTenant(
     highValueThreshold?: unknown;
   },
   canEditPolicy: boolean
-): { ok: true; tenant: MerchantTenant } | { ok: false; status: number; error: string } {
+): { ok: true; tenant: MerchantTenant; planChange?: { from: MerchantPlanTier; to: MerchantPlanTier } } | { ok: false; status: number; error: string } {
   const cleanId = merchantId.trim().toLowerCase();
   if (!MERCHANT_ID_REGEX.test(cleanId)) {
     return { ok: false, status: 400, error: 'Invalid merchant ID format.' };
@@ -498,6 +527,7 @@ export function updateMerchantTenant(
     };
   }
 
+  let planChange: { from: MerchantPlanTier; to: MerchantPlanTier } | undefined;
   if (patch.status !== undefined) {
     if (!isValidMerchantStatus(patch.status)) {
       return { ok: false, status: 400, error: 'Status must be active or suspended.' };
@@ -509,10 +539,20 @@ export function updateMerchantTenant(
     if (!isValidMerchantPlanTier(patch.planTier)) {
       return { ok: false, status: 400, error: 'Plan tier must be starter, growth, or enterprise.' };
     }
-    const nextQuota = buildQuotaForPlan(patch.planTier);
-    tenant.planTier = patch.planTier;
-    tenant.quota = nextQuota;
-    tenant.bucket.tokens = Math.min(nextQuota.burstCapacity, Math.max(tenant.bucket.tokens, nextQuota.requestsPerMinute));
+    if (patch.planTier !== tenant.planTier) {
+      // SHOP-09: no fresh allowance. Add what has refilled so far at the old rate, keep the tokens left,
+      // cap them at the new burst size, and let the new rate start from the next minute.
+      const nowMs = Date.now();
+      refillTenantBucket(tenant, nowMs);
+      const nextQuota = buildQuotaForPlan(patch.planTier);
+      planChange = { from: tenant.planTier, to: patch.planTier };
+      tenant.planTier = patch.planTier;
+      tenant.bucket.tokens = Math.min(tenant.bucket.tokens, nextQuota.burstCapacity);
+      if (nextQuota.burstCapacity < tenant.quota.burstCapacity) {
+        tenant.quota = { ...tenant.quota, burstCapacity: nextQuota.burstCapacity };
+      }
+      tenant.pendingQuota = { quota: nextQuota, effectiveAtMs: (Math.floor(nowMs / 60_000) + 1) * 60_000 };
+    }
   }
 
   if (wantsPolicyChange) {
@@ -556,14 +596,29 @@ export function updateMerchantTenant(
   }
 
   tenant.updatedAt = new Date().toISOString();
-  return { ok: true, tenant: toPublicTenant(tenant) };
+  return { ok: true, tenant: toPublicTenant(tenant), planChange };
 }
 
+/**
+ * Makes a new key. By default the old keys stop working at once ("replace").
+ * oldKeys: 'revoke_now' (default), 'keep_24h' (old keys stop in 24 hours) or 'keep' (old keys keep working until revoked).
+ */
 export function rotateMerchantApiKey(
   merchantId: string,
-  options?: { label?: unknown; revokeExisting?: boolean }
+  options?: {
+    label?: unknown;
+    oldKeys?: unknown;
+    expiresInDays?: unknown;
+  }
 ):
-  | { ok: true; tenant: MerchantTenant; plaintextKey: string; key: MerchantApiKeySummary }
+  | {
+      ok: true;
+      tenant: MerchantTenant;
+      plaintextKey: string;
+      key: MerchantApiKeySummary;
+      oldKeys: 'revoke_now' | 'keep_24h' | 'keep';
+      affectedKeyIds: string[];
+    }
   | { ok: false; status: number; error: string } {
   const cleanId = merchantId.trim().toLowerCase();
   const tenant = tenantsById.get(cleanId);
@@ -573,11 +628,30 @@ export function rotateMerchantApiKey(
   if (tenant.status !== 'active') {
     return { ok: false, status: 403, error: 'Cannot mint API keys for a suspended merchant tenant.' };
   }
+  const mode = options?.oldKeys === undefined || options.oldKeys === null || options.oldKeys === '' ? 'revoke_now' : options.oldKeys;
+  if (mode !== 'revoke_now' && mode !== 'keep_24h' && mode !== 'keep') {
+    return { ok: false, status: 400, error: 'oldKeys must be revoke_now, keep_24h or keep.' };
+  }
+  let expiresAt: string | null = null;
+  if (options?.expiresInDays !== undefined && options.expiresInDays !== null && options.expiresInDays !== '') {
+    const days = Number(options.expiresInDays);
+    if (!Number.isFinite(days) || days < 1 || days > 3650) {
+      return { ok: false, status: 400, error: 'Key expiry must be between 1 and 3650 days.' };
+    }
+    expiresAt = new Date(Date.now() + Math.round(days) * 86_400_000).toISOString();
+  }
 
   const nowIso = new Date().toISOString();
-  if (options?.revokeExisting) {
-    for (const k of tenant.apiKeys) {
+  const affectedKeyIds: string[] = [];
+  for (const k of tenant.apiKeys) {
+    if (k.status !== 'active') continue;
+    if (mode === 'revoke_now') {
       k.status = 'revoked';
+      affectedKeyIds.push(k.keyId);
+    } else if (mode === 'keep_24h') {
+      const limit = new Date(Date.now() + 24 * 3600_000).toISOString();
+      if (!k.expiresAt || k.expiresAt > limit) k.expiresAt = limit;
+      affectedKeyIds.push(k.keyId);
     }
   }
 
@@ -586,7 +660,7 @@ export function rotateMerchantApiKey(
       ? options.label.trim().slice(0, 60)
       : `Rotated Key (${nowIso.slice(0, 10)})`;
 
-  const { stored, plaintext } = mintHashedApiKey(tenant.slug, label, tenant.scopes, nowIso);
+  const { stored, plaintext } = mintHashedApiKey(tenant.slug, label, tenant.scopes, nowIso, expiresAt);
   tenant.apiKeys.unshift(stored);
   if (tenant.apiKeys.length > MAX_KEYS_PER_TENANT) {
     tenant.apiKeys.length = MAX_KEYS_PER_TENANT;
@@ -599,14 +673,22 @@ export function rotateMerchantApiKey(
     tenant: toPublicTenant(tenant),
     plaintextKey: plaintext,
     key: publicKey,
+    oldKeys: mode,
+    affectedKeyIds,
   };
+}
+
+/** The most returns one call may carry on this shop's plan. */
+export function getTenantMaxBatchSize(merchantId: string): number {
+  const t = tenantsById.get(merchantId.trim().toLowerCase());
+  return t ? buildQuotaForPlan(t.planTier).maxBatchSize : 0;
 }
 
 /**
  * Consumes 1 token from a specific merchant tenant's isolated quota bucket.
  * Guarantees noisy-neighbor isolation: throttling one merchant never touches any other tenant.
  */
-export function consumeTenantQuota(merchantId: string): {
+export function consumeTenantQuota(merchantId: string, cost = 1): {
   allowed: boolean;
   found: boolean;
   suspended: boolean;
@@ -640,10 +722,15 @@ export function consumeTenantQuota(merchantId: string): {
   const nowMs = Date.now();
   refillTenantBucket(tenant, nowMs);
 
-  if (tenant.bucket.tokens >= 1) {
-    tenant.bucket.tokens -= 1;
-    tenant.bucket.requestsInWindow += 1;
-    tenant.bucket.totalRequests += 1;
+  // SHOP-07: one token per return (a batch of 500 costs 500), not one per call.
+  const tokensNeeded = Math.max(1, Math.min(Math.floor(cost) || 1, tenant.quota.burstCapacity));
+  if (tenant.bucket.tokens >= tokensNeeded) {
+    tenant.bucket.tokens -= tokensNeeded;
+    tenant.bucket.requestsInWindow += tokensNeeded;
+    tenant.bucket.totalRequests += tokensNeeded;
+    const monthNow = monthKey(nowMs);
+    if (!tenant.returnsUsage || tenant.returnsUsage.month !== monthNow) tenant.returnsUsage = { month: monthNow, count: 0 };
+    tenant.returnsUsage.count += tokensNeeded;
     return {
       allowed: true,
       found: true,
@@ -654,11 +741,11 @@ export function consumeTenantQuota(merchantId: string): {
     };
   }
 
-  tenant.bucket.throttledRequests += 1;
+  tenant.bucket.throttledRequests += tokensNeeded;
   const refillPerSec = tenant.quota.requestsPerMinute / 60;
   const retryAfterSeconds = Math.max(
     1,
-    Math.ceil((1 - tenant.bucket.tokens) / Math.max(0.01, refillPerSec))
+    Math.ceil((tokensNeeded - tenant.bucket.tokens) / Math.max(0.01, refillPerSec))
   );
   return {
     allowed: false,
@@ -729,6 +816,8 @@ export function runTenantBurstLoadTest(
   }
 
   const agent = new ReturnsFraudAgent(tenant.policy);
+  // SHOP-08: the test runs on its own copy of the limits. The shop's real allowance and statistics are never touched.
+  const sim = { tokens: tenant.quota.burstCapacity, last: Date.now() };
   let acceptedCalls = 0;
   let throttledCalls = 0;
   let approvedCount = 0;
@@ -739,11 +828,17 @@ export function runTenantBurstLoadTest(
   const orderIso = new Date(Date.now() - 5 * 86_400_000).toISOString();
 
   for (let i = 0; i < requestedCalls; i += 1) {
-    const quotaCheck = consumeTenantQuota(cleanId);
-    if (!quotaCheck.allowed) {
+    const simNow = Date.now();
+    sim.tokens = Math.min(
+      tenant.quota.burstCapacity,
+      sim.tokens + ((simNow - sim.last) * tenant.quota.requestsPerMinute) / 60_000
+    );
+    sim.last = simNow;
+    if (sim.tokens < 1) {
       throttledCalls += 1;
       continue;
     }
+    sim.tokens -= 1;
 
     acceptedCalls += 1;
     const isHighRisk = i % 5 === 0;
@@ -782,7 +877,6 @@ export function runTenantBurstLoadTest(
     const latency = Number(Math.max(0.05, performance.now() - t0).toFixed(2));
     runLatencies.push(latency);
 
-    recordTenantDecisionMetric(cleanId, decision, latency);
     if (decision.action === 'approve') approvedCount += 1;
     else if (decision.action === 'manual_review') reviewCount += 1;
     else deniedCount += 1;
@@ -817,11 +911,33 @@ export function runTenantBurstLoadTest(
       deniedCount,
       avgLatencyMs,
       p95LatencyMs: computeP95(runLatencies),
-      remainingTokens: publicTenant.metrics.remainingTokens,
+      remainingTokens: Math.max(0, Math.floor(sim.tokens)),
+      simulated: true,
       isolatedSiblingsUnaffected,
       ranAt: nowIso,
     },
   };
+}
+
+/** Sets a shop's usage statistics back to zero (not its plan, keys or policy). */
+export function resetTenantCounters(
+  merchantId: string
+): { ok: true; tenant: MerchantTenant } | { ok: false; status: number; error: string } {
+  const tenant = tenantsById.get(merchantId.trim().toLowerCase());
+  if (!tenant) return { ok: false, status: 404, error: 'Shop not found.' };
+  tenant.evaluatedReturns = 0;
+  tenant.approvedCount = 0;
+  tenant.reviewCount = 0;
+  tenant.deniedCount = 0;
+  tenant.flaggedExposureUsd = 0;
+  tenant.riskScoreSum = 0;
+  tenant.latenciesMs = [];
+  tenant.returnsUsage = { month: monthKey(Date.now()), count: 0 };
+  tenant.bucket.totalRequests = 0;
+  tenant.bucket.throttledRequests = 0;
+  tenant.bucket.requestsInWindow = 0;
+  tenant.updatedAt = new Date().toISOString();
+  return { ok: true, tenant: toPublicTenant(tenant) };
 }
 
 export function resetTenantManagerForTests(): void {
@@ -847,6 +963,7 @@ export function registerTenantPersistence(): void {
       const nowMs = Date.now();
       return {
         ...d,
+        quota: { ...buildQuotaForPlan(d.planTier), ...d.quota, maxBatchSize: buildQuotaForPlan(d.planTier).maxBatchSize },
         bucket: {
           tokens: d.quota.burstCapacity,
           lastRefillMs: nowMs,

@@ -15,7 +15,7 @@ import {
 import { ReturnsFraudAgent } from '../engine/agent';
 import { DEFAULT_RULE_CONFIG } from '../engine/models';
 import type { Decision, ReturnRegion, ReturnRequest } from '../engine/models';
-import { ONBOARDING_READ_ONLY_SCOPES } from '../engine/rbac';
+import { ONBOARDING_READ_ONLY_SCOPES, normalizeStoreDomain } from '../engine/rbac';
 import {
   PLAN_TIER_PRESETS,
   buildQuotaForPlan,
@@ -137,7 +137,13 @@ export function MerchantsScaleView({
 
   const [burstSize, setBurstSize] = useState<number>(150);
   const [burstResults, setBurstResults] = useState<Record<string, TenantBurstTestResult>>({});
-  const [revokeOnRotate, setRevokeOnRotate] = useState(false);
+  // SHOP-04: what happens to the old keys when a new one is made.
+  const [oldKeysMode, setOldKeysMode] = useState<'revoke_now' | 'keep_24h' | 'keep'>('revoke_now');
+  const [keyExpiryDays, setKeyExpiryDays] = useState<string>('');
+  const [copyFailedId, setCopyFailedId] = useState<string | null>(null);
+  const [keySaved, setKeySaved] = useState(false);
+  const [domainError, setDomainError] = useState<string | null>(null);
+  const [nameError, setNameError] = useState<string | null>(null);
   const [keyLabelInput, setKeyLabelInput] = useState('');
 
   const selectedTenant = useMemo(() => {
@@ -200,12 +206,57 @@ export function MerchantsScaleView({
     return Math.max(fleet.totalFlaggedExposureUsd, workspaceExposure);
   }, [fleet.totalFlaggedExposureUsd, workspaceStatsByMerchant]);
 
-  const handleCopy = (id: string, text: string) => {
-    void navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedId(id);
+  // SHOP-02: say "Copied" only when the copy worked; try an older method if the first fails.
+  const handleCopy = async (id: string, text: string) => {
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopyFailedId(null);
+      setCopiedId(id);
+      if (id === 'revealed-key') setKeySaved(true);
+    } else {
+      setCopiedId(null);
+      setCopyFailedId(id);
+    }
     window.setTimeout(() => {
       setCopiedId((prev) => (prev === id ? null : prev));
-    }, 1800);
+      setCopyFailedId((prev) => (prev === id ? null : prev));
+    }, 2500);
+  };
+
+  const handleDownloadKey = () => {
+    if (!revealedKey) return;
+    const text = `Shop: ${revealedKey.merchantName} (${revealedKey.merchantId})\nAPI key: ${revealedKey.key}\n\nKeep this file private. The key cannot be shown again.\n`;
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `api-key-${revealedKey.merchantId}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setKeySaved(true);
+  };
+
+  const handleDismissKey = () => {
+    if (!keySaved && !window.confirm('You have not copied or downloaded this key. It cannot be shown again. Close anyway?')) return;
+    setKeySaved(false);
+    setRevealedKey(null);
   };
 
   const applyLocalTenantUpdate = (nextTenants: MerchantTenant[]) => {
@@ -218,10 +269,26 @@ export function MerchantsScaleView({
     setErrorBanner(null);
     setStatusBanner(null);
 
+    // SHOP-05: the same domain rule as the server, with the message next to the field.
     const cleanName = nameInput.trim();
-    const cleanDomain = domainInput.trim().toLowerCase();
-    if (cleanName.length < 2 || cleanDomain.length < 3) {
-      setErrorBanner('Enter a merchant name (min 2 chars) and valid store domain.');
+    const domainCheck = normalizeStoreDomain(domainInput);
+    setNameError(null);
+    setDomainError(null);
+    if (cleanName.length < 2) {
+      setNameError('Enter a shop name of at least 2 characters.');
+      return;
+    }
+    if (tenants.some((t) => t.name.trim().toLowerCase() === cleanName.toLowerCase())) {
+      setNameError(`A shop named "${cleanName}" already exists.`);
+      return;
+    }
+    if (!domainCheck.ok) {
+      setDomainError(domainCheck.error);
+      return;
+    }
+    const cleanDomain = domainCheck.domain;
+    if (!authToken) {
+      setErrorBanner('Sign in again to add a shop.');
       return;
     }
 
@@ -307,6 +374,7 @@ export function MerchantsScaleView({
             reviewCount: 0,
             deniedCount: 0,
             flaggedExposureUsd: 0,
+            returnsThisMonth: 0,
             requestsInWindow: 0,
             totalRequests: 0,
             throttledRequests: 0,
@@ -349,6 +417,7 @@ export function MerchantsScaleView({
       manualReviewThreshold?: number;
       denyThreshold?: number;
       highValueThreshold?: number;
+      reason?: string;
     },
     successMsg: string
   ) => {
@@ -426,6 +495,17 @@ export function MerchantsScaleView({
     if (!canManageTenants) return;
     setErrorBanner(null);
     setStatusBanner(null);
+    if (!authToken) {
+      setErrorBanner('Sign in again to make a key.');
+      return;
+    }
+    if (
+      oldKeysMode === 'revoke_now' &&
+      tenant.apiKeys.some((k) => k.status === 'active') &&
+      !window.confirm(`The current key for ${tenant.name} will stop working immediately. Anything still using it will be refused until it is given the new key. Continue?`)
+    ) {
+      return;
+    }
     setBusyAction(`key_${tenant.merchantId}`);
     try {
       if (authToken) {
@@ -440,7 +520,9 @@ export function MerchantsScaleView({
             },
             body: JSON.stringify({
               label: keyLabelInput.trim() || undefined,
-              revokeExisting: revokeOnRotate,
+              oldKeys: oldKeysMode,
+              expiresInDays: keyExpiryDays ? Number(keyExpiryDays) : undefined,
+              confirm: true,
             }),
           }
         );
@@ -466,9 +548,11 @@ export function MerchantsScaleView({
         });
         setKeyLabelInput('');
         setStatusBanner(
-          revokeOnRotate
-            ? `Rotated key and revoked prior keys for ${tenant.name}.`
-            : `Minted new scoped API key for ${tenant.name}.`
+          oldKeysMode === 'revoke_now'
+            ? `New key made for ${tenant.name}. The old keys were switched off.`
+            : oldKeysMode === 'keep_24h'
+              ? `New key made for ${tenant.name}. The old keys stop working in 24 hours.`
+              : `New key made for ${tenant.name}. The old keys still work until you revoke them.`
         );
       } else {
         const randomHex = Array.from(crypto.getRandomValues(new Uint8Array(16)))
@@ -478,7 +562,7 @@ export function MerchantsScaleView({
         const nowIso = new Date().toISOString();
         const nextTenants = tenants.map((t) => {
           if (t.merchantId !== tenant.merchantId) return t;
-          const prevKeys = revokeOnRotate
+          const prevKeys = (oldKeysMode === 'revoke_now')
             ? t.apiKeys.map((k) => ({ ...k, status: 'revoked' as const }))
             : t.apiKeys;
           return {
@@ -514,10 +598,40 @@ export function MerchantsScaleView({
     }
   };
 
+  const handleResetCounters = async (tenant: MerchantTenant) => {
+    if (!canManageTenants || !authToken) return;
+    if (!window.confirm(`Set the usage numbers for ${tenant.name} back to zero (returns scored, counts, returns this month)? Its plan, keys and policy are not changed. This is logged under your name.`)) return;
+    setBusyAction(`reset_${tenant.merchantId}`);
+    try {
+      const res = await fetch(`/api/tenants/${encodeURIComponent(tenant.merchantId)}/reset-counters`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}`, 'X-Requested-With': 'ReturnsFraudConsole' },
+        body: JSON.stringify({ confirm: true }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; tenant?: MerchantTenant; fleet?: FleetScaleSummary; error?: string };
+      if (!res.ok || !data.ok || !data.tenant) {
+        setErrorBanner(data.error ?? 'Could not reset the counters.');
+        return;
+      }
+      const nextTenants = tenants.map((t) => (t.merchantId === tenant.merchantId ? data.tenant! : t));
+      onTenantsUpdated(nextTenants, data.fleet ?? computeFleetSummary(nextTenants));
+      setStatusBanner(`Usage counters for ${tenant.name} were reset.`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleRunBurstTest = async (tenant: MerchantTenant, calls = burstSize) => {
     if (!canManageTenants) return;
     setErrorBanner(null);
     setStatusBanner(null);
+    if (!authToken) {
+      setErrorBanner('Sign in again to run the test.');
+      return;
+    }
+    if (!window.confirm(`Run a test of ${calls} calls for ${tenant.name}? It runs on a separate copy of the limits and does not change this shop's real usage numbers. The run is logged under your name.`)) {
+      return;
+    }
     setBusyAction(`burst_${tenant.merchantId}`);
     try {
       if (authToken) {
@@ -530,7 +644,7 @@ export function MerchantsScaleView({
               Authorization: `Bearer ${authToken}`,
               'X-Requested-With': 'ReturnsFraudConsole',
             },
-            body: JSON.stringify({ count: calls }),
+            body: JSON.stringify({ count: calls, confirm: true }),
           }
         );
         const data = (await res.json().catch(() => ({}))) as {
@@ -551,7 +665,7 @@ export function MerchantsScaleView({
         setBurstResults((prev) => ({ ...prev, [tenant.merchantId]: data.result! }));
         setSelectedTenantId(tenant.merchantId);
         setStatusBanner(
-          `Burst test completed for ${tenant.name}: ${data.result.acceptedCalls} accepted, ${data.result.throttledCalls} throttled (0 sibling tenants affected).`
+          `Burst test completed for ${tenant.name}: ${data.result.acceptedCalls} accepted, ${data.result.throttledCalls} throttled (simulated; the shop's real numbers were not changed).`
         );
       } else {
         // Real engine execution fallback for client-only session
@@ -661,7 +775,7 @@ export function MerchantsScaleView({
         setBurstResults((prev) => ({ ...prev, [tenant.merchantId]: result }));
         setSelectedTenantId(tenant.merchantId);
         setStatusBanner(
-          `Burst test completed for ${tenant.name}: ${acceptedCalls} accepted, ${throttledCalls} throttled (0 sibling tenants affected).`
+          `Burst test completed for ${tenant.name}: ${acceptedCalls} accepted, ${throttledCalls} throttled (simulated; the shop's real numbers were not changed).`
         );
       }
     } catch (err) {
@@ -832,12 +946,17 @@ export function MerchantsScaleView({
             </div>
             <button
               type="button"
-              onClick={() => setRevealedKey(null)}
+              onClick={handleDismissKey}
               className="text-[11px] text-neutral-400 hover:text-white cursor-pointer"
             >
               Dismiss
             </button>
           </div>
+          {copyFailedId === 'revealed-key' && (
+            <p role="alert" className="text-[11px] text-red-400">
+              The copy did not work. Select the key above and copy it by hand, or use Download.
+            </p>
+          )}
           <p className="text-[11px] text-neutral-400">
             Copy this key now. Only a SHA-256 hash is stored on the server; the raw secret cannot be viewed again.
           </p>
@@ -847,11 +966,18 @@ export function MerchantsScaleView({
             </code>
             <button
               type="button"
-              onClick={() => handleCopy('revealed-key', revealedKey.key)}
+              onClick={() => void handleCopy('revealed-key', revealedKey.key)}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 cursor-pointer shrink-0"
             >
               {copiedId === 'revealed-key' ? <Check size={13} /> : <Copy size={13} />}
-              <span>{copiedId === 'revealed-key' ? 'Copied' : 'Copy Key'}</span>
+              <span>{copiedId === 'revealed-key' ? 'Copied' : copyFailedId === 'revealed-key' ? 'Copy failed' : 'Copy Key'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadKey}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-neutral-200 bg-neutral-900 border border-neutral-700 rounded-md hover:bg-neutral-800 cursor-pointer shrink-0"
+            >
+              <span>Download</span>
             </button>
           </div>
         </div>
@@ -884,10 +1010,15 @@ export function MerchantsScaleView({
                 type="text"
                 required
                 value={nameInput}
-                onChange={(e) => setNameInput(e.target.value)}
+                onChange={(e) => {
+                  setNameInput(e.target.value);
+                  setNameError(null);
+                }}
+                aria-invalid={Boolean(nameError)}
                 placeholder="Vanguard Outdoor Gear"
                 className="w-full px-3 py-2 bg-black border border-neutral-800 rounded-md text-white placeholder:text-neutral-600 focus:outline-none focus:border-neutral-500"
               />
+              {nameError && <span role="alert" className="block text-[11px] text-red-400">{nameError}</span>}
             </label>
 
             <label className="space-y-1 text-xs">
@@ -896,10 +1027,15 @@ export function MerchantsScaleView({
                 type="text"
                 required
                 value={domainInput}
-                onChange={(e) => setDomainInput(e.target.value)}
+                onChange={(e) => {
+                  setDomainInput(e.target.value);
+                  setDomainError(null);
+                }}
+                aria-invalid={Boolean(domainError)}
                 placeholder="vanguard-gear.myshopify.com"
                 className="w-full px-3 py-2 bg-black border border-neutral-800 rounded-md text-white font-mono placeholder:text-neutral-600 focus:outline-none focus:border-neutral-500"
               />
+              {domainError && <span role="alert" className="block text-[11px] text-red-400">{domainError}</span>}
             </label>
 
             <label className="space-y-1 text-xs">
@@ -1051,6 +1187,9 @@ export function MerchantsScaleView({
                           {tenant.metrics.remainingTokens}/{tenant.quota.burstCapacity} tok
                         </span>
                       </div>
+                      <div className="mt-1 font-mono text-[11px] text-neutral-500">
+                        {tenant.metrics.returnsThisMonth.toLocaleString()} / {tenant.quota.maxMonthlyReturns.toLocaleString()} returns this month · max {tenant.quota.maxBatchSize} per call
+                      </div>
                     </td>
 
                     <td className="py-3 px-4 font-mono tabular-nums text-neutral-200">
@@ -1157,9 +1296,14 @@ export function MerchantsScaleView({
                     disabled={busyAction === `patch_${selectedTenant.merchantId}`}
                     onChange={(e) => {
                       const nextTier = e.target.value as MerchantPlanTier;
+                      // SHOP-06: a plan change needs a reason and is written to the plan history.
+                      const reason = window.prompt(
+                        `Why is ${selectedTenant.name} moving to the ${PLAN_TIER_PRESETS[nextTier].label} plan? (5 to 300 characters; recorded in the plan history). Tip: recording a payment can switch the plan for you.`
+                      );
+                      if (!reason) return;
                       void handlePatchTenant(
                         selectedTenant.merchantId,
-                        { planTier: nextTier },
+                        { planTier: nextTier, reason },
                         `Updated ${selectedTenant.name} plan tier to ${PLAN_TIER_PRESETS[nextTier].label} (${PLAN_TIER_PRESETS[nextTier].requestsPerMinute.toLocaleString()} rpm).`
                       );
                     }}
@@ -1277,7 +1421,7 @@ export function MerchantsScaleView({
                     <span>Isolated Burst Load Test</span>
                   </div>
                   <p className="text-[11px] text-neutral-400">
-                    Stress-test this merchant&apos;s token bucket and verify zero quota drain on sibling tenants.
+                    Runs on a separate copy of this shop&apos;s limits. It does not use the shop&apos;s real allowance or change its real numbers, and the run is logged.
                   </p>
                 </div>
 
@@ -1293,6 +1437,15 @@ export function MerchantsScaleView({
                     <option value={220}>220 reqs (exceeds Starter)</option>
                   </select>
                   {canManageTenants && (
+                    <>
+                    <button
+                      type="button"
+                      disabled={busyAction === `reset_${selectedTenant.merchantId}`}
+                      onClick={() => void handleResetCounters(selectedTenant)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 disabled:opacity-40 cursor-pointer"
+                    >
+                      Reset counters
+                    </button>
                     <button
                       type="button"
                       disabled={
@@ -1309,6 +1462,7 @@ export function MerchantsScaleView({
                           : 'Run Burst'}
                       </span>
                     </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1409,8 +1563,13 @@ export function MerchantsScaleView({
                         {k.status}
                       </div>
                       <div className="font-mono text-[10px] text-neutral-500 mt-0.5">
-                        {k.lastUsedAt ? 'Used' : 'Unused'}
+                        {k.lastUsedAt ? `Last used ${new Date(k.lastUsedAt).toLocaleString()}` : 'Never used'}
                       </div>
+                      {k.expiresAt && (
+                        <div className="font-mono text-[10px] text-neutral-500 mt-0.5">
+                          {Date.parse(k.expiresAt) <= Date.now() ? 'Expired' : 'Expires'} {new Date(k.expiresAt).toLocaleDateString()}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1426,15 +1585,33 @@ export function MerchantsScaleView({
                     className="w-full px-3 py-1.5 bg-black border border-neutral-800 rounded-md text-xs text-white placeholder:text-neutral-600 focus:outline-none focus:border-neutral-600"
                   />
                   <div className="flex items-center justify-between gap-2">
-                    <label className="inline-flex items-center gap-2 text-xs text-neutral-400 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={revokeOnRotate}
-                        onChange={(e) => setRevokeOnRotate(e.target.checked)}
-                        className="accent-white"
-                      />
-                      <span>Revoke existing keys</span>
-                    </label>
+                    <div className="flex-1 space-y-1.5">
+                      <label className="block text-[11px] text-neutral-400">
+                        What happens to the old keys?
+                        <select
+                          value={oldKeysMode}
+                          onChange={(e) => setOldKeysMode(e.target.value as 'revoke_now' | 'keep_24h' | 'keep')}
+                          className="mt-1 w-full px-2 py-1.5 bg-black border border-neutral-800 rounded-md text-xs text-white"
+                        >
+                          <option value="revoke_now">Replace: switch the old keys off now (recommended)</option>
+                          <option value="keep_24h">Switch the old keys off in 24 hours</option>
+                          <option value="keep">Keep the old keys working until I revoke them</option>
+                        </select>
+                      </label>
+                      <label className="block text-[11px] text-neutral-400">
+                        New key expires
+                        <select
+                          value={keyExpiryDays}
+                          onChange={(e) => setKeyExpiryDays(e.target.value)}
+                          className="mt-1 w-full px-2 py-1.5 bg-black border border-neutral-800 rounded-md text-xs text-white"
+                        >
+                          <option value="">Never</option>
+                          <option value="30">in 30 days</option>
+                          <option value="90">in 90 days</option>
+                          <option value="365">in 1 year</option>
+                        </select>
+                      </label>
+                    </div>
                     <button
                       type="button"
                       disabled={
@@ -1462,11 +1639,11 @@ export function MerchantsScaleView({
                 </h4>
                 <button
                   type="button"
-                  onClick={() => handleCopy('curl-snippet', curlSnippet)}
+                  onClick={() => void handleCopy('curl-snippet', curlSnippet)}
                   className="inline-flex items-center gap-1 text-[11px] text-neutral-300 hover:text-white cursor-pointer"
                 >
                   {copiedId === 'curl-snippet' ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copiedId === 'curl-snippet' ? 'Copied' : 'Copy cURL'}</span>
+                  <span>{copiedId === 'curl-snippet' ? 'Copied' : copyFailedId === 'curl-snippet' ? 'Copy failed' : 'Copy cURL'}</span>
                 </button>
               </div>
               <pre className="p-3 rounded-md bg-black border border-neutral-800 font-mono text-[11px] text-neutral-300 overflow-x-auto leading-relaxed whitespace-pre-wrap break-all">

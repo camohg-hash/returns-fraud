@@ -25,6 +25,7 @@ import { BatchView } from './BatchView';
 import { EmailReportsView } from './EmailReportsView';
 import { IntegrationView } from './IntegrationView';
 import { MerchantsScaleView } from './MerchantsScaleView';
+import { BillingPanel } from './BillingPanel';
 import { RestApiView } from './RestApiView';
 import { RulesAndTestsView } from './RulesAndTestsView';
 
@@ -288,6 +289,7 @@ export function AdminPanelView({
           onRefreshFromServer={onRefreshTenantsFromServer}
         />
       )}
+      {activeTab === 'merchants' && <BillingPanel authToken={authToken} tenants={tenants} />}
 
       {activeTab === 'analytics' && <AnalyticsDashboard currentUser={currentUser} />}
 

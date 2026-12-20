@@ -226,4 +226,40 @@ export const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    id: '005_webhook_replay_billing_and_key_expiry',
+    sql: `
+      -- Ids of signed webhooks already received (replay protection)
+      CREATE TABLE webhook_seen (
+        id         text PRIMARY KEY,
+        seq        bigserial,
+        data       jsonb NOT NULL,
+        seen_at    timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX webhook_seen_at_idx ON webhook_seen (seen_at);
+
+      -- Manual payment records and plan change history (payments are voided, never deleted)
+      CREATE TABLE payments (
+        id          text PRIMARY KEY,
+        seq         bigserial,
+        data        jsonb NOT NULL,
+        merchant_id text,
+        status      text,
+        created_at  timestamptz NOT NULL DEFAULT now(),
+        updated_at  timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX payments_merchant_idx ON payments (merchant_id);
+      CREATE TABLE plan_changes (
+        id          text PRIMARY KEY,
+        seq         bigserial,
+        data        jsonb NOT NULL,
+        merchant_id text,
+        created_at  timestamptz NOT NULL DEFAULT now(),
+        updated_at  timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX plan_changes_merchant_idx ON plan_changes (merchant_id);
+    `,
+  },
 ];

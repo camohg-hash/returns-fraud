@@ -17,6 +17,21 @@ import { registerDenyAlertPersistence } from './src/server/denyAlerts.ts';
 import { registerAbuseAlertPersistence } from './src/server/abuseAlerts.ts';
 import { registerSandboxPersistence } from './src/server/sandboxRules.ts';
 import { validateReturnData } from './src/server/returnValidation.ts';
+import {
+  CURRENCIES,
+  PAYMENT_METHODS,
+  billingStatusFor,
+  getPlanPrices,
+  listPaymentsFor,
+  listPlanChanges,
+  recordPayment,
+  recordPlanChange,
+  registerBillingPersistence,
+  setPlanPrices,
+  voidPayment,
+} from './src/server/billing.ts';
+import { registerWebhookReplayPersistence, signWebhook, verifyWebhook } from './src/server/webhookSecurity.ts';
+import type { WebhookCheck } from './src/server/webhookSecurity.ts';
 import { registerRateLimitPersistence } from './src/server/rateLimiter.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -157,6 +172,8 @@ import { MERCHANT_ID_REGEX } from './src/engine/tenants.ts';
 import {
   authenticateTenantApiKey,
   consumeTenantQuota,
+  getTenantMaxBatchSize,
+  resetTenantCounters,
   getMerchantPolicy,
   getMerchantTenantById,
   listMerchantTenants,
@@ -682,17 +699,30 @@ function verifyApiKey(req: Request): boolean {
   return timingSafeStringMatch(configuredKey, provided);
 }
 
-function verifyWebhookSignature(rawBody: Buffer, signatureHeader: string | undefined): boolean {
+function checkWebhook(req: ApiRequest): WebhookCheck {
   const secret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
-  if (!secret) {
-    return true;
+  if (!secret) return { ok: true };
+  return verifyWebhook(secret, req.rawBody ?? Buffer.from(''), {
+    signature: req.header('x-webhook-signature') || undefined,
+    timestamp: req.header('x-webhook-timestamp') || undefined,
+    id: req.header('x-webhook-id') || undefined,
+  });
+}
+
+/** How many returns a call carries (one token is taken per return, SHOP-07). */
+function returnsInCall(req: Request): number {
+  if (req.method !== 'POST') return 1;
+  const body = req.body as unknown;
+  const len = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+  let n = 0;
+  if (req.path === '/returns/batch') {
+    n = Array.isArray(body)
+      ? body.length
+      : len((body as Record<string, unknown> | null)?.requests) || len((body as Record<string, unknown> | null)?.payloads);
+  } else if (req.path === '/events/batch') {
+    n = Array.isArray(body) ? body.length : len((body as Record<string, unknown> | null)?.events);
   }
-  if (!signatureHeader || typeof signatureHeader !== 'string') {
-    return false;
-  }
-  const normalizedHeader = signatureHeader.replace(/^sha256=/i, '').trim();
-  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-  return timingSafeStringMatch(expected, normalizedHeader);
+  return Math.max(1, n);
 }
 
 function getClientIp(req: Request): string {
@@ -1118,6 +1148,8 @@ async function startServer() {
   registerDenyAlertPersistence();
   registerAbuseAlertPersistence();
   registerSandboxPersistence();
+  registerWebhookReplayPersistence();
+  registerBillingPersistence();
   registerRateLimitPersistence();
   registerServerPersistence();
   await initDatabase();
@@ -1335,7 +1367,19 @@ async function startServer() {
       req.merchantId = tenantMatch.tenant.merchantId;
       req.tenantKeyId = tenantMatch.keyId;
 
-      const quota = consumeTenantQuota(req.merchantId);
+      const callSize = returnsInCall(req);
+      const planMaxBatch = getTenantMaxBatchSize(req.merchantId);
+      if (callSize > planMaxBatch && planMaxBatch > 0) {
+        sendApiError(
+          req,
+          res,
+          413,
+          'BATCH_TOO_LARGE_FOR_PLAN',
+          `This call has ${callSize} returns; the ${tenantMatch.tenant.planTier} plan allows at most ${planMaxBatch} per call.`
+        );
+        return;
+      }
+      const quota = consumeTenantQuota(req.merchantId, callSize);
       res.setHeader('X-Merchant-Id', req.merchantId);
       res.setHeader('X-Tenant-Quota-Limit', String(quota.limit));
       res.setHeader('X-Tenant-Quota-Remaining', String(quota.remaining));
@@ -1403,7 +1447,13 @@ async function startServer() {
         return;
       }
       req.merchantId = foundTenant.merchantId;
-      const quota = consumeTenantQuota(req.merchantId);
+      const callSize = returnsInCall(req);
+      const planMaxBatch = getTenantMaxBatchSize(req.merchantId);
+      if (callSize > planMaxBatch && planMaxBatch > 0) {
+        sendApiError(req, res, 413, 'BATCH_TOO_LARGE_FOR_PLAN', `This call has ${callSize} returns; the ${foundTenant.planTier} plan allows at most ${planMaxBatch} per call.`);
+        return;
+      }
+      const quota = consumeTenantQuota(req.merchantId, callSize);
       res.setHeader('X-Merchant-Id', req.merchantId);
       res.setHeader('X-Tenant-Quota-Limit', String(quota.limit));
       res.setHeader('X-Tenant-Quota-Remaining', String(quota.remaining));
@@ -2345,31 +2395,12 @@ async function startServer() {
     });
   });
 
-  app.post('/api/onboarding/merchants', (req: Request, res: Response) => {
-    const token = extractBearerToken(req.header('authorization'));
-    const actor = authenticateBearerToken(token);
-    if (!actor) {
-      res.status(401).json({ ok: false, error: 'Authentication required.' });
-      return;
-    }
-    const body = req.body as {
-      merchantName?: unknown;
-      storeDomain?: unknown;
-      platform?: unknown;
-      requestedScopes?: unknown;
-    };
-    const result = createMerchantOnboarding({
-      actor,
-      merchantName: typeof body?.merchantName === 'string' ? body.merchantName : '',
-      storeDomain: typeof body?.storeDomain === 'string' ? body.storeDomain : '',
-      platform: body?.platform,
-      requestedScopes: body?.requestedScopes,
+  // SHOP-03: shops are created only by "Provision Merchant" (POST /api/tenants), which makes the shop, its policy and its key.
+  app.post('/api/onboarding/merchants', (_req: Request, res: Response) => {
+    res.status(410).json({
+      ok: false,
+      error: 'This form was removed. Add a shop with Provision Merchant (Merchants & Scale), which creates the shop, its policy and its API key.',
     });
-    if (!result.ok) {
-      res.status(result.status).json({ ok: false, error: result.error });
-      return;
-    }
-    res.status(201).json({ ok: true, onboarding: result.onboarding });
   });
 
   // =========================================================================
@@ -2816,7 +2847,7 @@ async function startServer() {
     });
     const secret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (secret) headers['X-Webhook-Signature'] = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');
+    if (secret) Object.assign(headers, signWebhook(secret, payload).headers);
     const record = (ok: boolean, detail: string) =>
       recordRbacAudit({
         actorUid: actor.uid,
@@ -3042,6 +3073,21 @@ async function startServer() {
     });
   });
 
+  const auditShop = (
+    actor: AuthenticatedUser,
+    action: 'plan_changed' | 'api_key_rotated' | 'shop_counters_reset' | 'burst_test_run' | 'shop_status_changed' | 'payment_recorded' | 'payment_voided' | 'billing_prices_updated',
+    targetId: string,
+    summary: string
+  ) =>
+    recordRbacAudit({
+      actorUid: actor.uid,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action,
+      targetId: targetId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128) || 'shop',
+      summary: summary.slice(0, 240),
+    });
+
   app.patch('/api/tenants/:merchantId', (req: Request, res: Response) => {
     const token = extractBearerToken(req.header('authorization'));
     const actor = authenticateBearerToken(token);
@@ -3064,7 +3110,23 @@ async function startServer() {
       manualReviewThreshold?: unknown;
       denyThreshold?: unknown;
       highValueThreshold?: unknown;
+      reason?: unknown;
     };
+
+    // SHOP-06: only the Platform Administrator can change a shop's plan, and must say why.
+    const before = getMerchantTenantById(merchantId.trim().toLowerCase());
+    const wantsPlanChange = body?.planTier !== undefined && before !== null && body.planTier !== before.planTier;
+    const planReason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+    if (wantsPlanChange) {
+      if (!isPlatformAdminActor(actor) || !authorizePermission(actor, 'admin:panel')) {
+        res.status(403).json({ ok: false, error: 'Only the Platform Administrator can change a shop\'s plan.' });
+        return;
+      }
+      if (planReason.length < 5 || planReason.length > 300) {
+        res.status(400).json({ ok: false, error: 'Give a reason for the plan change (5 to 300 characters).' });
+        return;
+      }
+    }
 
     const canEditPolicy = authorizePermission(actor, 'rules:edit');
     const result = updateMerchantTenant(
@@ -3081,6 +3143,19 @@ async function startServer() {
     if (!result.ok) {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
+    }
+    if (result.planChange) {
+      recordPlanChange({
+        merchantId: result.tenant.merchantId,
+        from: result.planChange.from,
+        to: result.planChange.to,
+        changedBy: actor.userId,
+        reason: planReason,
+      });
+      auditShop(actor, 'plan_changed', result.tenant.merchantId, `Plan ${result.planChange.from} -> ${result.planChange.to}: ${planReason}`);
+    }
+    if (body?.status !== undefined && before && body.status !== before.status) {
+      auditShop(actor, 'shop_status_changed', result.tenant.merchantId, `Shop status ${before.status} -> ${String(body.status)}`);
     }
 
     const { fleet } = listMerchantTenants();
@@ -3103,15 +3178,30 @@ async function startServer() {
     }
 
     const merchantId = String(req.params.merchantId ?? '');
-    const body = req.body as { label?: unknown; revokeExisting?: unknown };
+    const body = req.body as { label?: unknown; oldKeys?: unknown; expiresInDays?: unknown; confirm?: unknown };
+    // Cutting off the old keys stops a shop's live traffic, so the caller must confirm it.
+    if ((body?.oldKeys === undefined || body.oldKeys === 'revoke_now') && body?.confirm !== true) {
+      res.status(400).json({
+        ok: false,
+        error: 'Replacing the key switches the old key off at once. Confirm this (confirm: true) or choose to keep the old key for 24 hours.',
+      });
+      return;
+    }
     const result = rotateMerchantApiKey(merchantId, {
       label: body?.label,
-      revokeExisting: body?.revokeExisting === true,
+      oldKeys: body?.oldKeys,
+      expiresInDays: body?.expiresInDays,
     });
     if (!result.ok) {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    auditShop(
+      actor,
+      'api_key_rotated',
+      result.tenant.merchantId,
+      `New key ${result.key.keyId} for ${result.tenant.name}; old keys: ${result.oldKeys}${result.affectedKeyIds.length ? ` (${result.affectedKeyIds.join(', ')})` : ''}`
+    );
 
     const { fleet } = listMerchantTenants();
     res.status(201).json({
@@ -3139,12 +3229,17 @@ async function startServer() {
     }
 
     const merchantId = String(req.params.merchantId ?? '');
-    const body = req.body as { count?: unknown };
+    const body = req.body as { count?: unknown; confirm?: unknown };
+    if (body?.confirm !== true) {
+      res.status(400).json({ ok: false, error: 'Confirm the test (confirm: true). It runs on a copy of the limits and does not change the shop\'s real numbers.' });
+      return;
+    }
     const result = runTenantBurstLoadTest(merchantId, body?.count);
     if (!result.ok) {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    auditShop(actor, 'burst_test_run', merchantId, `Burst test of ${result.result.requestedCalls} calls on ${result.tenant.name} (simulated copy)`);
 
     const { fleet } = listMerchantTenants();
     res.json({
@@ -3153,6 +3248,152 @@ async function startServer() {
       tenant: result.tenant,
       fleet,
     });
+  });
+
+  app.post('/api/tenants/:merchantId/reset-counters', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'tenants:manage')) {
+      res.status(403).json({ ok: false, error: 'Forbidden: you cannot reset shop counters.' });
+      return;
+    }
+    if ((req.body as { confirm?: unknown } | undefined)?.confirm !== true) {
+      res.status(400).json({ ok: false, error: 'Confirm the reset (confirm: true). Usage numbers for this shop go back to zero.' });
+      return;
+    }
+    const merchantId = String(req.params.merchantId ?? '');
+    const result = resetTenantCounters(merchantId);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    auditShop(actor, 'shop_counters_reset', result.tenant.merchantId, `Usage counters reset for ${result.tenant.name}`);
+    const { fleet } = listMerchantTenants();
+    res.json({ ok: true, tenant: result.tenant, fleet });
+  });
+
+  // =========================================================================
+  // BILLING (/api/billing): payments are recorded by hand by the Platform Administrator.
+  // =========================================================================
+  app.use('/api/billing', express.json({ limit: '64kb' }));
+  const billingAdmin = (req: Request, res: Response, write: boolean): AuthenticatedUser | null => {
+    res.setHeader('Cache-Control', 'no-store');
+    const secFetchSite = req.header('sec-fetch-site');
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin billing access is forbidden.' });
+      return null;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return null;
+    }
+    const allowed = write ? authorizePermission(actor, 'admin:panel') : isPlatformAdminActor(actor);
+    if (!allowed) {
+      res.status(403).json({ ok: false, error: 'Only the Platform Administrator can use billing.' });
+      return null;
+    }
+    return actor;
+  };
+
+  app.get('/api/billing/summary', (req: Request, res: Response) => {
+    if (!billingAdmin(req, res, false)) return;
+    const { tenants } = listMerchantTenants();
+    res.json({
+      ok: true,
+      methods: PAYMENT_METHODS,
+      currencies: CURRENCIES,
+      prices: getPlanPrices(),
+      shops: tenants.map((t) => ({
+        name: t.name,
+        planTier: t.planTier,
+        returnsThisMonth: t.metrics.returnsThisMonth,
+        monthlyReturnsLimit: t.quota.maxMonthlyReturns,
+        ...billingStatusFor(t.merchantId),
+      })),
+    });
+  });
+
+  app.get('/api/billing/payments', (req: Request, res: Response) => {
+    if (!billingAdmin(req, res, false)) return;
+    const merchantId = typeof req.query.merchantId === 'string' ? req.query.merchantId.trim().toLowerCase() : undefined;
+    res.json({ ok: true, payments: listPaymentsFor(merchantId), planChanges: listPlanChanges(merchantId) });
+  });
+
+  app.post('/api/billing/payments', (req: Request, res: Response) => {
+    const actor = billingAdmin(req, res, true);
+    if (!actor) return;
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const merchantId = typeof b.merchantId === 'string' ? b.merchantId.trim().toLowerCase() : '';
+    const shop = getMerchantTenantById(merchantId);
+    if (!shop) {
+      res.status(404).json({ ok: false, error: 'Choose an existing shop.' });
+      return;
+    }
+    const result = recordPayment(
+      {
+        merchantId,
+        amount: b.amount,
+        currency: b.currency,
+        method: b.method,
+        reference: b.reference,
+        planTier: b.planTier,
+        periodStart: b.periodStart,
+        periodEnd: b.periodEnd,
+        receivedOn: b.receivedOn,
+        note: b.note,
+      },
+      actor.userId
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    const p = result.payment;
+    auditShop(actor, 'payment_recorded', merchantId, `Recorded ${p.invoiceNumber}: ${p.amount} ${p.currency} by ${p.method} (ref ${p.reference}) for ${shop.name}, ${p.periodStart} to ${p.periodEnd}`);
+    // Optionally move the shop to the plan that was paid for.
+    let planApplied = false;
+    if (b.applyPlan === true && shop.planTier !== p.planTier) {
+      const upd = updateMerchantTenant(merchantId, { planTier: p.planTier }, false);
+      if (upd.ok && upd.planChange) {
+        recordPlanChange({ merchantId, from: upd.planChange.from, to: upd.planChange.to, changedBy: actor.userId, reason: `Payment ${p.invoiceNumber}`, paymentId: p.paymentId });
+        auditShop(actor, 'plan_changed', merchantId, `Plan ${upd.planChange.from} -> ${upd.planChange.to} (payment ${p.invoiceNumber})`);
+        planApplied = true;
+      }
+    }
+    res.status(201).json({
+      ok: true,
+      payment: p,
+      planApplied,
+      warning: p.matchesPlanPrice ? null : `The amount is not the ${p.planTier} price (${getPlanPrices()[p.planTier]} USD). It was recorded as entered.`,
+    });
+  });
+
+  app.post('/api/billing/payments/:paymentId/void', (req: Request, res: Response) => {
+    const actor = billingAdmin(req, res, true);
+    if (!actor) return;
+    const result = voidPayment(String(req.params.paymentId ?? ''), (req.body as { reason?: unknown } | undefined)?.reason, actor.userId);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    auditShop(actor, 'payment_voided', result.payment.merchantId, `Voided ${result.payment.invoiceNumber}: ${result.payment.voidReason}`);
+    res.json({ ok: true, payment: result.payment });
+  });
+
+  app.put('/api/billing/prices', (req: Request, res: Response) => {
+    const actor = billingAdmin(req, res, true);
+    if (!actor) return;
+    const result = setPlanPrices(req.body);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    auditShop(actor, 'billing_prices_updated', 'plan_prices', `Plan prices: ${JSON.stringify(result.prices)}`);
+    res.json({ ok: true, prices: result.prices });
   });
 
   // =========================================================================
@@ -3274,8 +3515,7 @@ async function startServer() {
       rawBody !== undefined &&
       (params.v1Path.startsWith('/api/v1/webhooks/rms') || params.v1Path.startsWith('/api/v1/events'))
     ) {
-      headers['X-Webhook-Signature'] =
-        'sha256=' + crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
+      Object.assign(headers, signWebhook(webhookSecret, rawBody).headers);
     }
 
     const resp = await fetch(`http://127.0.0.1:${port}${params.v1Path}`, {
@@ -4199,9 +4439,9 @@ async function startServer() {
     const start = performance.now();
 
     if (getConfiguredSecret('RMS_WEBHOOK_SECRET') && req.header('x-webhook-signature')) {
-      const rawBody = req.rawBody ?? Buffer.from('');
-      if (!verifyWebhookSignature(rawBody, req.header('x-webhook-signature'))) {
-        sendApiError(req, res, 401, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid X-Webhook-Signature header.');
+      const check = checkWebhook(req);
+      if (!check.ok) {
+        sendApiError(req, res, check.status, check.code, check.message);
         return;
       }
     }
@@ -4980,11 +5220,9 @@ async function startServer() {
   // Universal RMS Webhook Receiver
   app.post('/api/v1/webhooks/rms', (req: ApiRequest, res: Response) => {
     const start = performance.now();
-    const rawBody = req.rawBody ?? Buffer.from('');
-    const signature = req.header('x-webhook-signature');
-
-    if (!verifyWebhookSignature(rawBody, signature)) {
-      sendApiError(req, res, 401, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid X-Webhook-Signature header.');
+    const check = checkWebhook(req);
+    if (!check.ok) {
+      sendApiError(req, res, check.status, check.code, check.message);
       return;
     }
 

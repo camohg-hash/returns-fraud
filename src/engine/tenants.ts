@@ -18,6 +18,8 @@ export interface MerchantQuotaConfig {
   requestsPerMinute: number;
   burstCapacity: number;
   maxMonthlyReturns: number;
+  /** Largest batch of returns one call may carry. */
+  maxBatchSize: number;
   concurrentStreams: number;
   isolationMode: 'dedicated_policy_and_ledger';
 }
@@ -30,6 +32,8 @@ export interface MerchantApiKeySummary {
   status: 'active' | 'revoked';
   createdAt: string;
   lastUsedAt: string | null;
+  /** After this time the key stops working (null = no expiry). */
+  expiresAt?: string | null;
 }
 
 export interface MerchantTenantMetrics {
@@ -42,6 +46,8 @@ export interface MerchantTenantMetrics {
   totalRequests: number;
   throttledRequests: number;
   remainingTokens: number;
+  /** Returns scored this calendar month (each return in a batch counts). */
+  returnsThisMonth: number;
   utilizationPct: number;
   avgRiskScore: number;
   p95LatencyMs: number;
@@ -89,6 +95,8 @@ export interface TenantBurstTestResult {
   avgLatencyMs: number;
   p95LatencyMs: number;
   remainingTokens: number;
+  /** The test used its own copy of the limits; the shop's real numbers were not changed. */
+  simulated?: boolean;
   isolatedSiblingsUnaffected: boolean;
   ranAt: string;
 }
@@ -100,6 +108,7 @@ export const PLAN_TIER_PRESETS: Record<
     requestsPerMinute: number;
     burstCapacity: number;
     maxMonthlyReturns: number;
+    maxBatchSize: number;
     concurrentStreams: number;
   }
 > = {
@@ -108,6 +117,7 @@ export const PLAN_TIER_PRESETS: Record<
     requestsPerMinute: 120,
     burstCapacity: 180,
     maxMonthlyReturns: 25_000,
+    maxBatchSize: 50,
     concurrentStreams: 4,
   },
   growth: {
@@ -115,6 +125,7 @@ export const PLAN_TIER_PRESETS: Record<
     requestsPerMinute: 600,
     burstCapacity: 900,
     maxMonthlyReturns: 250_000,
+    maxBatchSize: 200,
     concurrentStreams: 16,
   },
   enterprise: {
@@ -122,6 +133,7 @@ export const PLAN_TIER_PRESETS: Record<
     requestsPerMinute: 3_000,
     burstCapacity: 4_500,
     maxMonthlyReturns: 2_500_000,
+    maxBatchSize: 500,
     concurrentStreams: 64,
   },
 };
@@ -178,6 +190,7 @@ export function buildQuotaForPlan(planTier: MerchantPlanTier): MerchantQuotaConf
     requestsPerMinute: preset.requestsPerMinute,
     burstCapacity: preset.burstCapacity,
     maxMonthlyReturns: preset.maxMonthlyReturns,
+    maxBatchSize: preset.maxBatchSize,
     concurrentStreams: preset.concurrentStreams,
     isolationMode: 'dedicated_policy_and_ledger',
   };
@@ -290,6 +303,7 @@ export function buildDefaultClientMerchants(): MerchantTenant[] {
         totalRequests: 0,
         throttledRequests: 0,
         remainingTokens: quota.burstCapacity,
+        returnsThisMonth: 0,
         utilizationPct: 0,
         avgRiskScore: 0,
         p95LatencyMs: 0,

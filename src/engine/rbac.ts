@@ -171,7 +171,15 @@ export interface RbacAuditRecord {
     | 'password_changed'
     | 'permissions_updated'
     | 'shop_link_updated'
-    | 'audit_clear_blocked';
+    | 'audit_clear_blocked'
+    | 'payment_recorded'
+    | 'payment_voided'
+    | 'plan_changed'
+    | 'billing_prices_updated'
+    | 'api_key_rotated'
+    | 'shop_counters_reset'
+    | 'burst_test_run'
+    | 'shop_status_changed';
   targetId: string;
   summary: string;
   createdAt: string;
@@ -193,6 +201,34 @@ export const MERCHANT_NAME_MAX_LEN = 80;
 export const STORE_DOMAIN_MIN_LEN = 3;
 export const STORE_DOMAIN_MAX_LEN = 120;
 export const STORE_DOMAIN_REGEX = /^[a-zA-Z0-9.-]+$/;
+
+/**
+ * One rule for a shop's web address, used on the screen and on the server (SHOP-05).
+ * Cleans it up (spaces, https://, path, trailing dot, capitals) and then checks it is a real domain name.
+ */
+export function normalizeStoreDomain(
+  raw: unknown
+): { ok: true; domain: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') return { ok: false, error: 'Enter the shop domain, for example shop.example.com.' };
+  let d = raw.trim().toLowerCase();
+  d = d.replace(/^[a-z][a-z0-9+.-]*:\/\//, ''); // https://
+  d = d.replace(/^www\./, '');
+  d = d.split(/[/?#]/)[0]; // path, query
+  d = d.replace(/:\d+$/, ''); // :443
+  d = d.replace(/\.+$/, ''); // trailing dot
+  if (d.length < STORE_DOMAIN_MIN_LEN || d.length > STORE_DOMAIN_MAX_LEN) {
+    return { ok: false, error: `The domain must be ${STORE_DOMAIN_MIN_LEN} to ${STORE_DOMAIN_MAX_LEN} characters, for example shop.example.com.` };
+  }
+  const labels = d.split('.');
+  const labelOk = (l: string) => l.length >= 1 && l.length <= 63 && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l);
+  if (labels.length < 2 || !labels.every(labelOk)) {
+    return { ok: false, error: 'That is not a valid domain. Use letters, numbers and hyphens in parts separated by single dots, for example shop.example.com.' };
+  }
+  if (!/^[a-z]{2,24}$/.test(labels[labels.length - 1])) {
+    return { ok: false, error: 'The domain must end with a real extension such as .com or .co.uk.' };
+  }
+  return { ok: true, domain: d };
+}
 
 /** New passwords need at least 12 characters (AUTH-07). Older, shorter passwords still sign in until changed. */
 export const PASSWORD_MIN_LEN = 12;
