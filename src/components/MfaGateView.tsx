@@ -13,6 +13,7 @@ import {
 import type { AuthenticatedUser } from '../engine/rbac';
 import { QrCodeDisplay } from './QrCodeDisplay';
 import { TuduLogo } from './TuduLogo';
+import { useToast } from '../toast';
 
 interface MfaGateViewProps {
   user: AuthenticatedUser;
@@ -49,6 +50,7 @@ export function MfaGateView({
   const [useRecoveryCode, setUseRecoveryCode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useToast(error, 'error');
   const [copiedField, setCopiedField] = useState<'secret' | 'uri' | 'recovery' | null>(null);
 
   // After initial MFA enrollment succeeds, show single-use recovery codes before entering workspace

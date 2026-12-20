@@ -1,3 +1,4 @@
+import { toast } from '../toast';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
@@ -145,6 +146,7 @@ export function GhostReturnMonitor({
   }, [filteredFindings, selectedFindingId]);
 
   const handleEscalate = (finding: GhostReturnFinding) => {
+    toast.success('Sent to the review queue');
     if (finding.source_request && onInspectInQueue) {
       onPushToQueue(buildGhostReturnRequestForQueue(finding));
       setEscalatedIds((prev) => ({ ...prev, [finding.finding_id]: true }));
@@ -157,6 +159,7 @@ export function GhostReturnMonitor({
   };
 
   const handleReset = () => {
+    toast.info('Ghost return monitor reset');
     cycleCounterRef.current = 1;
     setStockUpdates(buildInitialWarehouseStockFeed(outcomesRef.current));
     setAcknowledgedIds({});

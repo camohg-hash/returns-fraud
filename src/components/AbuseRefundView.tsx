@@ -30,6 +30,7 @@ import {
   formatRefundGateLabel,
 } from '../engine/agent';
 import { DecisionLabel } from './RiskRuler';
+import { useToast } from '../toast';
 
 interface QueueRow {
   request: ReturnRequest;
@@ -743,6 +744,7 @@ export function AbuseRefundView({
     kind: 'success' | 'error';
     text: string;
   } | null>(null);
+  useToast(routingFeedback?.text, routingFeedback?.kind === 'error' ? 'error' : 'success');
 
   // Keep draft synchronized when external config changes (e.g. policy template load or reset)
   useEffect(() => {

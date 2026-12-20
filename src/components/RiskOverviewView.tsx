@@ -33,6 +33,7 @@ import type {
 import { downloadRiskOverviewPdf } from '../engine/riskOverviewPdf';
 import { hasPermission } from '../engine/rbac';
 import type { UserRole } from '../engine/rbac';
+import { useToast } from '../toast';
 
 interface RiskOverviewViewProps {
   rows: EvaluatedReturnRow[];
@@ -214,6 +215,7 @@ export function RiskOverviewView({
     status: 'idle' | 'generating' | 'downloaded' | 'error';
     message?: string;
   }>({ status: 'idle' });
+  useToast(pdfFeedback.status === 'downloaded' ? 'PDF downloaded' : pdfFeedback.status === 'error' ? (pdfFeedback.message ?? 'Could not create the PDF') : null, pdfFeedback.status === 'error' ? 'error' : 'success');
 
   const isAuthorized = hasPermission(userRole, 'risk_overview:view');
 

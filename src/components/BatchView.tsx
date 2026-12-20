@@ -16,6 +16,7 @@ import {
 } from '../engine/agent';
 import { DEMO_DATA_ENABLED, EXTENDED_SAMPLE_RETURNS, PROMPT_SAMPLE_RETURNS } from '../engine/sampleData';
 import { DecisionLabel } from './RiskRuler';
+import { useToast } from '../toast';
 
 interface BatchViewProps {
   config: RuleConfig;
@@ -59,6 +60,7 @@ export function BatchView({ config, onImportToQueue }: BatchViewProps) {
   );
   const [copiedCli, setCopiedCli] = useState(false);
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
+  useToast(importFeedback, 'success');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const parsedResult = useMemo(() => validateAndParseRequests(jsonInput), [jsonInput]);

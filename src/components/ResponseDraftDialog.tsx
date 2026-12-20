@@ -18,6 +18,7 @@ import {
   detectRecommendedFraudResponseCategory,
   generateTemplatedFraudResponse,
 } from '../engine/fraudResponseTemplates';
+import { useToast } from '../toast';
 
 interface ResponseDraftDialogProps {
   open: boolean;
@@ -53,6 +54,7 @@ export function ResponseDraftDialog({
   const [body, setBody] = useState('');
   const [isCustomized, setIsCustomized] = useState(false);
   const [copiedMode, setCopiedMode] = useState<'full' | 'body' | null>(null);
+  useToast(copiedMode ? 'Copied to clipboard' : null, 'success');
 
   const activeCategoryMeta = useMemo(
     () =>

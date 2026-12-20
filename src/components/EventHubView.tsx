@@ -29,6 +29,7 @@ import {
 import type { ProcessedReturnOutcome } from '../engine/ghostReturns';
 import { GhostReturnMonitor } from './GhostReturnMonitor';
 import { DecisionLabel, RiskRuler } from './RiskRuler';
+import { useToast } from '../toast';
 
 interface EventHubViewProps {
   config: RuleConfig;
@@ -75,7 +76,9 @@ export function EventHubView({
   const [dispatchingAll, setDispatchingAll] = useState(false);
   const [dispatchingVelocity, setDispatchingVelocity] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  useToast(errorMsg, 'error');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  useToast(copiedKey ? 'Copied to clipboard' : null, 'success');
   const [pushedId, setPushedId] = useState<string | null>(null);
 
   const eventSeqRef = useRef(1);
