@@ -117,7 +117,7 @@ export interface AdminPanelViewProps {
   onRefreshTenantsFromServer: () => Promise<void>;
   onPushToQueue: (request: ReturnRequest) => void;
   onInspectInQueue: (requestIdOrRequest: string | ReturnRequest) => void;
-  onImportBatchToQueue: (imported: ReturnRequest[], replace: boolean) => void;
+  onImportBatchToQueue: (imported: ReturnRequest[], replace: boolean, alreadyAudited?: boolean) => void;
 }
 
 export function AdminPanelView({
@@ -348,7 +348,11 @@ export function AdminPanelView({
           )}
 
           {integrationsSubTab === 'batch' && (
-            <BatchView config={config} onImportToQueue={onImportBatchToQueue} />
+            <BatchView
+              config={config}
+              shops={tenants.map((t) => ({ id: t.merchantId, name: t.name }))}
+              onImportToQueue={onImportBatchToQueue}
+            />
           )}
         </div>
       )}

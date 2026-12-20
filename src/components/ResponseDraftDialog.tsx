@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { copyText } from '../copyText';
 import {
   Check,
   Copy,
@@ -142,7 +143,8 @@ export function ResponseDraftDialog({
       mode === 'full'
         ? `To: ${request.customer.email}\nSubject: ${subject}\n\n${body}`
         : body;
-    void navigator.clipboard?.writeText(text).then(() => {
+    void copyText(text, { silent: true }).then((ok) => {
+      if (!ok) return;
       setCopiedMode(mode);
       window.setTimeout(() => {
         setCopiedMode((prev) => (prev === mode ? null : prev));

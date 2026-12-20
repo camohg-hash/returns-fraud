@@ -1,4 +1,5 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { copyText } from '../copyText';
 import { sessionPost } from '../workspaceApi';
 import {
   ArrowUpRight,
@@ -341,7 +342,7 @@ export function EmailReportsView({
     const textToCopy =
       previewTab === 'html_source' ? report.htmlBody : report.plainText;
     try {
-      await navigator.clipboard.writeText(textToCopy);
+      if (!(await copyText(textToCopy, { silent: true }))) throw new Error('copy failed');
       setCopiedMode(previewTab);
       appendDispatchLog('copied');
       showToast(

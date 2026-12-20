@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { copyText } from '../copyText';
 import type { FormEvent } from 'react';
 import {
   AlertCircle,
@@ -554,12 +555,9 @@ export function AccessControlView({
   };
 
   const handleCopyPhoneText = async (field: 'secret' | 'recovery', text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, { silent: true })) {
       setCopiedPhoneField(field);
       window.setTimeout(() => setCopiedPhoneField(null), 2000);
-    } catch {
-      // Clipboard unavailable
     }
   };
 
@@ -1259,7 +1257,7 @@ export function AccessControlView({
             <p className="text-neutral-300 mb-1">One-time link (shown once, do not share publicly):</p>
             <div className="flex items-center gap-2">
               <input readOnly value={shownLink} onFocus={(e) => e.currentTarget.select()} className="flex-1 h-8 px-2 text-[11px] font-mono bg-black border border-neutral-800 rounded-md text-white" />
-              <button type="button" onClick={() => { void navigator.clipboard?.writeText(shownLink); }} className="h-8 px-3 text-xs font-semibold text-black bg-white rounded-md cursor-pointer">Copy</button>
+              <button type="button" onClick={() => { void copyText(shownLink); }} className="h-8 px-3 text-xs font-semibold text-black bg-white rounded-md cursor-pointer">Copy</button>
               <button type="button" onClick={() => setShownLink(null)} className="h-8 px-3 text-xs text-neutral-300 border border-neutral-800 rounded-md cursor-pointer">Hide</button>
             </div>
           </div>

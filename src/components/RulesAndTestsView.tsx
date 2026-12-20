@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { copyText } from '../copyText';
 import {
   AlertTriangle,
   Bell,
@@ -701,7 +702,8 @@ export function RulesAndTestsView({
 
   useToast(copiedPayload ? 'Sample payload copied' : null, 'success');
   const handleCopySamplePayload = () => {
-    void navigator.clipboard?.writeText(sampleAlertPayload).then(() => {
+    void copyText(sampleAlertPayload, { silent: true }).then((ok) => {
+      if (!ok) return;
       setCopiedPayload(true);
       setTimeout(() => setCopiedPayload(false), 1800);
     });

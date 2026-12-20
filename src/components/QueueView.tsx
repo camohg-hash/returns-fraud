@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyText } from '../copyText';
 import { subscribeConsoleEvents } from '../workspaceApi';
 import {
   AlertTriangle,
@@ -1651,21 +1652,19 @@ export function QueueView({
   };
 
   const handleCopyCli = async (decision: Decision) => {
-    try {
-      await navigator.clipboard.writeText(formatCliLine(decision));
+    if (await copyText(formatCliLine(decision), { silent: true })) {
       setCopiedId(decision.request_id);
       window.setTimeout(() => setCopiedId(null), 1600);
-    } catch {
+    } else {
       setCopiedId(null);
     }
   };
 
   const handleCopyDeniedSummary = async (requestId: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, { silent: true })) {
       setCopiedSummaryId(requestId);
       window.setTimeout(() => setCopiedSummaryId(null), 1600);
-    } catch {
+    } else {
       setCopiedSummaryId(null);
     }
   };

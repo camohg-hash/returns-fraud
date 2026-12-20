@@ -1,4 +1,5 @@
 import { useToast } from '../toast';
+import { copyText } from '../copyText';
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
@@ -361,11 +362,10 @@ def evaluate_rms_return(raw_payload: dict) -> dict:
   }, [origin, activePreset, mapping, parsedPreview, routingPolicy]);
 
   const handleCopy = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, { silent: true })) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 1600);
-    } catch {
+    } else {
       setCopiedKey(null);
     }
   };

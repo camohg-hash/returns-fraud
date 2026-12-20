@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { copyText } from '../copyText';
 import type { FormEvent } from 'react';
 import {
   Check,
@@ -110,12 +111,9 @@ export function MfaGateView({
   }, [isEnrolling, loadEnrollment]);
 
   const handleCopy = async (field: 'secret' | 'uri' | 'recovery', text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, { silent: true })) {
       setCopiedField(field);
       window.setTimeout(() => setCopiedField(null), 2000);
-    } catch {
-      // Clipboard unavailable
     }
   };
 

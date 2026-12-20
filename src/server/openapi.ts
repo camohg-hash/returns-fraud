@@ -618,6 +618,12 @@ export function buildOpenApiSpec(baseUrl: string) {
               schema: { type: 'string', enum: ['core', 'return_abuse', 'refund_fraud'] },
             },
             {
+              name: 'merchant_id',
+              in: 'query',
+              description: 'Operators only: show one shop\'s decisions, or "unassigned" for returns with no shop. Shop keys always see only their own shop.',
+              schema: { type: 'string' },
+            },
+            {
               name: 'limit',
               in: 'query',
               schema: { type: 'integer', minimum: 1, maximum: 250, default: 50 },

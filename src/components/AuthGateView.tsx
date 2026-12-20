@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { copyText } from '../copyText';
 import type { FormEvent } from 'react';
 import {
   ArrowLeft,
@@ -415,12 +416,9 @@ export function AuthGateView({
 
   const handleCopyQrLink = useCallback(async () => {
     if (!qrSession?.scanUrl) return;
-    try {
-      await navigator.clipboard.writeText(qrSession.scanUrl);
+    if (await copyText(qrSession.scanUrl, { silent: true })) {
       setCopiedQrLink(true);
       window.setTimeout(() => setCopiedQrLink(false), 2000);
-    } catch {
-      // Clipboard unavailable
     }
   }, [qrSession]);
 

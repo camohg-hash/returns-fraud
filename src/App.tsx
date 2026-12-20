@@ -156,7 +156,7 @@ function buildInitialAuditEntries(
 ): AuditLogEntry[] {
   const baseTime = Date.now() - rows.length * 60_000;
   return rows.map((row, idx) => ({
-    decision_id: `ws_init_${row.request.request_id}_${idx + 1}`,
+    decision_id: `ws_scored_${row.request.request_id}`,
     request_id: row.request.request_id,
     origin: 'workspace',
     source: 'workspace_queue',
@@ -778,8 +778,12 @@ function WorkspaceApp({
 
   const appendAuditEntry = useCallback(
     (request: ReturnRequest, decision: Decision, source: string, routingOverride?: string) => {
+      // QUEUE-05: a return gets one scoring entry; overrides get one entry per action. Repeats are ignored.
+      const entryKey = source.startsWith('manual_override_')
+        ? `ws_${source}_${request.request_id}`
+        : `ws_scored_${request.request_id}`;
       const entry: AuditLogEntry = {
-        decision_id: `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        decision_id: entryKey,
         request_id: request.request_id,
         origin: 'workspace',
         source,
@@ -801,7 +805,9 @@ function WorkspaceApp({
         decision,
         request,
       };
-      setWorkspaceLogs((prev) => [entry, ...prev].slice(0, 300));
+      setWorkspaceLogs((prev) =>
+        prev.some((e) => e.decision_id === entryKey) ? prev : [entry, ...prev].slice(0, 1000)
+      );
     },
     [effectiveConfig.denyThreshold, effectiveConfig.manualReviewThreshold]
   );
@@ -1019,7 +1025,7 @@ function WorkspaceApp({
   }, [isAdmin, showFeedback]);
 
   const handleImportBatchToQueue = useCallback(
-    (imported: ReturnRequest[], replace: boolean) => {
+    (imported: ReturnRequest[], replace: boolean, alreadyAudited = false) => {
       if (!canRef.current('batch:execute')) {
         showFeedback('Read-only mode: your role does not have permission to import batch data.');
         return;
@@ -1034,8 +1040,11 @@ function WorkspaceApp({
           ...prev.filter((p) => !imported.some((i) => i.request_id === p.request_id)),
         ]);
       }
-      for (const req of imported.slice(0, 25)) {
-        appendAuditEntry(req, agent.process(req), 'batch_cli_import');
+      // The server already saved an audit entry for every return it scored; only add our own if it did not.
+      if (!alreadyAudited) {
+        for (const req of imported) {
+          appendAuditEntry(req, agent.process(req), 'batch_cli_import');
+        }
       }
       if (imported[0]) {
         setSelectedId(imported[0].request_id);
@@ -1233,6 +1242,7 @@ function WorkspaceApp({
               {t.name}
             </option>
           ))}
+          <option value="unassigned">Unassigned (no shop)</option>
         </select>
       </div>
 
@@ -1483,6 +1493,8 @@ function WorkspaceApp({
 
           {activeView === 'audit_logs' && (
             <AuditLogsView
+              key={activeMerchantId}
+              merchantScope={activeMerchantId}
               workspaceLogs={workspaceLogs}
               config={effectiveConfig}
               canExportCsv={hasPermission(authUser.role, 'audit_logs:export_csv')}
