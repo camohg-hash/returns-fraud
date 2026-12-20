@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { Decision, ReturnRequest, RuleConfig } from '../engine/models';
 import {
+  canPerformMutation,
   isPlatformAdmin,
   type AuthenticatedUser,
   type WorkspaceViewId,
@@ -110,6 +111,7 @@ export interface AdminPanelViewProps {
   onSignOut: () => void;
   onChangeConfig: (next: RuleConfig) => void;
   onResetConfig: () => void;
+  onLoadSavedPolicy: (next: RuleConfig) => void;
   onSelectActiveMerchant: (merchantId: string) => void;
   onTenantsUpdated: (nextTenants: MerchantTenant[], nextFleet?: FleetScaleSummary) => void;
   onRefreshTenantsFromServer: () => Promise<void>;
@@ -133,6 +135,7 @@ export function AdminPanelView({
   onSignOut,
   onChangeConfig,
   onResetConfig,
+  onLoadSavedPolicy,
   onSelectActiveMerchant,
   onTenantsUpdated,
   onRefreshTenantsFromServer,
@@ -272,6 +275,10 @@ export function AdminPanelView({
           onResetConfig={onResetConfig}
           isDefaultConfig={isDefaultConfig}
           evaluatedDecisions={scopedRows.map((r) => r.decision)}
+          scopeId={activeMerchantId && activeMerchantId !== 'all' ? activeMerchantId : 'global'}
+          scopeLabel={activeMerchantId && activeMerchantId !== 'all' ? (tenants.find((t) => t.merchantId === activeMerchantId)?.name ?? activeMerchantId) : 'All shops (default rules)'}
+          canEdit={canPerformMutation(currentUser, 'rules:edit')}
+          onLoadSavedPolicy={onLoadSavedPolicy}
         />
       )}
 

@@ -338,6 +338,15 @@ export function getMerchantPolicy(merchantId: string | undefined): RuleConfig | 
   return tenant ? cloneRuleConfig(tenant.policy) : null;
 }
 
+/** Replaces the whole scoring policy of one shop (already checked by the caller). */
+export function setMerchantPolicy(merchantId: string, policy: RuleConfig): boolean {
+  const tenant = tenantsById.get(merchantId.trim().toLowerCase());
+  if (!tenant) return false;
+  tenant.policy = cloneRuleConfig(policy);
+  tenant.updatedAt = new Date().toISOString();
+  return true;
+}
+
 export function authenticateTenantApiKey(
   rawToken: string | null | undefined
 ): { tenant: MerchantTenant; keyId: string } | null {

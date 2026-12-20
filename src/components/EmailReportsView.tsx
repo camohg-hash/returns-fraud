@@ -1,4 +1,5 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { sessionPost } from '../workspaceApi';
 import {
   ArrowUpRight,
   Bookmark,
@@ -155,6 +156,21 @@ export function EmailReportsView({
       cancelled = true;
     };
   }, []);
+
+  // Scheduled sends are written by the server; look for new ones every minute.
+  useEffect(() => {
+    if (!storeLoaded) return;
+    const timer = window.setInterval(() => {
+      void loadReportDispatchHistory().then((history) => {
+        setDispatchHistory((prev) => {
+          const ids = new Set(prev.map((p) => p.id));
+          const fresh = history.filter((h) => !ids.has(h.id));
+          return fresh.length ? [...fresh, ...prev].sort((a, b) => b.dispatchedAt.localeCompare(a.dispatchedAt)).slice(0, 40) : prev;
+        });
+      });
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [storeLoaded]);
 
   useEffect(() => {
     if (!storeLoaded) return;
@@ -362,7 +378,7 @@ export function EmailReportsView({
     showToast('ok', `Downloaded fraud-daily-report-${slug}.html.`);
   };
 
-  const handleRunReportNow = () => {
+  const handleRunReportNow = async () => {
     if (parsedRecipients.length === 0) {
       showToast('error', 'Add at least one recipient email address before running.');
       return;
@@ -371,14 +387,21 @@ export function EmailReportsView({
       showToast('error', `Invalid recipient email: ${invalidEmails[0]}`);
       return;
     }
-    appendDispatchLog(
-      'generated',
-      effectiveDraft.schedule.enabled ? 'scheduled_preview' : 'manual'
-    );
-    showToast(
-      'ok',
-      `Generated daily report for ${parsedRecipients.length} recipient${parsedRecipients.length === 1 ? '' : 's'} (${report.summary.dailyFlagCount} flags, ${report.summary.topRiskReturns.length} top risks).`
-    );
+    const saved = customTemplates.find((t) => t.id === selectedTemplateId);
+    if (!saved) {
+      showToast('error', 'Save this report as a template first. The server sends only saved templates.');
+      return;
+    }
+    // Make sure the server has the latest saved copy before it sends.
+    await saveCustomEmailTemplates(customTemplates);
+    const result = await sessionPost<{ entry?: ReportDispatchLogEntry; error?: string }>('/api/email-reports/send', { templateId: saved.id });
+    const entry = result.data.entry;
+    if (entry) setDispatchHistory((prev) => [entry, ...prev].slice(0, 40));
+    if (result.ok && entry?.status === 'sent') {
+      showToast('ok', `Email sent to ${entry.recipients.length} recipient${entry.recipients.length === 1 ? '' : 's'} (${entry.dailyFlagCount} flags).`);
+    } else {
+      showToast('error', `Email was NOT sent: ${entry?.error ?? result.data.error ?? 'unknown problem'}`);
+    }
   };
 
   const handleExportTemplatesJson = () => {
@@ -530,7 +553,7 @@ export function EmailReportsView({
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Play size={13} aria-hidden="true" />
-            <span>Generate &amp; Run Report</span>
+            <span>Send report now</span>
           </button>
         </div>
       </div>
@@ -1604,7 +1627,11 @@ export function EmailReportsView({
                           {run.highestRiskCount}
                         </td>
                         <td className="px-5 py-2.5 text-right font-mono text-neutral-400 whitespace-nowrap">
-                          {run.deliveryAction === 'generated'
+                          {run.status === 'sent'
+                            ? run.mode === 'scheduled' ? 'Sent (scheduled)' : 'Sent'
+                            : run.status === 'failed'
+                              ? `Failed${run.error ? `: ${run.error}` : ''}`
+                              : run.deliveryAction === 'generated'
                             ? run.mode === 'scheduled_preview'
                               ? 'Scheduled Run'
                               : 'Generated'

@@ -718,6 +718,20 @@ function WorkspaceApp({
     [activeMerchant, activeView, config, isAdmin, showFeedback, trackConfigChange]
   );
 
+  // Puts the rules saved on the server into the screen (no permission check, nothing is saved).
+  const handleLoadSavedPolicy = useCallback(
+    (next: RuleConfig) => {
+      if (activeMerchant) {
+        setTenants((prev) =>
+          prev.map((t) => (t.merchantId === activeMerchant.merchantId ? { ...t, policy: cloneRuleConfig(next) } : t))
+        );
+      } else {
+        setConfig(cloneRuleConfig(next));
+      }
+    },
+    [activeMerchant]
+  );
+
   const handleResetConfig = useCallback(() => {
     if (!canRef.current('rules:edit')) {
       showFeedback('Read-only mode: your role does not have permission to reset policies.');
@@ -1533,6 +1547,7 @@ function WorkspaceApp({
               onSignOut={() => void onSignOut()}
               onChangeConfig={handleChangeConfig}
               onResetConfig={handleResetConfig}
+              onLoadSavedPolicy={handleLoadSavedPolicy}
               onSelectActiveMerchant={(merchantId) => {
                 setActiveMerchantId(merchantId);
                 showFeedback(

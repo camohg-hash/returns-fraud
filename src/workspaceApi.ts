@@ -31,6 +31,13 @@ export function setWorkspaceAuthToken(token: string | null): void {
   sessionToken = token;
 }
 
+/** Sends a JSON request to the server with the signed-in session. */
+export async function sessionPost<T = unknown>(path: string, body: unknown): Promise<{ ok: boolean; status: number; data: T }> {
+  const resp = await fetch(path, { method: 'POST', headers: headers(true), body: JSON.stringify(body) });
+  const data = (await resp.json().catch(() => ({}))) as T;
+  return { ok: resp.ok, status: resp.status, data };
+}
+
 function headers(json = false): Record<string, string> {
   return {
     'X-Requested-With': 'ReturnsFraudConsole',

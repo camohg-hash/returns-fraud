@@ -118,8 +118,14 @@ export interface ReportDispatchLogEntry {
   recipients: string[];
   dailyFlagCount: number;
   highestRiskCount: number;
-  mode: 'manual' | 'scheduled_preview';
-  deliveryAction: 'generated' | 'copied' | 'downloaded_eml' | 'downloaded_html';
+  mode: 'manual' | 'scheduled_preview' | 'scheduled';
+  deliveryAction: 'generated' | 'copied' | 'downloaded_eml' | 'downloaded_html' | 'emailed';
+  /** Set when the server really tried to send the email. */
+  status?: 'sent' | 'failed';
+  error?: string;
+  /** The day this scheduled run belongs to (YYYY-MM-DD, UTC). */
+  slot?: string;
+  attempt?: number;
 }
 
 
@@ -969,7 +975,9 @@ export async function loadReportDispatchHistory(): Promise<ReportDispatchLogEntr
   const records = await listWorkspace<ReportDispatchLogEntry>('email_dispatch_log');
   const entries = records.map((r) => r.data).filter((d) => d && typeof d === 'object');
   knownDispatchIds = new Set(records.map((r) => r.id));
-  return entries.slice(0, 40);
+  return entries
+    .sort((a, b) => String(b.dispatchedAt).localeCompare(String(a.dispatchedAt)))
+    .slice(0, 40);
 }
 
 export async function saveReportDispatchHistory(entries: ReportDispatchLogEntry[]): Promise<boolean> {
@@ -977,8 +985,7 @@ export async function saveReportDispatchHistory(entries: ReportDispatchLogEntry[
   const items = trimmed.map((e, i) => ({ id: dispatchEntryId(e, i), data: e as object }));
   const saved = await putWorkspaceBulk('email_dispatch_log', items);
   const keep = new Set(items.map((i) => i.id));
-  const removed = [...knownDispatchIds].filter((id) => !keep.has(id));
-  const deleted = removed.length === 0 ? true : await deleteWorkspaceMany('email_dispatch_log', removed);
-  if (saved.ok && deleted) knownDispatchIds = keep;
-  return saved.ok && deleted;
+  // Entries are never deleted from here: the server also writes to this log (scheduled sends) and trims it itself.
+  void keep;
+  return saved.ok;
 }

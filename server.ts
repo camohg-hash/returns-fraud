@@ -17,6 +17,10 @@ import { registerDenyAlertPersistence } from './src/server/denyAlerts.ts';
 import { registerAbuseAlertPersistence } from './src/server/abuseAlerts.ts';
 import { registerSandboxPersistence } from './src/server/sandboxRules.ts';
 import { validateReturnData } from './src/server/returnValidation.ts';
+import { runSchedulerTick, sendReportNow, startReportScheduler, type SchedulerDeps } from './src/server/reportScheduler.ts';
+import type { EmailReportTemplate, ReportDispatchLogEntry } from './src/engine/emailReportGenerator.ts';
+import { listPolicyChanges, getPolicyChange, recordPolicyChange, registerPolicyHistoryPersistence } from './src/server/policyHistory.ts';
+import { ingestWarehouseUpdates, listWarehouseUpdates, registerWarehousePersistence } from './src/server/warehouse.ts';
 import {
   CURRENCIES,
   PAYMENT_METHODS,
@@ -49,6 +53,9 @@ import {
 } from './src/engine/agent.ts';
 import {
   DEFAULT_RULE_CONFIG,
+  DEFAULT_RULE_CONDITIONS,
+  mergeConditions,
+  resolveConditions,
   MITIGATION_ACTION_METADATA,
   SIGNAL_METADATA,
   validateReturnNoteInput,
@@ -175,6 +182,7 @@ import {
   getTenantMaxBatchSize,
   resetTenantCounters,
   getMerchantPolicy,
+  setMerchantPolicy,
   getMerchantTenantById,
   listMerchantTenants,
   provisionMerchantTenant,
@@ -923,9 +931,16 @@ const ALLOWED_SIGNAL_NAMES = new Set<SignalName>(
   Object.keys(SIGNAL_METADATA) as SignalName[]
 );
 
+class PolicyValidationError extends Error {
+  constructor(public readonly problems: string[]) {
+    super(problems.join(' '));
+  }
+}
+
 function sanitizeRuleConfig(
   input: unknown,
-  base: RuleConfig = activePolicy
+  base: RuleConfig = activePolicy,
+  strict = false
 ): RuleConfig | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
   const raw = input as Record<string, unknown>;
@@ -940,8 +955,17 @@ function sanitizeRuleConfig(
     },
     abuseAlertRouting: cloneAbuseAlertRoutingConfig(base.abuseAlertRouting),
     automatedMitigations: base.automatedMitigations.map((r) => ({ ...r })),
+    conditions: { ...resolveConditions(base), highAbuseCategories: [...resolveConditions(base).highAbuseCategories] },
     weights: { ...base.weights },
   };
+  if (raw.conditions !== undefined) {
+    const mc = mergeConditions(raw.conditions, merged.conditions!);
+    if (mc.errors.length) {
+      if (strict) throw new PolicyValidationError(mc.errors);
+    } else {
+      merged.conditions = mc.value;
+    }
+  }
 
   if (typeof raw.manualReviewThreshold === 'number' && Number.isFinite(raw.manualReviewThreshold)) {
     merged.manualReviewThreshold = Math.max(1, Math.min(99, Math.round(raw.manualReviewThreshold)));
@@ -1149,6 +1173,8 @@ async function startServer() {
   registerAbuseAlertPersistence();
   registerSandboxPersistence();
   registerWebhookReplayPersistence();
+  registerWarehousePersistence();
+  registerPolicyHistoryPersistence();
   registerBillingPersistence();
   registerRateLimitPersistence();
   registerServerPersistence();
@@ -3276,6 +3302,153 @@ async function startServer() {
   });
 
   // =========================================================================
+  // SCORING RULES (/api/policy): saved on the server with a history of every change (RULE-01, RULE-03).
+  // scope = "global" (default rules) or a shop id (rules for that shop only).
+  // =========================================================================
+  app.use('/api/policy', express.json({ limit: '128kb' }));
+  const policyActor = (req: Request, res: Response, write: boolean): { actor: AuthenticatedUser; scope: string } | null => {
+    res.setHeader('Cache-Control', 'no-store');
+    const secFetchSite = req.header('sec-fetch-site');
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin access is forbidden.' });
+      return null;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return null;
+    }
+    if (!authorizePermission(actor, write ? 'rules:edit' : 'rules:view')) {
+      res.status(403).json({ ok: false, error: 'You do not have permission for scoring rules.' });
+      return null;
+    }
+    const raw = String((req.method === 'GET' ? req.query.scope : (req.body as Record<string, unknown> | undefined)?.scope ?? req.query.scope) ?? 'global').trim().toLowerCase() || 'global';
+    const unrestricted = isExemptOperationalRole(actor.role) || isPlatformAdminActor(actor);
+    if (raw === 'global') {
+      if (write && !unrestricted) {
+        res.status(403).json({ ok: false, error: 'Only the platform team can change the default rules. Pick your shop.' });
+        return null;
+      }
+    } else {
+      if (!getMerchantTenantById(raw)) {
+        res.status(404).json({ ok: false, error: 'Shop not found.' });
+        return null;
+      }
+      if (!unrestricted && (actor.storeId || '').trim().toLowerCase() !== raw) {
+        res.status(403).json({ ok: false, error: 'You can only use the rules of your own shop.' });
+        return null;
+      }
+    }
+    return { actor, scope: raw };
+  };
+  const currentPolicyFor = (scope: string): RuleConfig =>
+    scope === 'global' ? activePolicy : getMerchantPolicy(scope) ?? activePolicy;
+  const applyPolicy = (scope: string, next: RuleConfig) => {
+    if (scope === 'global') {
+      activePolicy = next;
+      syncAbuseAlertRoutingFromPolicy(activePolicy.abuseAlertRouting);
+    } else {
+      setMerchantPolicy(scope, next);
+    }
+  };
+  const defaultPolicyCopy = (): RuleConfig =>
+    sanitizeRuleConfig(JSON.parse(JSON.stringify(DEFAULT_RULE_CONFIG)), DEFAULT_RULE_CONFIG) as RuleConfig;
+  const policyAudit = (actor: AuthenticatedUser, scope: string, summary: string) =>
+    recordRbacAudit({
+      actorUid: actor.uid,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'policy_updated',
+      targetId: scope.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128) || 'global',
+      summary: summary.slice(0, 240),
+    });
+  const whoChanged = (a: AuthenticatedUser) => ({ userId: a.userId, name: a.displayName || a.userId, role: a.role });
+  const publicChange = (c: ReturnType<typeof getPolicyChange> & object) => ({
+    id: c.id, scope: c.scope, kind: c.kind, at: c.at, by: c.by, note: c.note, changes: c.changes,
+  });
+
+  app.get('/api/policy', (req: Request, res: Response) => {
+    const ctx = policyActor(req, res, false);
+    if (!ctx) return;
+    const policy = currentPolicyFor(ctx.scope);
+    res.json({
+      ok: true,
+      scope: ctx.scope,
+      policy: { ...policy, conditions: resolveConditions(policy) },
+      defaults: { ...DEFAULT_RULE_CONFIG, conditions: DEFAULT_RULE_CONDITIONS },
+      is_default: JSON.stringify(policy.conditions ? policy : { ...policy, conditions: DEFAULT_RULE_CONDITIONS }) ===
+        JSON.stringify(DEFAULT_RULE_CONFIG),
+    });
+  });
+
+  app.get('/api/policy/history', (req: Request, res: Response) => {
+    const ctx = policyActor(req, res, false);
+    if (!ctx) return;
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const { items, total } = listPolicyChanges(ctx.scope, limit, offset);
+    res.json({ ok: true, scope: ctx.scope, total, items: items.map(publicChange) });
+  });
+
+  const savePolicy = (
+    req: Request,
+    res: Response,
+    kind: 'save' | 'reset' | 'restore',
+    build: (ctx: { actor: AuthenticatedUser; scope: string }, current: RuleConfig) => RuleConfig | null
+  ) => {
+    const ctx = policyActor(req, res, true);
+    if (!ctx) return;
+    const current = currentPolicyFor(ctx.scope);
+    let next: RuleConfig | null;
+    try {
+      next = build(ctx, current);
+    } catch (e) {
+      if (e instanceof PolicyValidationError) {
+        res.status(400).json({ ok: false, error: 'Some rule settings are not valid.', problems: e.problems });
+        return;
+      }
+      throw e;
+    }
+    if (!next) {
+      if (!res.headersSent) res.status(400).json({ ok: false, error: 'Rules payload is not valid.' });
+      return;
+    }
+    const note = typeof (req.body as Record<string, unknown> | undefined)?.note === 'string' ? String((req.body as Record<string, unknown>).note) : '';
+    const entry = recordPolicyChange({ scope: ctx.scope, kind, by: whoChanged(ctx.actor), note, before: current, after: next });
+    if (!entry) {
+      res.json({ ok: true, changed: false, policy: current, message: 'Nothing changed.' });
+      return;
+    }
+    applyPolicy(ctx.scope, next);
+    policyAudit(ctx.actor, ctx.scope, `Rules ${kind === 'save' ? 'saved' : kind === 'reset' ? 'reset to defaults' : 'restored'} (${entry.changes.length} setting${entry.changes.length === 1 ? '' : 's'}) for ${ctx.scope}`);
+    res.json({ ok: true, changed: true, scope: ctx.scope, policy: next, change: publicChange(entry) });
+  };
+
+  app.put('/api/policy', (req: Request, res: Response) => {
+    savePolicy(req, res, 'save', (ctx, current) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (!body.policy || typeof body.policy !== 'object' || Array.isArray(body.policy)) return null;
+      return sanitizeRuleConfig(body.policy, current, true) ?? null;
+    });
+  });
+
+  app.post('/api/policy/reset', (req: Request, res: Response) => {
+    savePolicy(req, res, 'reset', () => defaultPolicyCopy());
+  });
+
+  app.post('/api/policy/history/:id/restore', (req: Request, res: Response) => {
+    savePolicy(req, res, 'restore', (ctx) => {
+      const old = getPolicyChange(String(req.params.id));
+      if (!old || old.scope !== ctx.scope) {
+        res.status(404).json({ ok: false, error: 'That change was not found for this scope.' });
+        return null;
+      }
+      // Go back to the rules as they were BEFORE that change.
+      return sanitizeRuleConfig(old.before, defaultPolicyCopy(), true) ?? null;
+    });
+  });
+
+  // =========================================================================
   // BILLING (/api/billing): payments are recorded by hand by the Platform Administrator.
   // =========================================================================
   app.use('/api/billing', express.json({ limit: '64kb' }));
@@ -3453,7 +3626,7 @@ async function startServer() {
     if (method === 'GET') {
       if (path === '/health' || path === '/openapi.json') return 'any';
       if (path === '/decisions' || path.startsWith('/decisions/')) return ['queue:view', 'audit_logs:view', 'rest_api:access'];
-      if (path.startsWith('/events') || path === '/systems') return ['events_hub:view', 'rest_api:access'];
+      if (path.startsWith('/events') || path === '/systems' || path.startsWith('/warehouse')) return ['events_hub:view', 'rest_api:access'];
       if (path === '/policy' || path === '/signals') return ['rules:view', 'queue:view', 'evaluator:view', 'rest_api:access'];
       if (path.startsWith('/alerts') || path.startsWith('/webhooks')) {
         return ['rules:view', 'abuse_refund:view', 'integration:manage', 'rest_api:access', 'events_hub:view'];
@@ -3463,7 +3636,7 @@ async function startServer() {
     if (method === 'POST' && path === '/returns/score') return ['evaluator:view'];
     if (path.startsWith('/policy') || path.startsWith('/alerts')) return ['rules:edit'];
     if (path === '/returns/batch') return ['batch:execute'];
-    if (path.startsWith('/events')) return ['events_hub:ingest'];
+    if (path.startsWith('/events') || path.startsWith('/warehouse')) return ['events_hub:ingest'];
     if (path.startsWith('/webhooks')) return ['integration:manage', 'events_hub:ingest'];
     return ['admin:panel']; // sandbox rules, rate limits and anything else: administrator only
   }
@@ -3818,6 +3991,8 @@ async function startServer() {
     'GET /health',
     'GET /openapi.json',
     'GET /decisions',
+    'POST /warehouse/stock-updates',
+    'GET /warehouse/stock-updates',
   ]);
   app.use('/api/v1', (req: ApiRequest, res: Response, next: NextFunction) => {
     if (!req.tenantKeyId) {
@@ -4743,7 +4918,16 @@ async function startServer() {
     }
     const candidate =
       body.policy && typeof body.policy === 'object' ? body.policy : body;
-    const updated = sanitizeRuleConfig(candidate, activePolicy);
+    let updated: RuleConfig | undefined;
+    try {
+      updated = sanitizeRuleConfig(candidate, activePolicy, true);
+    } catch (e) {
+      if (e instanceof PolicyValidationError) {
+        sendApiError(req, res, 400, 'INVALID_POLICY', e.problems.join(' '));
+        return;
+      }
+      throw e;
+    }
     if (!updated) {
       sendApiError(req, res, 400, 'INVALID_POLICY', 'Unable to parse scoring policy configuration.');
       return;
@@ -4767,6 +4951,7 @@ async function startServer() {
       },
       abuseAlertRouting: cloneAbuseAlertRoutingConfig(DEFAULT_RULE_CONFIG.abuseAlertRouting),
       automatedMitigations: DEFAULT_RULE_CONFIG.automatedMitigations.map((r) => ({ ...r })),
+      conditions: { ...DEFAULT_RULE_CONDITIONS, highAbuseCategories: [...DEFAULT_RULE_CONDITIONS.highAbuseCategories] },
       weights: { ...DEFAULT_RULE_CONFIG.weights },
     };
     syncAbuseAlertRoutingFromPolicy(activePolicy.abuseAlertRouting);
@@ -5217,6 +5402,22 @@ async function startServer() {
     sendApiError(req, res, 403, 'AUDIT_HISTORY_PROTECTED', 'The audit history cannot be cleared.');
   });
 
+  // Warehouse stock updates from the client's warehouse system (used by the Ghost Return Monitor).
+  app.post('/api/v1/warehouse/stock-updates', (req: ApiRequest, res: Response) => {
+    const result = ingestWarehouseUpdates(req.body, req.merchantId ?? null);
+    if (!result.ok) {
+      sendApiError(req, res, 400, 'VALIDATION_ERROR', result.error, result.details);
+      return;
+    }
+    res.status(201).json({ ok: true, accepted: result.accepted, duplicates: result.duplicates });
+  });
+
+  app.get('/api/v1/warehouse/stock-updates', (req: ApiRequest, res: Response) => {
+    const raw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 200;
+    const updates = listWarehouseUpdates(req.merchantId ?? null, Number.isFinite(raw) ? raw : 200);
+    res.json({ ok: true, count: updates.length, updates });
+  });
+
   // Universal RMS Webhook Receiver
   app.post('/api/v1/webhooks/rms', (req: ApiRequest, res: Response) => {
     const start = performance.now();
@@ -5545,6 +5746,72 @@ async function startServer() {
     }
     next();
   });
+
+  // =========================================================================
+  // EMAIL REPORTS (REPORT-01): scheduled reports are sent by the server and every attempt is logged.
+  // =========================================================================
+  const reportDeps: SchedulerDeps = {
+    listTemplates: () =>
+      Array.from(workspaceItems.values())
+        .filter((w) => w.kind === 'email_report_template')
+        .map((w) => w.data as EmailReportTemplate),
+    listLog: () =>
+      Array.from(workspaceItems.values())
+        .filter((w) => w.kind === 'email_dispatch_log')
+        .map((w) => w.data as ReportDispatchLogEntry),
+    addLog: (entry) => {
+      const now = new Date().toISOString();
+      workspaceItems.set(`email_dispatch_log:${entry.id}`, {
+        key: `email_dispatch_log:${entry.id}`,
+        kind: 'email_dispatch_log',
+        id: entry.id,
+        ownerUserId: 'system',
+        data: entry,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const logs = Array.from(workspaceItems.values()).filter((w) => w.kind === 'email_dispatch_log');
+      if (logs.length > 400) {
+        logs.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        for (const old of logs.slice(0, logs.length - 400)) workspaceItems.delete(old.key);
+      }
+    },
+    loadRows: async (sinceIso) =>
+      decisionLedger
+        .filter((d) => d.scored_at >= sinceIso && d.request && d.decision)
+        .map((d) => ({ request: d.request, decision: d.decision })),
+    getConfig: () => activePolicy,
+  };
+
+  app.use('/api/email-reports', express.json({ limit: '16kb' }));
+  app.post('/api/email-reports/send', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const secFetchSite = req.header('sec-fetch-site');
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin access is forbidden.' });
+      return;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'email_reports:manage_templates')) {
+      res.status(403).json({ ok: false, error: 'You do not have permission to send reports.' });
+      return;
+    }
+    const id = String((req.body as Record<string, unknown> | undefined)?.templateId ?? '');
+    const template = reportDeps.listTemplates().find((t) => t.id === id);
+    if (!template) {
+      res.status(404).json({ ok: false, error: 'Save the template first, then send it.' });
+      return;
+    }
+    const entry = await sendReportNow(reportDeps, template, 'manual');
+    res.status(entry.status === 'sent' ? 200 : 502).json({ ok: entry.status === 'sent', entry });
+  });
+  if (process.env.REPORT_SCHEDULER !== 'off') startReportScheduler(reportDeps);
+  void runSchedulerTick;
+
 
   // Frontend serving: Vite middleware in development, static dist in production
   if (process.env.NODE_ENV !== 'production') {

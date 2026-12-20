@@ -3,6 +3,8 @@ import {
   DEFAULT_ABUSE_ALERT_ROUTING,
   DEFAULT_MITIGATION_RULES,
   DEFAULT_RULE_CONFIG,
+  mergeConditions,
+  resolveConditions,
   RuleConfig,
 } from './models';
 
@@ -39,6 +41,7 @@ export function deepCloneRuleConfig(config: RuleConfig): RuleConfig {
       },
     },
     automatedMitigations: config.automatedMitigations.map((rule) => ({ ...rule })),
+    conditions: config.conditions ? { ...config.conditions, highAbuseCategories: [...config.conditions.highAbuseCategories] } : undefined,
     weights: { ...config.weights },
   };
 }
@@ -64,6 +67,11 @@ export function normalizeStoredRuleConfig(raw: unknown): RuleConfig {
   }
   if (typeof obj.serialSwapMinPrice === 'number' && Number.isFinite(obj.serialSwapMinPrice)) {
     base.serialSwapMinPrice = Math.max(1, obj.serialSwapMinPrice);
+  }
+
+  if (obj.conditions) {
+    const merged = mergeConditions(obj.conditions, resolveConditions(base));
+    if (merged.errors.length === 0) base.conditions = merged.value;
   }
 
   if (obj.returnAbuseAutomation && typeof obj.returnAbuseAutomation === 'object') {

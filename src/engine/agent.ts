@@ -1,5 +1,4 @@
 import {
-  ABUSE_CATEGORIES,
   DEFAULT_ABUSE_ALERT_ROUTING,
   DEFAULT_RULE_CONFIG,
   DEFECT_REASONS,
@@ -7,6 +6,7 @@ import {
   REASON_CODE_CATALOG,
   SIGNAL_METADATA,
   SUSPICIOUS_REASONS,
+  resolveConditions,
 } from './models.ts';
 import {
   extractMachineLearningFeatures,
@@ -319,13 +319,14 @@ export class ReturnsFraudAgent {
     // =========================================================================
 
     // 1. fraud_history: 2+ prior flags -> 70 pts; 1 flag -> 10 pts
+    const cond = resolveConditions(this.config);
     const flags = Math.max(0, Number(customer.prior_fraud_flags || 0));
-    if (flags >= 2) {
+    if (flags >= cond.fraudFlagsHighCount) {
       record(
         'fraud_history',
         w.fraudHistoryHigh,
         w.fraudHistoryHigh,
-        `${flags} prior fraud flags on account (2+ threshold)`
+        `${flags} prior fraud flags on account (${cond.fraudFlagsHighCount}+ threshold)`
       );
     } else if (flags === 1) {
       record(
@@ -361,28 +362,28 @@ export class ReturnsFraudAgent {
     const returnsCount = Math.max(0, Number(customer.lifetime_returns || 0));
     const returnRate = orders > 0 ? returnsCount / orders : 0;
     const ratePct = Math.round(returnRate * 100);
-    if (orders >= 5 && returnRate >= 0.8) {
+    if (orders >= cond.frequentReturnerMinOrders && returnRate >= cond.frequentReturnerHighRatePct / 100) {
       record(
         'frequent_returner',
         w.frequentReturnerHigh,
         w.frequentReturnerHigh,
-        `${ratePct}% return rate (${returnsCount}/${orders} orders, ≥80% tier)`
+        `${ratePct}% return rate (${returnsCount}/${orders} orders, ≥${cond.frequentReturnerHighRatePct}% tier)`
       );
-    } else if (orders >= 5 && returnRate >= 0.5) {
+    } else if (orders >= cond.frequentReturnerMinOrders && returnRate >= cond.frequentReturnerMediumRatePct / 100) {
       record(
         'frequent_returner',
         w.frequentReturnerMedium,
         w.frequentReturnerHigh,
-        `${ratePct}% return rate (${returnsCount}/${orders} orders, 50–79% tier)`
+        `${ratePct}% return rate (${returnsCount}/${orders} orders, ${cond.frequentReturnerMediumRatePct}–${cond.frequentReturnerHighRatePct - 1}% tier)`
       );
     } else {
       record(
         'frequent_returner',
         0,
         w.frequentReturnerHigh,
-        orders < 5
-          ? `${orders} lifetime orders (minimum 5 orders required)`
-          : `${ratePct}% return rate (${returnsCount}/${orders} orders, below 50%)`
+        orders < cond.frequentReturnerMinOrders
+          ? `${orders} lifetime orders (minimum ${cond.frequentReturnerMinOrders} orders required)`
+          : `${ratePct}% return rate (${returnsCount}/${orders} orders, below ${cond.frequentReturnerMediumRatePct}%)`
       );
     }
 
@@ -416,13 +417,13 @@ export class ReturnsFraudAgent {
       Number.isFinite(returnDate.getTime()) && Number.isFinite(accountCreated.getTime())
         ? (returnDate.getTime() - accountCreated.getTime()) / MS_PER_DAY
         : 999;
-    if (accountAgeDays < 7 && orders <= 2) {
+    if (accountAgeDays < cond.newAccountMaxAgeDays && orders <= cond.newAccountMaxOrders) {
       const displayAge = Math.max(0, Math.round(accountAgeDays));
       record(
         'new_account',
         w.newAccount,
         w.newAccount,
-        `Account ${displayAge}d old (<7d) with ${orders} lifetime order${orders === 1 ? '' : 's'}`
+        `Account ${displayAge}d old (<${cond.newAccountMaxAgeDays}d) with ${orders} lifetime order${orders === 1 ? '' : 's'}`
       );
     } else {
       const displayAge = Math.max(0, Math.round(accountAgeDays));
@@ -442,29 +443,29 @@ export class ReturnsFraudAgent {
         return false;
       }
       const diffDays = (returnDate.getTime() - entryDate.getTime()) / MS_PER_DAY;
-      return diffDays >= 0 && diffDays <= 7;
+      return diffDays >= 0 && diffDays <= cond.velocityWindowDays;
     });
     const recentCount = recentPrior.length + 1;
-    if (recentCount >= 5) {
+    if (recentCount >= cond.velocityHighCount) {
       record(
         'return_velocity',
         w.returnVelocityHigh,
         w.returnVelocityHigh,
-        `${recentCount} returns in 7-day window (${recentPrior.length} prior + current, 5+ tier)`
+        `${recentCount} returns in ${cond.velocityWindowDays}-day window (${recentPrior.length} prior + current, ${cond.velocityHighCount}+ tier)`
       );
-    } else if (recentCount >= 3) {
+    } else if (recentCount >= cond.velocityMediumCount) {
       record(
         'return_velocity',
         w.returnVelocityMedium,
         w.returnVelocityHigh,
-        `${recentCount} returns in 7-day window (${recentPrior.length} prior + current, 3+ tier)`
+        `${recentCount} returns in ${cond.velocityWindowDays}-day window (${recentPrior.length} prior + current, ${cond.velocityMediumCount}+ tier)`
       );
     } else {
       record(
         'return_velocity',
         0,
         w.returnVelocityHigh,
-        `${recentCount} return${recentCount === 1 ? '' : 's'} in last 7 days (below 3)`
+        `${recentCount} return${recentCount === 1 ? '' : 's'} in last ${cond.velocityWindowDays} days (below ${cond.velocityMediumCount})`
       );
     }
 
@@ -493,11 +494,12 @@ export class ReturnsFraudAgent {
     }
 
     // 8. abuse_category: electronics, apparel, jewelry -> 5 pts
+    const abuseCategorySet = new Set(cond.highAbuseCategories.map((c) => c.toLowerCase()));
     const matchedCategories = Array.from(
       new Set(
         items
           .map((item) => String(item.category || '').toLowerCase().trim())
-          .filter((cat) => ABUSE_CATEGORIES.has(cat))
+          .filter((cat) => abuseCategorySet.has(cat))
       )
     );
     if (matchedCategories.length > 0) {
@@ -562,12 +564,12 @@ export class ReturnsFraudAgent {
 
     // 11. bracketing_abuse: 3+ size/color variants ordered together and returned
     const bracketCount = Math.max(0, Number(request.bracketing_variant_count || 0));
-    if (bracketCount >= 3) {
+    if (bracketCount >= cond.bracketingMinVariants) {
       record(
         'bracketing_abuse',
         w.bracketingAbuse,
         w.bracketingAbuse,
-        `${bracketCount} size/color variants returned from single order (bracketing ≥3)`
+        `${bracketCount} size/color variants returned from single order (bracketing ≥${cond.bracketingMinVariants})`
       );
     } else {
       record(
@@ -575,7 +577,7 @@ export class ReturnsFraudAgent {
         0,
         w.bracketingAbuse,
         bracketCount > 0
-          ? `${bracketCount} variant(s) on order (below 3-variant threshold)`
+          ? `${bracketCount} variant(s) on order (below ${cond.bracketingMinVariants}-variant threshold)`
           : 'No multi-variant bracketing detected'
       );
     }
@@ -585,19 +587,19 @@ export class ReturnsFraudAgent {
       Number.isFinite(returnDate.getTime()) && Number.isFinite(orderDate.getTime())
         ? Math.max(0, Math.round((returnDate.getTime() - orderDate.getTime()) / MS_PER_DAY))
         : 0;
-    const policyWindow = Math.max(7, Number(request.policy_window_days || 30));
+    const policyWindow = Math.max(7, Number(request.policy_window_days || cond.defaultReturnWindowDays));
     const priorLate = Math.max(0, Number(customer.prior_late_returns || 0));
     const nearWindowEdge =
-      (request.policy_window_days !== undefined || daysSinceOrder >= 27) &&
+      (request.policy_window_days !== undefined || daysSinceOrder >= cond.defaultReturnWindowDays - cond.windowEdgeDays) &&
       opened &&
-      daysSinceOrder >= policyWindow - 3;
+      daysSinceOrder >= policyWindow - cond.windowEdgeDays;
 
-    if (nearWindowEdge || priorLate >= 2) {
+    if (nearWindowEdge || priorLate >= cond.lateReturnsCount) {
       record(
         'policy_window_gaming',
         w.policyWindowGaming,
         w.policyWindowGaming,
-        priorLate >= 2
+        priorLate >= cond.lateReturnsCount
           ? `${priorLate} prior policy-window edge/late returns on account`
           : `Opened item returned on day ${daysSinceOrder} of ${policyWindow}-day return window`
       );
@@ -613,10 +615,10 @@ export class ReturnsFraudAgent {
     // 13. serial_returner_abuse: 6+ returns in 90 days or 3+ consecutive returned orders
     const returns90d = Math.max(0, Number(customer.returns_last_90_days || 0));
     const returnStreak = Math.max(0, Number(customer.serial_return_streak || 0));
-    if (returns90d >= 6 || returnStreak >= 3) {
+    if (returns90d >= cond.serialReturns90dCount || returnStreak >= cond.serialStreakCount) {
       const parts = [
-        returns90d >= 6 ? `${returns90d} returns in last 90 days (≥6 threshold)` : null,
-        returnStreak >= 3 ? `${returnStreak} consecutive returned orders` : null,
+        returns90d >= cond.serialReturns90dCount ? `${returns90d} returns in last 90 days (≥${cond.serialReturns90dCount} threshold)` : null,
+        returnStreak >= cond.serialStreakCount ? `${returnStreak} consecutive returned orders` : null,
       ]
         .filter(Boolean)
         .join('; ');
@@ -644,15 +646,15 @@ export class ReturnsFraudAgent {
     const crossStoreFlag =
       Boolean(request.cross_store_mismatch) ||
       (purchaseStore && returnStore && purchaseStore.toLowerCase() !== returnStore.toLowerCase() && distinctStores30d >= 2);
-    if (linkedAccounts >= 2 || distinctStores30d >= 3 || crossStoreFlag) {
+    if (linkedAccounts >= cond.linkedAccountsCount || distinctStores30d >= cond.distinctStoresCount || crossStoreFlag) {
       const fpNote = customer.device_fingerprint ? ` (${customer.device_fingerprint})` : '';
       const storePair =
         purchaseStore && returnStore && purchaseStore !== returnStore
           ? ` (${purchaseStore} → ${returnStore})`
           : '';
       const parts = [
-        linkedAccounts >= 2 ? `${linkedAccounts} accounts linked via shared device/address${fpNote}` : null,
-        distinctStores30d >= 3 ? `returns spread across ${distinctStores30d} distinct stores in 30d` : null,
+        linkedAccounts >= cond.linkedAccountsCount ? `${linkedAccounts} accounts linked via shared device/address${fpNote}` : null,
+        distinctStores30d >= cond.distinctStoresCount ? `returns spread across ${distinctStores30d} distinct stores in 30d` : null,
         crossStoreFlag ? `cross-store return mismatch${storePair}` : null,
       ]
         .filter(Boolean)

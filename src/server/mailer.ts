@@ -18,6 +18,7 @@ let transport: ReturnType<typeof nodemailer.createTransport> | null = null;
 
 export interface OutgoingEmail {
   to: string;
+  cc?: string;
   subject: string;
   text: string;
   html?: string;
@@ -80,6 +81,7 @@ export async function sendEmail(message: OutgoingEmail): Promise<boolean> {
     await transport.sendMail({
       from: name ? `"${name}" <${user}>` : user,
       to: message.to,
+      ...(message.cc ? { cc: message.cc } : {}),
       subject: message.subject.replace(/[\r\n]/g, ' '),
       text: message.text,
       html: message.html,

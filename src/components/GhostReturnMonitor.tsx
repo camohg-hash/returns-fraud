@@ -17,7 +17,6 @@ import {
   WMS_STATUS_LABELS,
   buildGhostReturnRequestForQueue,
   buildInitialWarehouseStockFeed,
-  generatePeriodicWarehouseStockUpdate,
   reconcileGhostReturns,
 } from '../engine/ghostReturns';
 import type {
@@ -43,9 +42,18 @@ export function GhostReturnMonitor({
   const outcomesRef = useRef<ProcessedReturnOutcome[]>(outcomes);
   outcomesRef.current = outcomes;
 
-  const [stockUpdates, setStockUpdates] = useState<WarehouseStockUpdate[]>(() =>
-    DEMO_DATA_ENABLED ? buildInitialWarehouseStockFeed(outcomes) : []
+  // GHOST-01: stock updates come only from the client's warehouse system (POST /api/v1/warehouse/stock-updates).
+  // Nothing is invented. If nothing has arrived and demo data is on, a fixed demo set is shown with a clear label.
+  const [realUpdates, setRealUpdates] = useState<WarehouseStockUpdate[]>([]);
+  const [feedState, setFeedState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const demoUpdates = useMemo(
+    () => (DEMO_DATA_ENABLED ? buildInitialWarehouseStockFeed(outcomes) : []),
+    // The demo set is built once from the first outcomes and then stays fixed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
   );
+  const usingDemo = realUpdates.length === 0 && demoUpdates.length > 0;
+  const stockUpdates = usingDemo ? demoUpdates : realUpdates;
   const [serviceRunning, setServiceRunning] = useState(true);
   const [intervalSec, setIntervalSec] = useState<number>(15);
   const [secondsToNextSweep, setSecondsToNextSweep] = useState<number>(15);
@@ -58,30 +66,39 @@ export function GhostReturnMonitor({
   const [escalatedIds, setEscalatedIds] = useState<Record<string, boolean>>({});
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
 
-  const cycleCounterRef = useRef(1);
-
-  const runReconciliationSweep = useCallback((ingestNewStockUpdate: boolean) => {
-    const now = new Date();
-    // The warehouse stock updates are invented by the browser (no warehouse is connected),
-    // so they are only produced while demo data is on.
-    if (ingestNewStockUpdate && DEMO_DATA_ENABLED) {
-      const nextCycle = cycleCounterRef.current;
-      cycleCounterRef.current += 1;
-      setStockUpdates((prev) => {
-        const existingRmaIds = new Set(prev.map((s) => s.rma_id.trim().toUpperCase()));
-        const nextUpdate = generatePeriodicWarehouseStockUpdate(
-          outcomesRef.current,
-          nextCycle,
-          existingRmaIds,
-          now
-        );
-        return [nextUpdate, ...prev].slice(0, 60);
+  const loadWarehouseUpdates = useCallback(async () => {
+    try {
+      const res = await fetch('/api/console/try', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole' },
+        body: JSON.stringify({ method: 'GET', path: '/api/v1/warehouse/stock-updates?limit=500', sourceHeader: 'ghost-monitor' }),
       });
+      const json = (await res.json().catch(() => ({}))) as { updates?: WarehouseStockUpdate[] };
+      if (!res.ok) {
+        setFeedState('error');
+        return;
+      }
+      setRealUpdates(Array.isArray(json.updates) ? json.updates : []);
+      setFeedState('ready');
+    } catch {
+      setFeedState('error');
     }
-    setSweepCount((c) => c + 1);
-    setLastSweepAt(now.toISOString());
-    setSecondsToNextSweep(intervalSec);
-  }, [intervalSec]);
+  }, []);
+
+  useEffect(() => {
+    void loadWarehouseUpdates();
+  }, [loadWarehouseUpdates]);
+
+  const runReconciliationSweep = useCallback(
+    (refetch: boolean) => {
+      const now = new Date();
+      if (refetch) void loadWarehouseUpdates();
+      setSweepCount((c) => c + 1);
+      setLastSweepAt(now.toISOString());
+      setSecondsToNextSweep(intervalSec);
+    },
+    [intervalSec, loadWarehouseUpdates]
+  );
 
   // Periodic background reconciliation ticker
   useEffect(() => {
@@ -159,9 +176,7 @@ export function GhostReturnMonitor({
   };
 
   const handleReset = () => {
-    toast.info('Ghost return monitor reset');
-    cycleCounterRef.current = 1;
-    setStockUpdates(buildInitialWarehouseStockFeed(outcomesRef.current));
+    toast.info('Acknowledgements cleared');
     setAcknowledgedIds({});
     setEscalatedIds({});
     setBypassFilter('all');
@@ -253,7 +268,7 @@ export function GhostReturnMonitor({
             className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-neutral-200 bg-neutral-900 border border-neutral-800 rounded-md hover:bg-neutral-800 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Plus size={12} aria-hidden="true" />
-            <span>Sync WMS Update</span>
+            <span>Fetch from warehouse</span>
           </button>
 
           <button
@@ -268,14 +283,30 @@ export function GhostReturnMonitor({
           <button
             type="button"
             onClick={handleReset}
-            title="Reset warehouse stock ledger"
-            aria-label="Reset warehouse stock ledger"
+            title="Clear acknowledgements"
+            aria-label="Clear acknowledgements"
             className="h-8 px-2 text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:bg-neutral-900 cursor-pointer transition-colors"
           >
             <RotateCcw size={13} aria-hidden="true" />
           </button>
         </div>
       </div>
+
+      {usingDemo && (
+        <div role="note" className="px-5 py-2.5 text-xs bg-amber-500/10 text-amber-300 border-y border-amber-500/30">
+          DEMONSTRATION DATA. No warehouse system is connected. The stock lines below are a fixed sample, not real warehouse activity.
+          Connect your warehouse by sending updates to <span className="font-mono">POST /api/v1/warehouse/stock-updates</span>.
+        </div>
+      )}
+      {!usingDemo && realUpdates.length === 0 && (
+        <div role="note" className="px-5 py-2.5 text-xs bg-neutral-900 text-neutral-300 border-y border-neutral-800">
+          {feedState === 'error'
+            ? 'Could not load warehouse updates from the server.'
+            : feedState === 'loading'
+              ? 'Loading warehouse updates…'
+              : 'No warehouse updates received yet. Send stock updates from your warehouse system to POST /api/v1/warehouse/stock-updates and they will be checked here.'}
+        </div>
+      )}
 
       {/* 4-Column Flat KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 divide-x divide-neutral-800 text-xs">

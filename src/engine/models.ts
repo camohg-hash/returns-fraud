@@ -625,6 +625,118 @@ export interface Decision {
   intake_notes: string[];
 }
 
+/**
+ * The conditions that make the main signals fire (RULE-03). They are per shop and editable on the Rules screen.
+ * Each one is explained in plain words in RULE_CONDITION_FIELDS.
+ */
+export interface RuleConditions {
+  fraudFlagsHighCount: number;
+  frequentReturnerMinOrders: number;
+  frequentReturnerHighRatePct: number;
+  frequentReturnerMediumRatePct: number;
+  newAccountMaxAgeDays: number;
+  newAccountMaxOrders: number;
+  velocityWindowDays: number;
+  velocityMediumCount: number;
+  velocityHighCount: number;
+  defaultReturnWindowDays: number;
+  windowEdgeDays: number;
+  lateReturnsCount: number;
+  bracketingMinVariants: number;
+  serialReturns90dCount: number;
+  serialStreakCount: number;
+  linkedAccountsCount: number;
+  distinctStoresCount: number;
+  highAbuseCategories: string[];
+}
+
+export const DEFAULT_RULE_CONDITIONS: RuleConditions = {
+  fraudFlagsHighCount: 2,
+  frequentReturnerMinOrders: 5,
+  frequentReturnerHighRatePct: 80,
+  frequentReturnerMediumRatePct: 50,
+  newAccountMaxAgeDays: 7,
+  newAccountMaxOrders: 2,
+  velocityWindowDays: 7,
+  velocityMediumCount: 3,
+  velocityHighCount: 5,
+  defaultReturnWindowDays: 30,
+  windowEdgeDays: 3,
+  lateReturnsCount: 2,
+  bracketingMinVariants: 3,
+  serialReturns90dCount: 6,
+  serialStreakCount: 3,
+  linkedAccountsCount: 2,
+  distinctStoresCount: 3,
+  highAbuseCategories: ['electronics', 'apparel', 'jewelry'],
+};
+
+/** Plain-words description of each condition, shown on the Rules screen. min/max are the accepted range. */
+export const RULE_CONDITION_FIELDS: Array<{
+  key: Exclude<keyof RuleConditions, 'highAbuseCategories'>;
+  label: string;
+  help: string;
+  min: number;
+  max: number;
+}> = [
+  { key: 'fraudFlagsHighCount', label: 'Prior fraud flags that count as high risk', help: 'A customer with at least this many earlier fraud flags gets the full "fraud history" points.', min: 1, max: 20 },
+  { key: 'frequentReturnerMinOrders', label: 'Orders needed before return rate is judged', help: 'Customers with fewer lifetime orders than this are not treated as frequent returners.', min: 1, max: 100 },
+  { key: 'frequentReturnerHighRatePct', label: 'High return rate (%)', help: 'Share of orders returned that counts as a high return rate.', min: 10, max: 100 },
+  { key: 'frequentReturnerMediumRatePct', label: 'Medium return rate (%)', help: 'Share of orders returned that counts as a medium return rate. Must be below the high rate.', min: 5, max: 99 },
+  { key: 'newAccountMaxAgeDays', label: 'New account: younger than (days)', help: 'An account younger than this counts as new.', min: 1, max: 365 },
+  { key: 'newAccountMaxOrders', label: 'New account: at most this many orders', help: 'A new account is only flagged if it has no more orders than this.', min: 0, max: 50 },
+  { key: 'velocityWindowDays', label: 'Return speed: look back (days)', help: 'How far back to count the recent returns of a customer.', min: 1, max: 90 },
+  { key: 'velocityMediumCount', label: 'Return speed: medium at (returns)', help: 'This many returns inside the look-back period gives the medium points.', min: 2, max: 50 },
+  { key: 'velocityHighCount', label: 'Return speed: high at (returns)', help: 'This many returns inside the look-back period gives the high points. Must be above the medium count.', min: 3, max: 100 },
+  { key: 'defaultReturnWindowDays', label: 'Return window when the order does not say (days)', help: 'The return window of the shop, used when a return does not state its own.', min: 7, max: 365 },
+  { key: 'windowEdgeDays', label: 'Last days of the window that look suspicious', help: 'An opened item returned in these final days of the return window is flagged.', min: 1, max: 30 },
+  { key: 'lateReturnsCount', label: 'Earlier late returns that look suspicious', help: 'A customer with this many earlier last-minute returns is flagged.', min: 1, max: 20 },
+  { key: 'bracketingMinVariants', label: 'Bracketing: sizes or colours returned', help: 'Ordering this many variants of one item and returning them is flagged as bracketing.', min: 2, max: 20 },
+  { key: 'serialReturns90dCount', label: 'Serial returner: returns in 90 days', help: 'This many returns in the last 90 days marks a serial returner.', min: 2, max: 100 },
+  { key: 'serialStreakCount', label: 'Serial returner: orders returned in a row', help: 'This many orders in a row returned marks a serial returner.', min: 2, max: 50 },
+  { key: 'linkedAccountsCount', label: 'Linked accounts that look like a ring', help: 'This many accounts sharing a device or address is flagged.', min: 2, max: 20 },
+  { key: 'distinctStoresCount', label: 'Different stores used in 30 days', help: 'Returning in this many different stores within 30 days is flagged.', min: 2, max: 20 },
+];
+
+/** Fills in any missing condition (older saved settings) with the defaults. */
+export function resolveConditions(config: { conditions?: Partial<RuleConditions> }): RuleConditions {
+  return { ...DEFAULT_RULE_CONDITIONS, ...(config.conditions ?? {}) } as RuleConditions;
+}
+
+/** Merges untrusted conditions over a base and validates them. Unknown keys are ignored. */
+export function mergeConditions(raw: unknown, base: RuleConditions): { value: RuleConditions; errors: string[] } {
+  const value: RuleConditions = { ...base, highAbuseCategories: [...base.highAbuseCategories] };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const r = raw as Record<string, unknown>;
+    for (const f of RULE_CONDITION_FIELDS) {
+      if (r[f.key] !== undefined) (value as unknown as Record<string, unknown>)[f.key] = r[f.key];
+    }
+    if (r.highAbuseCategories !== undefined) {
+      value.highAbuseCategories = Array.isArray(r.highAbuseCategories)
+        ? (r.highAbuseCategories as unknown[]).map((x) => (typeof x === 'string' ? x.trim().toLowerCase() : x as string))
+        : (r.highAbuseCategories as never);
+    }
+  }
+  return { value, errors: validateRuleConditions(value) };
+}
+
+/** Checks a set of conditions. Returns the problems found (empty list = fine). */
+export function validateRuleConditions(c: RuleConditions): string[] {
+  const errors: string[] = [];
+  for (const f of RULE_CONDITION_FIELDS) {
+    const v = c[f.key];
+    if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < f.min || v > f.max) {
+      errors.push(`${f.label} must be a whole number from ${f.min} to ${f.max}.`);
+    }
+  }
+  if (c.frequentReturnerMediumRatePct >= c.frequentReturnerHighRatePct) errors.push('The medium return rate must be below the high return rate.');
+  if (c.velocityMediumCount >= c.velocityHighCount) errors.push('The medium return-speed count must be below the high count.');
+  if (!Array.isArray(c.highAbuseCategories) || c.highAbuseCategories.length > 30 || c.highAbuseCategories.some((x) => typeof x !== 'string' || !/^[a-z0-9_ -]{1,40}$/.test(x))) {
+    errors.push('High-abuse categories must be a list of up to 30 short lower-case names.');
+  }
+  return errors;
+}
+
 export interface RuleConfig {
   manualReviewThreshold: number;
   denyThreshold: number;
@@ -633,6 +745,8 @@ export interface RuleConfig {
   returnAbuseAutomation: ReturnAbuseAutomationConfig;
   abuseAlertRouting: AbuseAlertRoutingConfig;
   automatedMitigations: AutomatedMitigationRule[];
+  /** Conditions behind the signals (RULE-03). Missing in older saved settings; use resolveConditions(). */
+  conditions?: RuleConditions;
   weights: {
     // Core 9
     fraudHistoryHigh: number;
@@ -850,6 +964,7 @@ export const DEFAULT_RULE_CONFIG: RuleConfig = {
   },
   abuseAlertRouting: DEFAULT_ABUSE_ALERT_ROUTING,
   automatedMitigations: DEFAULT_MITIGATION_RULES,
+  conditions: DEFAULT_RULE_CONDITIONS,
   weights: {
     fraudHistoryHigh: 70,
     fraudHistorySingle: 10,

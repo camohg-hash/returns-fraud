@@ -1,4 +1,4 @@
-import { DEFAULT_RULE_CONFIG } from './models.ts';
+import { DEFAULT_RULE_CONFIG, DEFAULT_RULE_CONDITIONS } from './models.ts';
 import type {
   Decision,
   LoyaltyTier,
@@ -500,6 +500,7 @@ export function buildBaselineRejectionConfig(
       },
     },
     automatedMitigations: DEFAULT_RULE_CONFIG.automatedMitigations.map((rule) => ({ ...rule })),
+    conditions: { ...DEFAULT_RULE_CONDITIONS, highAbuseCategories: [...DEFAULT_RULE_CONDITIONS.highAbuseCategories] },
     weights: { ...DEFAULT_RULE_CONFIG.weights },
   };
 

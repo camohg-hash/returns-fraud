@@ -262,4 +262,33 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX plan_changes_merchant_idx ON plan_changes (merchant_id);
     `,
   },
+  {
+    id: '006_warehouse_updates_rule_history_report_schedules',
+    sql: `
+      -- Stock updates sent by the client's warehouse system
+      CREATE TABLE warehouse_updates (
+        id          text PRIMARY KEY,
+        seq         bigserial,
+        data        jsonb NOT NULL,
+        merchant_id text,
+        rma_id      text,
+        updated_at_ts timestamptz,
+        created_at  timestamptz NOT NULL DEFAULT now(),
+        updated_at  timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX warehouse_updates_rma_idx ON warehouse_updates (rma_id);
+
+      -- Who changed which scoring rule, when, old and new value
+      CREATE TABLE policy_changes (
+        id          text PRIMARY KEY,
+        seq         bigserial,
+        data        jsonb NOT NULL,
+        scope       text NOT NULL,
+        changed_at  timestamptz,
+        created_at  timestamptz NOT NULL DEFAULT now(),
+        updated_at  timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX policy_changes_scope_idx ON policy_changes (scope, seq DESC);
+    `,
+  },
 ];

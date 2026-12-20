@@ -51,6 +51,7 @@ import {
 } from '../engine/ruleConflictDetector';
 import { runFraudAgentTestSuite } from '../engine/testSuite';
 import { useToast } from '../toast';
+import { RulesSavePanel } from './RulesSavePanel';
 
 interface DenyEmailWebhook {
   id: string;
@@ -90,6 +91,10 @@ interface RulesAndTestsViewProps {
   onResetConfig: () => void;
   isDefaultConfig: boolean;
   evaluatedDecisions?: Decision[];
+  scopeId?: string;
+  scopeLabel?: string;
+  canEdit?: boolean;
+  onLoadSavedPolicy?: (next: RuleConfig) => void;
 }
 
 async function callConsoleApi<T>(params: {
@@ -145,6 +150,10 @@ export function RulesAndTestsView({
   onResetConfig,
   isDefaultConfig,
   evaluatedDecisions = [],
+  scopeId = 'global',
+  scopeLabel = 'All shops (default rules)',
+  canEdit = false,
+  onLoadSavedPolicy,
 }: RulesAndTestsViewProps) {
   const [testMode, setTestMode] = useState<'default' | 'active'>('default');
   const [domainFilter, setDomainFilter] = useState<'all' | SignalDomain>('all');
@@ -923,6 +932,15 @@ export function RulesAndTestsView({
 
   return (
     <div className="space-y-6">
+      <RulesSavePanel
+        config={config}
+        scope={scopeId}
+        scopeLabel={scopeLabel}
+        authToken={authToken}
+        canEdit={canEdit}
+        onChangeConfig={onChangeConfig}
+        onLoadSaved={onLoadSavedPolicy ?? onChangeConfig}
+      />
       {/* Section 0: Fraud Policy Templates (saved on the server) */}
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3">
