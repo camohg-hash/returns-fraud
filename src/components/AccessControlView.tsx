@@ -43,6 +43,7 @@ import type {
 
 import { QrCodeDisplay } from './QrCodeDisplay';
 import { appendInteractionEvent } from '../hooks/useInteractionAnalytics';
+import { useToast } from '../toast';
 
 interface AccessControlViewProps {
   currentUser: AuthenticatedUser;
@@ -113,7 +114,9 @@ export function AccessControlView({
   const [auditEvents, setAuditEvents] = useState<RbacAuditRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useToast(error, 'error');
   const [feedback, setFeedback] = useState<string | null>(null);
+  useToast(feedback, 'success');
 
   // Inline create team member form (for Store Managers & Fraud Analysts)
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -167,6 +170,7 @@ export function AccessControlView({
   const [confirmingPhone, setConfirmingPhone] = useState(false);
   const [issuedRecoveryCodes, setIssuedRecoveryCodes] = useState<string[] | null>(null);
   const [copiedPhoneField, setCopiedPhoneField] = useState<'secret' | 'recovery' | null>(null);
+  useToast(copiedPhoneField ? 'Copied to clipboard' : null, 'success');
 
   const loadDirectory = useCallback(async () => {
     setLoading(true);

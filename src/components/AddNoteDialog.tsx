@@ -33,6 +33,7 @@ import {
   mergeDictationTranscript,
   pickSupportedAudioMimeType,
 } from '../engine/voiceDictation';
+import { useToast } from '../toast';
 
 interface AddNoteDialogProps {
   open: boolean;
@@ -97,6 +98,7 @@ export function AddNoteDialog({
     tone: 'error' | 'info';
     text: string;
   } | null>(null);
+  useToast(voiceNotice?.text, voiceNotice?.tone === 'error' ? 'error' : 'info');
   const [dismissedCategory, setDismissedCategory] = useState<ReturnNoteCategory | null>(null);
 
   const combinedNoteText = useMemo(

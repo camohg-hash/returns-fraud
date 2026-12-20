@@ -1,3 +1,4 @@
+import { toast } from './toast';
 /**
  * Client for /api/workspace/:kind. Everything the screens used to save in the browser
  * (rule templates, email report templates and send log, case reviews, queue overrides
@@ -64,8 +65,12 @@ export async function putWorkspace(
       body: JSON.stringify({ data }),
     });
     const body = await readJson<unknown>(res);
-    return res.ok && body.ok ? { ok: true } : { ok: false, error: body.error ?? 'Could not save.' };
+    if (res.ok && body.ok) return { ok: true };
+    const error = body.error ?? 'Could not save.';
+    toast.error(error);
+    return { ok: false, error };
   } catch {
+    toast.error('Could not reach the server. Your change was not saved.');
     return { ok: false, error: 'Could not reach the server.' };
   }
 }
@@ -83,10 +88,15 @@ export async function putWorkspaceBulk(
         body: JSON.stringify({ items: items.slice(i, i + 500) }),
       });
       const body = await readJson<unknown>(res);
-      if (!res.ok || !body.ok) return { ok: false, error: body.error ?? 'Could not save.' };
+      if (!res.ok || !body.ok) {
+        const error = body.error ?? 'Could not save.';
+        toast.error(error);
+        return { ok: false, error };
+      }
     }
     return { ok: true };
   } catch {
+    toast.error('Could not reach the server. Your change was not saved.');
     return { ok: false, error: 'Could not reach the server.' };
   }
 }
@@ -97,8 +107,10 @@ export async function deleteWorkspace(kind: WorkspaceKind, id: string): Promise<
       method: 'DELETE',
       headers: headers(),
     });
+    if (!res.ok) toast.error('Could not delete the item.');
     return res.ok;
   } catch {
+    toast.error('Could not reach the server. The item was not deleted.');
     return false;
   }
 }
@@ -111,8 +123,10 @@ export async function deleteWorkspaceMany(kind: WorkspaceKind, ids?: string[]): 
       headers: headers(true),
       body: ids ? JSON.stringify({ ids }) : undefined,
     });
+    if (!res.ok) toast.error('Could not delete the items.');
     return res.ok;
   } catch {
+    toast.error('Could not reach the server. The items were not deleted.');
     return false;
   }
 }

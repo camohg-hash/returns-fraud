@@ -16,6 +16,7 @@ import {
 } from '../engine/agent';
 import { PROMPT_SAMPLE_RETURNS } from '../engine/sampleData';
 import { DecisionLabel, RiskRuler } from './RiskRuler';
+import { useToast } from '../toast';
 
 interface EvaluatorViewProps {
   initialRequest: ReturnRequest;
@@ -103,6 +104,7 @@ export function EvaluatorView({
   );
   const [traceFilter, setTraceFilter] = useState<'all' | SignalDomain>('all');
   const [savedNotice, setSavedNotice] = useState(false);
+  useToast(savedNotice ? 'Saved to the queue' : null, 'success');
 
   const effectiveRequest = useMemo<ReturnRequest>(() => {
     return {

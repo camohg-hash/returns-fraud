@@ -10,6 +10,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { analyzePromptInjection } from '../engine/promptSecurity';
+import { useToast } from '../toast';
 
 type StudioMode = 'create' | 'edit';
 type AspectRatioOption = '1:1' | '16:9' | '4:3' | '3:4' | '9:16' | '4:1' | '1:4';
@@ -76,6 +77,7 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useToast(error, 'error');
   const [history, setHistory] = useState<GeneratedAsset[]>([]);
   const [activeAssetId, setActiveAssetId] = useState<string | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);

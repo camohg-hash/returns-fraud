@@ -50,6 +50,7 @@ import {
   resolveAllRuleConflicts,
 } from '../engine/ruleConflictDetector';
 import { runFraudAgentTestSuite } from '../engine/testSuite';
+import { useToast } from '../toast';
 
 interface DenyEmailWebhook {
   id: string;
@@ -165,7 +166,9 @@ export function RulesAndTestsView({
   const [templateName, setTemplateName] = useState('');
   const [templateDescription, setTemplateDescription] = useState('');
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
+  useToast(templateNotice, 'success');
   const [templateError, setTemplateError] = useState<string | null>(null);
+  useToast(templateError, 'error');
 
   const allTemplates = useMemo(
     () => [...customTemplates, ...BUILT_IN_POLICY_TEMPLATES],
@@ -301,7 +304,9 @@ export function RulesAndTestsView({
   const [mitPartialPct, setMitPartialPct] = useState<number>(75);
   const [mitBypassReview, setMitBypassReview] = useState<boolean>(true);
   const [mitNotice, setMitNotice] = useState<string | null>(null);
+  useToast(mitNotice, 'success');
   const [mitError, setMitError] = useState<string | null>(null);
+  useToast(mitError, 'error');
 
   const mitigationMatchCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -432,7 +437,9 @@ export function RulesAndTestsView({
   const [minScoreTouched, setMinScoreTouched] = useState(false);
 
   const [webhookError, setWebhookError] = useState<string | null>(null);
+  useToast(webhookError, 'error');
   const [webhookNotice, setWebhookNotice] = useState<string | null>(null);
+  useToast(webhookNotice, 'success');
 
   useEffect(() => {
     if (!minScoreTouched) {
@@ -683,6 +690,7 @@ export function RulesAndTestsView({
     return JSON.stringify(payload, null, 2);
   }, [formRecipients, formIncludeDetails, webhooks]);
 
+  useToast(copiedPayload ? 'Sample payload copied' : null, 'success');
   const handleCopySamplePayload = () => {
     void navigator.clipboard?.writeText(sampleAlertPayload).then(() => {
       setCopiedPayload(true);

@@ -1,3 +1,4 @@
+import { useToast } from '../toast';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
@@ -525,6 +526,7 @@ export function RestApiView({
   const [isSending, setIsSending] = useState(false);
   const [apiResponse, setApiResponse] = useState<LiveApiResponse | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
+  useToast(requestError, 'error');
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [ledger, setLedger] = useState<DecisionLedgerRecord[]>([]);
@@ -535,7 +537,9 @@ export function RestApiView({
   const [loadingRateLimit, setLoadingRateLimit] = useState(false);
   const [savingRateLimit, setSavingRateLimit] = useState(false);
   const [rateLimitError, setRateLimitError] = useState<string | null>(null);
+  useToast(rateLimitError, 'error');
   const [rateLimitNotice, setRateLimitNotice] = useState<string | null>(null);
+  useToast(rateLimitNotice, 'success');
   const [rlDraft, setRlDraft] = useState<RateLimitConfig>({
     enabled: true,
     requests_per_window: 120,
@@ -548,6 +552,7 @@ export function RestApiView({
 
   const [clientLang, setClientLang] = useState<ClientLang>('curl');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  useToast(copiedKey ? 'Copied to clipboard' : null, 'success');
   const [pushedId, setPushedId] = useState<string | null>(null);
 
   const origin =

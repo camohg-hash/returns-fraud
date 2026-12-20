@@ -109,6 +109,7 @@ import {
   type SignalLearnMoreContext,
 } from './SignalLearnMoreDrawer';
 import { recordSearchInteraction } from '../hooks/useInteractionAnalytics';
+import { toast, useToast } from '../toast';
 
 interface QueueRow {
   request: ReturnRequest;
@@ -701,7 +702,9 @@ export function QueueView({
     setHeatmapMode((prev) => !prev);
   }, []);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  useToast(copiedId ? 'Copied to clipboard' : null, 'success');
   const [copiedSummaryId, setCopiedSummaryId] = useState<string | null>(null);
+  useToast(copiedSummaryId ? 'Summary copied' : null, 'success');
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [activeVelocityAlertId, setActiveVelocityAlertId] = useState<string | null>(null);
@@ -722,12 +725,15 @@ export function QueueView({
   const [applyOverrideWithNote, setApplyOverrideWithNote] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
+  useToast(noteError, 'error');
   const [noteSavedFlash, setNoteSavedFlash] = useState<string | null>(null);
+  useToast(noteSavedFlash ? 'Note saved' : null, 'success');
   const [bulkFeedback, setBulkFeedback] = useState<{
     action: 'approve' | 'deny' | 'revert' | 'flag' | 'unflag' | 'flag_all';
     count: number;
     requestIds: string[];
   } | null>(null);
+  useToast(bulkFeedback ? `${bulkFeedback.count} return${bulkFeedback.count === 1 ? '' : 's'}: ${bulkFeedback.action.replace('_', ' ')} done` : null, 'success');
 
   // Auto-refresh & live incoming return feed state (default 30s polling + SSE)
   const [autoRefresh, setAutoRefresh] = useState<QueueAutoRefreshState>(() =>
@@ -751,6 +757,7 @@ export function QueueView({
   const [isSimulatingIncoming, setIsSimulatingIncoming] = useState(false);
   const [autoStreamDemo, setAutoStreamDemo] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
+  useToast(feedError, 'error');
 
   const pollInFlightRef = useRef(false);
   const simSeqRef = useRef(0);
@@ -1628,6 +1635,7 @@ export function QueueView({
   };
 
   const handleExportFilteredCsv = () => {
+    toast.success('CSV export downloaded');
     const scopeSlug =
       actionFilter !== 'all' || domainFilter !== 'all' || search.trim()
         ? 'filtered'
@@ -1636,6 +1644,7 @@ export function QueueView({
   };
 
   const handleExportSelectedCsv = () => {
+    toast.success('Selected returns exported as CSV');
     triggerCsvDownload(selectedExportRows, 'selected');
   };
 

@@ -1,3 +1,4 @@
+import { toast } from '../toast';
 import { useMemo, useState } from 'react';
 import {
   Activity,
@@ -94,6 +95,7 @@ export function AnalyticsDashboard({ currentUser }: AnalyticsDashboardProps) {
 
   const handleExportCsv = () => {
     const csv = exportCsv();
+    toast.success('CSV export downloaded');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');

@@ -1,3 +1,4 @@
+import { useToast } from '../toast';
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
@@ -107,6 +108,7 @@ export function IntegrationView({ config, onPushToQueue }: IntegrationViewProps)
 
   const [isSending, setIsSending] = useState(false);
   const [testError, setTestError] = useState<string | null>(null);
+  useToast(testError, 'error');
   const [liveResult, setLiveResult] = useState<LiveTestResult | null>(null);
   const [pushedId, setPushedId] = useState<string | null>(null);
 
@@ -115,6 +117,7 @@ export function IntegrationView({ config, onPushToQueue }: IntegrationViewProps)
 
   const [snippetLang, setSnippetLang] = useState<SnippetLang>('curl');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  useToast(copiedKey ? 'Copied to clipboard' : null, 'success');
 
   const origin =
     typeof window !== 'undefined' && window.location.origin

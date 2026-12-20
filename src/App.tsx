@@ -87,6 +87,7 @@ import {
   putWorkspaceBulk,
   setWorkspaceAuthToken,
 } from './workspaceApi';
+import { toast, useToast } from './toast';
 
 interface NavItem {
   id: WorkspaceViewId;
@@ -210,7 +211,6 @@ function WorkspaceApp({
   const [activeView, setActiveView] = useState<WorkspaceViewId>('queue');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [shortcutToast, setShortcutToast] = useState<string | null>(null);
 
   const {
     trackNavigation,
@@ -437,14 +437,8 @@ function WorkspaceApp({
 
   const toastTimerRef = useRef<number | null>(null);
   const showFeedback = useCallback((message: string) => {
-    setShortcutToast(message);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setShortcutToast(null);
-      toastTimerRef.current = null;
-    }, 2400);
+    if (/^(Read-only|Restricted|Only )/i.test(message)) toast.warning(message);
+    else toast.info(message);
   }, []);
 
   useEffect(() => {
@@ -799,6 +793,7 @@ function WorkspaceApp({
         }
         return next;
       });
+      toast.success(`Reverted ${requestIds.length} decision${requestIds.length === 1 ? '' : 's'}`);
     },
     [isAdmin, showFeedback]
   );
@@ -851,6 +846,7 @@ function WorkspaceApp({
       }
       setRequests((prev) => prev.filter((r) => r.request_id !== id));
       setSelectedId((prev) => (prev === id ? null : prev));
+      toast.success('Return removed from the queue');
     },
     [isAdmin, showFeedback]
   );
@@ -892,6 +888,7 @@ function WorkspaceApp({
     setRequests([...PROMPT_SAMPLE_RETURNS]);
     setIsPromptOnly(true);
     setSelectedId(PROMPT_SAMPLE_RETURNS[0]?.request_id ?? null);
+    toast.success('Loaded the sample returns');
   }, [isAdmin, showFeedback]);
 
   const handleResetExtendedSamples = useCallback(() => {
@@ -904,6 +901,7 @@ function WorkspaceApp({
     setManualOverrides({});
     setFlagOverrides({});
     setSelectedId(startingReturns[0]?.request_id ?? null);
+    toast.success('Queue reset to the full sample set');
   }, [isAdmin, showFeedback]);
 
   const handleImportBatchToQueue = useCallback(
@@ -1466,16 +1464,6 @@ function WorkspaceApp({
         }}
       />
 
-      {/* Transient shortcut feedback toast */}
-      {shortcutToast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-4 right-4 z-50 px-3 py-1.5 text-xs font-mono text-white bg-neutral-950 border border-neutral-700 rounded-md shadow-lg"
-        >
-          {shortcutToast}
-        </div>
-      )}
     </div>
   );
 }
@@ -1529,6 +1517,7 @@ function AuthGatedApp() {
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  useToast(qrDecisionStatus?.message, qrDecisionStatus?.type === 'error' ? 'error' : 'success');
   const [manualQrModalOpen, setManualQrModalOpen] = useState(false);
   const [manualQrCode, setManualQrCode] = useState('');
   const [manualQrSubmitting, setManualQrSubmitting] = useState(false);
@@ -1536,6 +1525,7 @@ function AuthGatedApp() {
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  useToast(manualQrStatus?.message, manualQrStatus?.type === 'error' ? 'error' : 'success');
 
   const [initialVerificationRedirect, setInitialVerificationRedirect] =
     useState<EmailVerificationRedirectState | null>(null);
@@ -1555,6 +1545,7 @@ function AuthGatedApp() {
       qrSessionActiveRef.current = Boolean(options?.viaQr);
       setAuthUser(user);
       setAuthToken(token);
+      toast.success(`Signed in as ${user.displayName || user.userId}`);
     },
     []
   );
@@ -1566,6 +1557,7 @@ function AuthGatedApp() {
     qrSessionActiveRef.current = false;
     setAuthUser(null);
     setAuthToken(null);
+    toast.info('You have been signed out.');
     try {
       if (tokenToRevoke) {
         await fetch('/api/auth/logout', {

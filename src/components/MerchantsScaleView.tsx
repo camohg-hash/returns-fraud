@@ -30,6 +30,7 @@ import type {
   MerchantTenantPlatform,
   TenantBurstTestResult,
 } from '../engine/tenants';
+import { useToast } from '../toast';
 
 interface MerchantsScaleViewProps {
   tenants: MerchantTenant[];
@@ -123,13 +124,16 @@ export function MerchantsScaleView({
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  useToast(errorBanner, 'error');
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  useToast(statusBanner, 'success');
   const [revealedKey, setRevealedKey] = useState<{
     merchantId: string;
     merchantName: string;
     key: string;
   } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  useToast(copiedId ? 'Copied to clipboard' : null, 'success');
 
   const [burstSize, setBurstSize] = useState<number>(150);
   const [burstResults, setBurstResults] = useState<Record<string, TenantBurstTestResult>>({});

@@ -28,6 +28,7 @@ import {
 } from '../googleSignIn';
 import { QrCodeDisplay } from './QrCodeDisplay';
 import { TuduLogo } from './TuduLogo';
+import { useToast } from '../toast';
 
 export const MERCHANT_VERIFICATION_EMAIL: string = String(import.meta.env.VITE_ADMIN_EMAIL ?? '').trim();
 
@@ -163,7 +164,9 @@ export function AuthGateView({
   const [inviteInfo, setInviteInfo] = useState<{ email: string; role: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useToast(error, 'error');
   const [notice, setNotice] = useState<string | null>(null);
+  useToast(notice, 'success');
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [verificationRedirect, setVerificationRedirect] =
@@ -242,6 +245,7 @@ export function AuthGateView({
   >('idle');
   const [qrSecondsLeft, setQrSecondsLeft] = useState(0);
   const [copiedQrLink, setCopiedQrLink] = useState(false);
+  useToast(copiedQrLink ? 'Copied to clipboard' : null, 'success');
   const qrRequestSeqRef = useRef(0);
   const qrInFlightRef = useRef(false);
 

@@ -37,6 +37,7 @@ import {
   saveCustomEmailTemplates,
   saveReportDispatchHistory,
 } from '../engine/emailReportGenerator';
+import { useToast } from '../toast';
 
 interface EmailReportsViewProps {
   rows: EvaluatedReturnRow[];
@@ -119,7 +120,9 @@ export function EmailReportsView({
     kind: 'ok' | 'error';
     text: string;
   } | null>(null);
+  useToast(statusMessage?.text, statusMessage?.kind === 'error' ? 'error' : 'success');
   const [copiedMode, setCopiedMode] = useState<string | null>(null);
+  useToast(copiedMode ? 'Copied to clipboard' : null, 'success');
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
 

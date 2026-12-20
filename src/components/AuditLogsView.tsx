@@ -53,6 +53,7 @@ import {
   buildAuditCsvFilename,
   buildAuditLogCsv,
 } from '../engine/auditCsv';
+import { toast, useToast } from '../toast';
 
 interface ServerDecisionLedgerRecord {
   decision_id: string;
@@ -111,6 +112,7 @@ export function AuditLogsView({
   const [serverLogs, setServerLogs] = useState<AuditLogEntry[]>([]);
   const [loadingServer, setLoadingServer] = useState(true);
   const [serverError, setServerError] = useState<string | null>(null);
+  useToast(serverError, 'error');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const [actionFilter, setActionFilter] = useState<'all' | DecisionAction>('all');
@@ -510,6 +512,7 @@ export function AuditLogsView({
     status: ReviewStatus,
     entry?: AuditLogEntry
   ) => {
+    toast.success('Review status updated');
     setReviews((prev) => {
       const existing = prev[decisionId];
       if (status === 'pending' && (!existing || !existing.note.trim())) {
@@ -606,15 +609,18 @@ export function AuditLogsView({
         : JSON.stringify(selectedEntry, null, 2);
     try {
       await navigator.clipboard.writeText(text);
+      toast.success('Copied to clipboard');
       setCopiedType(type);
       window.setTimeout(() => setCopiedType(null), 1600);
     } catch {
+      toast.error('Could not copy. Allow clipboard access and try again.');
       setCopiedType(null);
     }
   };
 
   const handleExportJson = () => {
     if (filteredLogs.length === 0) return;
+    toast.success(`Exported ${filteredLogs.length} record${filteredLogs.length === 1 ? '' : 's'} as JSON`);
     const payload = {
       exported_at: new Date().toISOString(),
       total_records: filteredLogs.length,
@@ -663,6 +669,7 @@ export function AuditLogsView({
 
   const handleExportSingleCase = () => {
     if (!selectedEntry) return;
+    toast.success('Case exported');
     const payload = {
       exported_at: new Date().toISOString(),
       ...selectedEntry,
@@ -685,6 +692,7 @@ export function AuditLogsView({
 
   const handleExportCsv = () => {
     if (!canExportCsv || filteredLogs.length === 0) return;
+    toast.success(`Exported ${filteredLogs.length} record${filteredLogs.length === 1 ? '' : 's'} as CSV`);
     const csv = buildAuditLogCsv(filteredLogs, reviews);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -715,6 +723,7 @@ export function AuditLogsView({
 
   const handleDownloadWorkspaceCsv = () => {
     if (!canExportCsv || sortedWorkspaceLogs.length === 0) return;
+    toast.success('Workspace CSV downloaded');
     const csv = buildAuditLogCsv(sortedWorkspaceLogs, reviews);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -757,6 +766,7 @@ export function AuditLogsView({
       });
       if (resp.ok) {
         setServerLogs([]);
+        toast.success('Server decision ledger cleared');
         setLastSyncedAt(new Date().toISOString());
       } else {
         setServerError('Unable to clear server decision ledger.');
