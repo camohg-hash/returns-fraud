@@ -11,7 +11,8 @@ import {
   matchesHeatmapSelection,
 } from './fraudHeatmap.ts';
 import { buildIncomingReturnEventPayload } from './liveFeed.ts';
-import { buildQueueCsv, escapeCsvCell } from './queueCsv.ts';
+import { buildBatchCsv, buildQueueCsv, escapeCsvCell } from './queueCsv.ts';
+import { buildInteractionEventsCsv } from '../hooks/useInteractionAnalytics.ts';
 import {
   AUDIT_LOG_CSV_HEADERS,
   buildAuditCsvFilename,
@@ -3588,6 +3589,35 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
           'Spoken punctuation normalized, transcripts merged & clamped cleanly, timer/errors formatted, and audio MIME/size validated',
         actual: `punctValid=${punctValid}, mergeValid=${mergeValid}, timerValid=${timerValid}, validationValid=${validationValid}`,
         signals: ['queue:voice_dictation', 'notes:transcribe_validation'],
+      };
+    }
+  );
+
+  // 67c. UX-03: Batch and Analytics CSV exports are safe in a spreadsheet
+  runTest(
+    'unit-csv-exports-formula-safe',
+    'Batch and Analytics CSV exports quote commas and neutralise cells that start with = + - @',
+    'unit',
+    'Verifies buildBatchCsv and buildInteractionEventsCsv use escapeCsvCell: a request_id with a comma stays in one column and formula-looking values are prefixed',
+    () => {
+      const batch = buildBatchCsv([
+        { request_id: 'REQ,1', action: 'deny', risk_score: 80, raw_score: 90, total_value: 12.5, signals: [{ name: 'a', points: 5 }, { name: 'b', points: 7 }] },
+        { request_id: '=HYPERLINK("http://x")', action: 'approve', risk_score: 1, raw_score: 1, total_value: 1, signals: [] },
+        { request_id: '@cmd', action: 'approve', risk_score: 1, raw_score: 1, total_value: 1, signals: [] },
+      ]);
+      const lines = batch.split('\n');
+      const commaSafe = lines[1].startsWith('"REQ,1",deny,');
+      const formulaSafe = lines[2].startsWith("\"'=HYPERLINK") && lines[3].startsWith("'@cmd,");
+      const events = buildInteractionEventsCsv([
+        { timestamp: '2026-01-01T00:00:00Z', category: 'navigation', action: 'x', view: 'queue', label: '=1+1', actorUserId: '+u', actorRole: 'fraud_analyst' } as never,
+      ]);
+      const eventLine = events.split('\n')[1];
+      const eventsSafe = eventLine.includes("'=1+1") && eventLine.includes("'+u");
+      return {
+        passed: commaSafe && formulaSafe && eventsSafe,
+        expected: 'Commas are quoted and formula starters are neutralised in both exports',
+        actual: `commaSafe=${commaSafe}, formulaSafe=${formulaSafe}, eventsSafe=${eventsSafe}`,
+        signals: ['export:csv_safety'],
       };
     }
   );

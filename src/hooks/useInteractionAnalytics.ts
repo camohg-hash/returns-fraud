@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { deleteWorkspaceMany, listWorkspace, putWorkspace } from '../workspaceApi';
 import type { AuthenticatedUser, UserRole, WorkspaceViewId } from '../engine/rbac';
+import { escapeCsvCell } from '../engine/queueCsv';
 
 export type InteractionCategory =
   | 'navigation'
@@ -344,7 +345,7 @@ export function computeAnalyticsSummary(events: InteractionEvent[]): AnalyticsSu
 }
 
 export function buildInteractionEventsCsv(events: InteractionEvent[]): string {
-  const escapeCell = (val: string) => `"${val.replace(/"/g, '""')}"`;
+  const escapeCell = escapeCsvCell; // same protection as every other export (commas, quotes, formulas)
   const header = ['timestamp', 'category', 'action', 'view', 'label', 'actor_user_id', 'actor_role', 'metadata'];
   const rows = events.map((ev) => [
     ev.timestamp,

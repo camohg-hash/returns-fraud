@@ -9,9 +9,6 @@
 import type { AuthenticatedUser } from './engine/rbac';
 
 export const GOOGLE_CLIENT_ID: string = String(import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '').trim();
-export const BOOTSTRAPPED_ADMIN_EMAIL: string = String(import.meta.env.VITE_ADMIN_EMAIL ?? '')
-  .trim()
-  .toLowerCase();
 
 interface GoogleIdentity {
   accounts: {
@@ -153,7 +150,7 @@ export async function verifyGoogleSessionWithBackend(
   if (data.verification_required) {
     throw new VerificationRequiredError({
       message: data.error ?? 'Merchant and user login requires administrator verification.',
-      verificationEmail: (data.verification_email || BOOTSTRAPPED_ADMIN_EMAIL).toLowerCase(),
+      verificationEmail: String(data.verification_email ?? '').toLowerCase(),
       accountIdentifier: profile.email || profile.sub,
       displayName: profile.name,
     });
