@@ -1712,6 +1712,39 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
     }
   );
 
+  // API-15: reason, email, counts and yes/no flags are checked
+  runTest(
+    'unit-api15-return-field-checks',
+    'Return data checks refuse a misspelled reason, a bad email, wrong counts and yes/no fields that are not true/false',
+    'unit',
+    'One case per rule: reason typo, email format, linked_accounts_count, bracketing count, boolean as text, policy window, price as text; the normal return still passes',
+    () => {
+      const base = JSON.parse(JSON.stringify(makeRequest(makeCustomer())));
+      const now = Date.parse('2026-12-01');
+      const errorsFor = (mut: (r: any) => void) => {
+        const r = JSON.parse(JSON.stringify(base));
+        mut(r);
+        return validateReturnData(r, { checkUnknown: true, now }).errors.join(' | ');
+      };
+      const cases: Record<string, boolean> = {
+        clean: validateReturnData(base, { checkUnknown: true, now }).errors.length === 0,
+        reasonTypo: /is not allowed/.test(errorsFor((r) => { r.reason = 'wrong_sise'; })),
+        email: /valid email/.test(errorsFor((r) => { r.customer.email = 'nope'; })),
+        linkedCount: /linked_accounts_count/.test(errorsFor((r) => { r.customer.linked_accounts_count = 1.5; })),
+        bracketCount: /bracketing_variant_count/.test(errorsFor((r) => { r.bracketing_variant_count = -1; })),
+        boolText: /opened must be true or false/.test(errorsFor((r) => { r.opened = 'yes'; })),
+        windowDays: /policy_window_days/.test(errorsFor((r) => { r.policy_window_days = 0; })),
+        priceText: /unit_price must be a number/.test(errorsFor((r) => { r.items[0].unit_price = '40'; })),
+      };
+      return {
+        passed: Object.values(cases).every(Boolean),
+        expected: 'Every bad value is refused with a clear message, and a normal return passes',
+        actual: Object.entries(cases).map(([k, v]) => `${k}=${v}`).join(', '),
+        signals: ['api:return_validation'],
+      };
+    }
+  );
+
   // SCORE-03 / SCORE-04: unknown, missing and impossible data is refused
   runTest(
     'unit-score-input-validation',

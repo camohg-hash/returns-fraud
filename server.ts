@@ -247,6 +247,8 @@ interface ApiRequest extends Request {
   apiRequestId?: string;
   merchantId?: string;
   tenantKeyId?: string;
+  /** True when a signed-in operator (not just an API key) made the call. */
+  operatorVerified?: boolean;
 }
 
 interface WebhookDeliveryLog {
@@ -611,6 +613,60 @@ function createGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+type ShopResolution =
+  | { ok: true; merchantId: string | undefined }
+  | { ok: false; status: number; code: string; message: string };
+
+/**
+ * Decides which shop a return belongs to (API-12 / API-14).
+ * - A shop API key (or X-Merchant-Id header) sets the shop; a different shop named in the return is refused.
+ * - Otherwise the return must name a shop that exists (404) and is not suspended (403).
+ * - A return with no shop is refused (400), except for a signed-in operator testing in the console.
+ */
+function resolveReturnShop(req: ApiRequest, item: unknown): ShopResolution {
+  const rawId = (item as { merchant_id?: unknown } | null)?.merchant_id;
+  const named = typeof rawId === 'string' ? rawId.trim().toLowerCase() : '';
+  if (rawId !== undefined && rawId !== null && rawId !== '' && typeof rawId !== 'string') {
+    return { ok: false, status: 400, code: 'INVALID_MERCHANT_ID', message: 'merchant_id must be text.' };
+  }
+  if (named && !MERCHANT_ID_REGEX.test(named)) {
+    return { ok: false, status: 400, code: 'INVALID_MERCHANT_ID', message: `merchant_id "${named.slice(0, 40)}" is not a valid shop ID.` };
+  }
+  if (req.merchantId) {
+    if (named && named !== req.merchantId) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'MERCHANT_MISMATCH',
+        message: `This key belongs to shop "${req.merchantId}" but the return names shop "${named}".`,
+      };
+    }
+    return { ok: true, merchantId: req.merchantId };
+  }
+  if (!named) {
+    if (req.operatorVerified) return { ok: true, merchantId: undefined };
+    return {
+      ok: false,
+      status: 400,
+      code: 'MERCHANT_REQUIRED',
+      message: 'merchant_id is required. Use a shop API key, send X-Merchant-Id, or put merchant_id in the return.',
+    };
+  }
+  const shop = getMerchantTenantById(named);
+  if (!shop) {
+    return { ok: false, status: 404, code: 'TENANT_NOT_FOUND', message: `Unknown merchant tenant "${named}".` };
+  }
+  if (shop.status === 'suspended') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'TENANT_SUSPENDED',
+      message: `Merchant tenant "${shop.name}" is suspended and cannot process API requests.`,
+    };
+  }
+  return { ok: true, merchantId: shop.merchantId };
 }
 
 function getRequestId(req: ApiRequest): string {
@@ -1528,6 +1584,7 @@ async function startServer() {
       verifiedOperator && isPlatformAdminActor(verifiedOperator)
     );
 
+    req.operatorVerified = Boolean(verifiedOperator);
     res.setHeader('X-Sandbox-Enforced', 'true');
     res.setHeader(
       'X-Sandbox-Mode',
@@ -4702,10 +4759,26 @@ async function startServer() {
           ? body.event_type.trim().slice(0, 80)
           : defaultEventType;
 
+      // API-12/15: the shop must exist and the return data must make sense
+      const eventShop = resolveReturnShop(req, {
+        merchant_id: (normalized as { merchant_id?: unknown }).merchant_id ?? rawPayload.merchant_id ?? body.merchant_id,
+      });
+      if (!eventShop.ok) {
+        sendApiError(req, res, eventShop.status, eventShop.code, eventShop.message);
+        return;
+      }
+      const eventDataErrors = validateReturnData(normalized, { checkUnknown: false }).errors;
+      if (eventDataErrors.length > 0) {
+        sendApiError(req, res, 400, 'VALIDATION_ERROR', eventDataErrors[0], eventDataErrors);
+        return;
+      }
+      if (eventShop.merchantId) normalized.merchant_id = eventShop.merchantId;
+
       // Sanitize untrusted event fields and correlate with recent return events from OTHER systems
       const sanitizedNormalized = sanitizeAndScanReturnRequest(normalized).sanitizedRequest;
       const { enriched, priorCount } = enrichWithCrossSystemHistory(sanitizedNormalized);
-      const effectiveConfig = sanitizeRuleConfig(body.config, activePolicy) ?? activePolicy;
+      const eventBasePolicy = getMerchantPolicy(eventShop.merchantId) ?? activePolicy;
+      const effectiveConfig = sanitizeRuleConfig(body.config, eventBasePolicy) ?? eventBasePolicy;
       const agent = new ReturnsFraudAgent(effectiveConfig);
       const decision = agent.process(enriched);
       const routingAction = resolveRoutingInstruction(
@@ -4714,8 +4787,9 @@ async function startServer() {
       );
       const latencyMs = Number((performance.now() - start).toFixed(2));
 
+      recordTenantDecisionMetric(eventShop.merchantId, decision, latencyMs);
       const ledgerEntry = recordDecision({
-        merchantId: req.merchantId ?? null,
+        merchantId: eventShop.merchantId ?? null,
         source: sourceName,
         endpoint: 'POST /api/v1/events',
         latencyMs,
@@ -4793,9 +4867,12 @@ async function startServer() {
           : activePolicy;
 
       const results: ReturnEventEnvelope[] = [];
+      const rejected: Array<{ index: number; error: string }> = [];
       const summary = { approve: 0, manual_review: 0, deny: 0 };
 
+      let itemIndex = -1;
       for (const item of rawEvents) {
+        itemIndex += 1;
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const itemStart = performance.now();
         const evObj = item as Record<string, unknown>;
@@ -4827,15 +4904,31 @@ async function startServer() {
             ? evObj.event_type.trim().slice(0, 80)
             : defaultEventType;
 
+        const itemShop = resolveReturnShop(req, {
+          merchant_id: (normalized as { merchant_id?: unknown }).merchant_id ?? rawPayload.merchant_id ?? evObj.merchant_id,
+        });
+        const itemDataErrors = validateReturnData(normalized, { checkUnknown: false }).errors;
+        if (!itemShop.ok || itemDataErrors.length > 0) {
+          rejected.push({ index: itemIndex, error: !itemShop.ok ? itemShop.message : itemDataErrors[0] });
+          continue;
+        }
+        if (itemShop.merchantId) normalized.merchant_id = itemShop.merchantId;
+
         const sanitizedNormalized = sanitizeAndScanReturnRequest(normalized).sanitizedRequest;
         const { enriched, priorCount } = enrichWithCrossSystemHistory(sanitizedNormalized);
-        const agent = new ReturnsFraudAgent(globalConfig);
+        const itemBasePolicy = getMerchantPolicy(itemShop.merchantId) ?? activePolicy;
+        const itemConfig =
+          !Array.isArray(body) && body && typeof body === 'object'
+            ? sanitizeRuleConfig((body as Record<string, unknown>).config, itemBasePolicy) ?? itemBasePolicy
+            : itemBasePolicy;
+        const agent = new ReturnsFraudAgent(itemConfig);
         const decision = agent.process(enriched);
         const routingAction = resolveRoutingInstruction(decision, undefined);
         const itemLatency = Number((performance.now() - itemStart).toFixed(2));
 
+        recordTenantDecisionMetric(itemShop.merchantId, decision, itemLatency);
         const ledgerEntry = recordDecision({
-          merchantId: req.merchantId ?? null,
+          merchantId: itemShop.merchantId ?? null,
           source: sourceName,
           endpoint: 'POST /api/v1/events/batch',
           latencyMs: itemLatency,
@@ -4866,6 +4959,8 @@ async function startServer() {
       res.json({
         ok: true,
         count: results.length,
+        rejected_count: rejected.length,
+        rejected,
         summary,
         events: results,
         systems: buildSystemStats(),
@@ -5037,7 +5132,17 @@ async function startServer() {
         return;
       }
 
-      if (await isRequestIdAlreadyScored(normalizedRequest.request_id, req.merchantId)) {
+      const shopCheck = resolveReturnShop(req, normalizedRequest);
+      if (!shopCheck.ok) {
+        sendApiError(req, res, shopCheck.status, shopCheck.code, shopCheck.message);
+        return;
+      }
+      const resolvedMerchantId = shopCheck.merchantId;
+      if (resolvedMerchantId) {
+        normalizedRequest.merchant_id = resolvedMerchantId;
+      }
+
+      if (await isRequestIdAlreadyScored(normalizedRequest.request_id, resolvedMerchantId)) {
         sendApiError(
           req,
           res,
@@ -5046,17 +5151,6 @@ async function startServer() {
           `Return ${normalizedRequest.request_id} has already been scored. Use a new request_id for a new return, or replay with the original Idempotency-Key.`
         );
         return;
-      }
-
-      const bodyMerchantId =
-        typeof normalizedRequest.merchant_id === 'string' &&
-        MERCHANT_ID_REGEX.test(normalizedRequest.merchant_id.trim().toLowerCase())
-          ? normalizedRequest.merchant_id.trim().toLowerCase()
-          : undefined;
-      // Verified API key or X-Merchant-Id takes strict precedence over payload merchant_id
-      const resolvedMerchantId = req.merchantId ?? bodyMerchantId;
-      if (resolvedMerchantId) {
-        normalizedRequest.merchant_id = resolvedMerchantId;
       }
 
       const tenantBasePolicy = getMerchantPolicy(resolvedMerchantId) ?? activePolicy;
@@ -5077,7 +5171,7 @@ async function startServer() {
           : req.header('x-rms-source')?.trim().slice(0, 60) || 'rest-api';
 
       const ledgerEntry = recordDecision({
-        merchantId: req.merchantId ?? null,
+        merchantId: resolvedMerchantId ?? null,
         source,
         endpoint: 'POST /api/v1/returns/score',
         latencyMs,
@@ -5149,7 +5243,7 @@ async function startServer() {
     try {
       const body = req.body as unknown;
       let normalizedList: ReturnRequest[] | null = null;
-      let configObj: RuleConfig | undefined;
+      let batchConfigBody: unknown;
       let routingPolicyObj: Partial<RmsRoutingPolicy> | undefined;
       let source = req.header('x-rms-source')?.trim().slice(0, 60) || 'rest-batch';
 
@@ -5180,7 +5274,7 @@ async function startServer() {
         if (typeof obj.source === 'string' && obj.source.trim()) {
           source = obj.source.trim().slice(0, 60);
         }
-        configObj = sanitizeRuleConfig(obj.config, activePolicy);
+        batchConfigBody = obj.config;
         routingPolicyObj = obj.routingPolicy as Partial<RmsRoutingPolicy> | undefined;
 
         if (Array.isArray(obj.requests)) {
@@ -5235,14 +5329,32 @@ async function startServer() {
         return;
       }
 
-      // SCORE-03/04/05: the whole batch is refused (nothing is recorded) if any return is bad or already scored
+      // SCORE-03/04/05 + API-12/14/15: the whole batch is refused (nothing is recorded) if any return is bad,
+      // names a missing or suspended shop, or was already scored.
       const batchErrors: string[] = [];
       const seenIds = new Set<string>();
       const fromMapping = !Array.isArray(body) && Array.isArray((body as Record<string, unknown>).payloads);
-      const alreadyScored = await findAlreadyScored(
-        normalizedList.map((i) => i?.request_id).filter((x): x is string => typeof x === 'string'),
-        req.merchantId
-      );
+      let shopFailure: { status: number; code: string } | null = null;
+      const shopOfItem: Array<string | undefined> = [];
+      normalizedList.forEach((item, i) => {
+        const shop = resolveReturnShop(req, item);
+        if (!shop.ok) {
+          shopFailure = shopFailure ?? { status: shop.status, code: shop.code };
+          batchErrors.push(`item ${i} (${item?.request_id ?? 'no id'}): ${shop.message}`);
+          shopOfItem.push(undefined);
+        } else {
+          shopOfItem.push(shop.merchantId);
+          if (shop.merchantId && item && typeof item === 'object') item.merchant_id = shop.merchantId;
+        }
+      });
+      const alreadyScoredByShop = new Map<string, Set<string>>();
+      for (const shopId of new Set(shopOfItem.map((x) => x ?? ''))) {
+        const ids = normalizedList
+          .filter((_, i) => (shopOfItem[i] ?? '') === shopId)
+          .map((i) => i?.request_id)
+          .filter((x): x is string => typeof x === 'string');
+        alreadyScoredByShop.set(shopId, await findAlreadyScored(ids, shopId || null));
+      }
       normalizedList.forEach((item, i) => {
         const itemErrors = [
           ...validateCanonicalRequest(item),
@@ -5250,20 +5362,22 @@ async function startServer() {
         ];
         itemErrors.forEach((e) => batchErrors.push(`item ${i} (${item?.request_id ?? 'no id'}): ${e}`));
         if (typeof item?.request_id === 'string') {
-          if (seenIds.has(item.request_id)) {
+          const key = `${shopOfItem[i] ?? ''}|${item.request_id}`;
+          if (seenIds.has(key)) {
             batchErrors.push(`item ${i}: request_id ${item.request_id} appears more than once in this batch.`);
-          } else if (alreadyScored.has(item.request_id)) {
+          } else if (alreadyScoredByShop.get(shopOfItem[i] ?? '')?.has(item.request_id)) {
             batchErrors.push(`item ${i}: request_id ${item.request_id} has already been scored.`);
           }
-          seenIds.add(item.request_id);
+          seenIds.add(key);
         }
       });
       if (batchErrors.length > 0) {
+        const failure = shopFailure as { status: number; code: string } | null;
         sendApiError(
           req,
           res,
-          400,
-          'VALIDATION_ERROR',
+          failure && batchErrors.every((e) => /shop|tenant|merchant/i.test(e)) ? failure.status : 400,
+          failure && batchErrors.every((e) => /shop|tenant|merchant/i.test(e)) ? failure.code : 'VALIDATION_ERROR',
           `${batchErrors.length} problem(s) found; nothing was scored. First: ${batchErrors[0]}`,
           batchErrors.slice(0, 50)
         );
@@ -5273,16 +5387,30 @@ async function startServer() {
       normalizedList = normalizedList.map(
         (item) => sanitizeAndScanReturnRequest(item).sanitizedRequest
       );
-      const agent = new ReturnsFraudAgent(configObj ?? activePolicy);
-      const { decisions, summary } = agent.processBatch(normalizedList);
+      // Each return is scored with the rules of its own shop (and counted for that shop).
+      const agentsByShop = new Map<string, ReturnsFraudAgent>();
+      const agentFor = (shopId: string | undefined): ReturnsFraudAgent => {
+        const key = shopId ?? '';
+        let a = agentsByShop.get(key);
+        if (!a) {
+          const base = getMerchantPolicy(shopId) ?? activePolicy;
+          a = new ReturnsFraudAgent(batchConfigBody !== undefined ? sanitizeRuleConfig(batchConfigBody, base) ?? base : base);
+          agentsByShop.set(key, a);
+        }
+        return a;
+      };
+      const decisions = normalizedList.map((item, i) => agentFor(shopOfItem[i]).process(item));
+      const summary: Record<DecisionAction, number> = { approve: 0, manual_review: 0, deny: 0 };
+      for (const d of decisions) summary[d.action] += 1;
       const latencyMs = Number((performance.now() - start).toFixed(2));
       const perItemLatency = Number((latencyMs / decisions.length).toFixed(2));
 
       const decisionIds: string[] = [];
       decisions.forEach((dec, idx) => {
         const routingAction = resolveRoutingInstruction(dec, routingPolicyObj);
+        recordTenantDecisionMetric(shopOfItem[idx], dec, perItemLatency);
         const entry = recordDecision({
-          merchantId: req.merchantId ?? null,
+          merchantId: shopOfItem[idx] ?? null,
           source,
           endpoint: 'POST /api/v1/returns/batch',
           latencyMs: perItemLatency,
@@ -5472,10 +5600,35 @@ async function startServer() {
         return;
       }
 
-      const effectiveConfig = sanitizeRuleConfig(body.config, activePolicy) ?? activePolicy;
+      // API-12/14/15: same input and shop checks as the score route
+      const hookErrors = [
+        ...validateCanonicalRequest(normalizedRequest),
+        // "source", "config" and "routingPolicy" are webhook settings, not return fields
+        ...validateReturnData(
+          Object.fromEntries(
+            Object.entries(normalizedRequest as unknown as Record<string, unknown>).filter(
+              ([k]) => !['source', 'config', 'routingPolicy'].includes(k)
+            )
+          ),
+          { checkUnknown: !(body.payload && body.mapping) }
+        ).errors,
+      ];
+      if (hookErrors.length > 0) {
+        sendApiError(req, res, 400, 'VALIDATION_ERROR', hookErrors[0], hookErrors);
+        return;
+      }
+      const hookShop = resolveReturnShop(req, normalizedRequest);
+      if (!hookShop.ok) {
+        sendApiError(req, res, hookShop.status, hookShop.code, hookShop.message);
+        return;
+      }
+      if (hookShop.merchantId) normalizedRequest.merchant_id = hookShop.merchantId;
+      const hookBasePolicy = getMerchantPolicy(hookShop.merchantId) ?? activePolicy;
+      const effectiveConfig = sanitizeRuleConfig(body.config, hookBasePolicy) ?? hookBasePolicy;
       normalizedRequest = sanitizeAndScanReturnRequest(normalizedRequest).sanitizedRequest;
       const agent = new ReturnsFraudAgent(effectiveConfig);
       const decision = agent.process(normalizedRequest);
+      recordTenantDecisionMetric(hookShop.merchantId, decision, Number((performance.now() - start).toFixed(2)));
       const routingAction = resolveRoutingInstruction(
         decision,
         body.routingPolicy as Partial<RmsRoutingPolicy> | undefined
@@ -5503,7 +5656,7 @@ async function startServer() {
       }
 
       const ledgerEntry = recordDecision({
-        merchantId: req.merchantId ?? null,
+        merchantId: hookShop.merchantId ?? null,
         source,
         endpoint: 'POST /api/v1/webhooks/rms',
         latencyMs,

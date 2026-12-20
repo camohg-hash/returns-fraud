@@ -1,3 +1,5 @@
+import { RETURN_REASONS } from '../engine/models.ts';
+
 // Input checks for return requests sent to the scoring API (SCORE-03 / SCORE-04).
 // A return with unknown, missing or impossible data is refused with a clear list,
 // instead of being silently scored (and possibly approved) on bad data.
@@ -38,6 +40,19 @@ export const KNOWN_ITEM_FIELDS = new Set<string>(['sku', 'name', 'category', 'un
 export const REQUIRED_CUSTOMER_FIELDS = [
   'customer_id', 'account_created', 'lifetime_orders', 'lifetime_returns', 'prior_fraud_flags',
 ] as const;
+const COUNT_CUSTOMER_FIELDS = [
+  'linked_accounts_count', 'distinct_stores_returned_30d', 'returns_last_90_days', 'serial_return_streak',
+  'prior_chargebacks', 'prior_late_returns', 'prior_instant_refund_defaults',
+] as const;
+const COUNT_RETURN_FIELDS = ['bracketing_variant_count', 'receipt_duplicate_count', 'manager_override_count_24h'] as const;
+const BOOLEAN_RETURN_FIELDS = [
+  'opened', 'original_packaging', 'tags_removed', 'wear_detected', 'cross_store_mismatch', 'unmatched_purchase_record',
+  'orc_theft_alert', 'no_receipt_return', 'receipt_tampered', 'serial_mismatch', 'counterfeit_or_wrong_item',
+  'empty_box_confirmed', 'ftid_scan_anomaly', 'active_chargeback_dispute', 'instant_refund_requested',
+  'carrier_verified_drop', 'promo_arbitrage_detected',
+] as const;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
 export const REQUIRED_RETURN_FIELDS = ['order_date', 'return_date', 'reason'] as const;
 
 /** Largest accepted quantity of one line item. */
@@ -146,11 +161,49 @@ export function validateReturnData(
     );
   }
 
+  // API-15: reason, email, other counts and yes/no flags
+  if (raw.reason !== undefined && raw.reason !== null && raw.reason !== '') {
+    if (typeof raw.reason !== 'string' || !(RETURN_REASONS as readonly string[]).includes(raw.reason)) {
+      errors.push(`reason "${String(raw.reason).slice(0, 40)}" is not allowed. Use one of: ${RETURN_REASONS.join(', ')}.`);
+    }
+  }
+  if (customer.email !== undefined && customer.email !== null && customer.email !== '') {
+    if (typeof customer.email !== 'string' || customer.email.length > 254 || !EMAIL_PATTERN.test(customer.email)) {
+      errors.push('customer.email is not a valid email address.');
+    }
+  }
+  for (const k of COUNT_CUSTOMER_FIELDS) {
+    if (customer[k] !== undefined && customer[k] !== null && !isCount(customer[k])) {
+      errors.push(`customer.${k} must be a whole number of 0 or more.`);
+    }
+  }
+  for (const k of COUNT_RETURN_FIELDS) {
+    if (raw[k] !== undefined && raw[k] !== null && !isCount(raw[k])) {
+      errors.push(`${k} must be a whole number of 0 or more.`);
+    }
+  }
+  if (raw.policy_window_days !== undefined && raw.policy_window_days !== null) {
+    const w = raw.policy_window_days;
+    if (typeof w !== 'number' || !Number.isInteger(w) || w < 1 || w > 365) {
+      errors.push('policy_window_days must be a whole number from 1 to 365.');
+    }
+  }
+  for (const k of BOOLEAN_RETURN_FIELDS) {
+    if (raw[k] !== undefined && raw[k] !== null && typeof raw[k] !== 'boolean') {
+      errors.push(`${k} must be true or false.`);
+    }
+  }
+  if (raw.merchant_id !== undefined && raw.merchant_id !== null && typeof raw.merchant_id !== 'string') {
+    errors.push('merchant_id must be text.');
+  }
+
   if (Array.isArray(raw.items)) {
     raw.items.forEach((it, i) => {
       if (!isRecord(it)) return;
       const p = it.unit_price;
-      if (typeof p === 'number' && Number.isFinite(p) && p <= 0) {
+      if (p !== undefined && (typeof p !== 'number' || !Number.isFinite(p))) {
+        errors.push(`items[${i}].unit_price must be a number.`);
+      } else if (typeof p === 'number' && p <= 0) {
         errors.push(`items[${i}].unit_price must be greater than 0.`);
       }
       if (it.quantity !== undefined) {
