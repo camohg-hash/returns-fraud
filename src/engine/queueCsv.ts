@@ -31,6 +31,29 @@ export function escapeCsvCell(
   return str;
 }
 
+/** CSV for the Batch screen. Every cell goes through escapeCsvCell (commas, quotes and formulas are made safe). */
+export function buildBatchCsv(
+  decisions: Array<{
+    request_id: string;
+    action: string;
+    risk_score: number;
+    raw_score: number;
+    total_value: number;
+    signals: Array<{ name: string; points: number }>;
+  }>
+): string {
+  const header = ['request_id', 'action', 'risk_score', 'raw_score', 'total_value', 'signals'];
+  const rows = decisions.map((d) => [
+    d.request_id,
+    d.action,
+    d.risk_score.toFixed(1),
+    String(d.raw_score),
+    d.total_value.toFixed(2),
+    d.signals.map((s) => `${s.name}(+${s.points})`).join('; '),
+  ]);
+  return [header, ...rows].map((r) => r.map(escapeCsvCell).join(',')).join('\n');
+}
+
 export function buildQueueCsv(items: QueueCsvRow[], config: RuleConfig): string {
   const headers = [
     'request_id',

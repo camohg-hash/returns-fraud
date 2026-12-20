@@ -30,7 +30,17 @@ import { QrCodeDisplay } from './QrCodeDisplay';
 import { TuduLogo } from './TuduLogo';
 import { useToast } from '../toast';
 
-export const MERCHANT_VERIFICATION_EMAIL: string = String(import.meta.env.VITE_ADMIN_EMAIL ?? '').trim();
+// The administrator's address is set once, as ADMIN_EMAIL on the server. The screen asks the server for it.
+export let MERCHANT_VERIFICATION_EMAIL = '';
+export const adminEmailReady: Promise<void> =
+  typeof fetch === 'function' && typeof window !== 'undefined'
+    ? fetch('/api/auth/public-config', { headers: { 'X-Requested-With': 'ReturnsFraudConsole' } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { adminEmail?: unknown } | null) => {
+          if (d && typeof d.adminEmail === 'string') MERCHANT_VERIFICATION_EMAIL = d.adminEmail.trim();
+        })
+        .catch(() => undefined)
+    : Promise.resolve();
 
 export interface PendingQrAuthRequest {
   sessionId: string;
@@ -154,6 +164,10 @@ export function AuthGateView({
   pendingQrRequest,
   initialVerificationRedirect = null,
 }: AuthGateViewProps) {
+  const [, setAdminEmailLoaded] = useState(MERCHANT_VERIFICATION_EMAIL);
+  useEffect(() => {
+    void adminEmailReady.then(() => setAdminEmailLoaded(MERCHANT_VERIFICATION_EMAIL));
+  }, []);
   const [mode, setMode] = useState<AuthMode>('signin');
   const [userId, setUserId] = useState('');
   const [displayName, setDisplayName] = useState('');

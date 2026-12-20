@@ -80,6 +80,8 @@ interface StoredAccount {
   mustChangePassword?: boolean;
   /** Sessions issued before this time are refused (set when the password changes). */
   passwordChangedAtMs?: number;
+  /** The administrator ended all sessions of this user at this time; older sessions are refused. */
+  sessionsRevokedAtMs?: number;
   /** Wrong passwords in a row; after MAX_FAILED_LOGINS the account is locked for a while. */
   failedLogins?: number;
   lockedUntilMs?: number;
@@ -152,7 +154,11 @@ interface PasswordResetRecord {
   usedAt: string | null;
 }
 
-const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+// Sessions last 4 hours by default (SESSION_TTL_HOURS, 1 to 12).
+const SESSION_TTL_MS = (() => {
+  const hours = Number(process.env.SESSION_TTL_HOURS);
+  return (Number.isFinite(hours) && hours >= 1 && hours <= 12 ? hours : 4) * 60 * 60 * 1000;
+})();
 const CHALLENGE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const QR_SESSION_TTL_MS = 3 * 60 * 1000; // 3 minutes
 const MAX_QR_SESSIONS = 200;
@@ -204,17 +210,27 @@ const ALLOWED_MERCHANT_PLATFORMS = new Set<MerchantOnboardingRecord['platform']>
 // Our Google OAuth Client ID (public). Google ID tokens must be issued for this exact ID.
 const GOOGLE_CLIENT_ID: string = (process.env.GOOGLE_CLIENT_ID ?? process.env.VITE_GOOGLE_CLIENT_ID ?? '').trim();
 
-// Signing secret: AUTH_SESSION_SECRET if set. Otherwise a random 256-bit key that is
-// generated once and saved in the database (see registerAuthPersistence), so sessions
-// survive a restart and are shared by every server instance.
+// Signing secret: AUTH_SESSION_SECRET is REQUIRED (at least 32 characters). Every server that uses
+// the same value accepts the same sessions, and a restart never signs anyone out.
+const MIN_SESSION_SECRET_LENGTH = 32;
 const CONFIGURED_SESSION_SECRET: Buffer | null = (() => {
   const configured = process.env.AUTH_SESSION_SECRET?.trim();
-  if (configured && configured.length >= 16) {
+  if (configured && configured.length >= MIN_SESSION_SECRET_LENGTH) {
     return crypto.createHash('sha256').update(configured).digest();
   }
   return null;
 })();
-let SESSION_SIGNING_SECRET: Buffer = CONFIGURED_SESSION_SECRET ?? crypto.randomBytes(32);
+
+/** Call at start-up. The server will not start without a session secret. */
+export function assertSessionSecretConfigured(): void {
+  if (!CONFIGURED_SESSION_SECRET) {
+    throw new Error(
+      `AUTH_SESSION_SECRET is required and must be at least ${MIN_SESSION_SECRET_LENGTH} characters. ` +
+        'Create one with: node -e "console.log(require(\'crypto\').randomBytes(48).toString(\'hex\'))"'
+    );
+  }
+}
+const SESSION_SIGNING_SECRET: Buffer = CONFIGURED_SESSION_SECRET ?? Buffer.alloc(32); // never used: start-up stops first
 
 const accountsByUserId = new Map<string, StoredAccount>();
 const merchantOnboardings: MerchantOnboardingRecord[] = [];
@@ -1913,6 +1929,9 @@ export function authenticateBearerToken(
   if (account.passwordChangedAtMs && payload.iat < account.passwordChangedAtMs) {
     return null; // issued before the password was changed
   }
+  if (account.sessionsRevokedAtMs && payload.iat <= account.sessionsRevokedAtMs) {
+    return null; // the administrator signed this user out
+  }
   const mfaRequired = isMfaRequiredForAccount(account);
   if (mfaRequired && !payload.mfa && !options?.allowPendingMfa) {
     return null;
@@ -2360,6 +2379,29 @@ export async function adminCreatePasswordReset(params: {
   const emailed = await emailResetLink(target, token, true);
   // When no email could be sent, the administrator gets the link to pass on safely.
   return { ok: true, emailed, link: emailed ? null : resetLink(token), expiresInMinutes: RESET_TTL_MS / 60_000 };
+}
+
+/** The administrator ends every session of one user (the user can sign in again). */
+export function adminSignOutUser(params: {
+  actor: AuthenticatedUser;
+  targetUserId: string;
+}): { ok: true; userId: string } | { ok: false; status: number; error: string } {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can sign a user out.' };
+  }
+  const target = accountsByUserId.get(normalizeUserId(params.targetUserId));
+  if (!target) return { ok: false, status: 404, error: 'Account not found.' };
+  target.sessionsRevokedAtMs = Date.now();
+  target.updatedAt = new Date().toISOString();
+  recordRbacAudit({
+    actorUid: params.actor.uid,
+    actorUserId: params.actor.userId,
+    actorRole: params.actor.role,
+    action: 'sessions_revoked',
+    targetId: target.userId,
+    summary: `Administrator ${params.actor.userId} signed ${target.userId} out of all sessions`,
+  });
+  return { ok: true, userId: target.userId };
 }
 
 function findLiveResetToken(token: string): PasswordResetRecord | null {
@@ -3138,16 +3180,4 @@ export function registerAuthPersistence(): void {
     hydrate: (v) => setRolePermissionOverrides(v),
   });
 
-  // Session signing secret: generated once and kept in the database unless
-  // AUTH_SESSION_SECRET is set.
-  registerValue<{ secretHex: string }>({
-    key: 'session_secret',
-    read: () =>
-      CONFIGURED_SESSION_SECRET ? null : { secretHex: SESSION_SIGNING_SECRET.toString('hex') },
-    hydrate: (v) => {
-      if (!CONFIGURED_SESSION_SECRET && /^[0-9a-f]{64}$/.test(v.secretHex)) {
-        SESSION_SIGNING_SECRET = Buffer.from(v.secretHex, 'hex');
-      }
-    },
-  });
 }

@@ -417,6 +417,76 @@ export function buildOpenApiSpec(baseUrl: string) {
           responses: { '200': { description: 'Test abuse alert routed.' } },
         },
       },
+      '/alerts/webhooks/{id}': {
+        patch: {
+          tags: ['Webhooks'],
+          summary: 'Update a DENY email alert webhook (address, active or paused)',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Webhook updated.' }, '400': { description: 'Validation error.' }, '404': { description: 'Webhook not found.' } },
+        },
+        delete: {
+          tags: ['Webhooks'],
+          summary: 'Delete a DENY email alert webhook',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Webhook deleted.' }, '404': { description: 'Webhook not found.' } },
+        },
+      },
+      '/alerts/deliveries': {
+        delete: {
+          tags: ['Webhooks'],
+          summary: 'Clear the log of DENY email alert deliveries',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          responses: { '200': { description: 'Delivery log cleared.' } },
+        },
+      },
+      '/alerts/abuse-routing/alerts': {
+        delete: {
+          tags: ['Webhooks'],
+          summary: 'Clear the routed abuse alert inbox',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          responses: { '200': { description: 'Routed alerts cleared.' } },
+        },
+      },
+      '/alerts/abuse-routing/alerts/{id}': {
+        patch: {
+          tags: ['Webhooks'],
+          summary: 'Update one routed abuse alert (for example mark it handled)',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Alert updated.' }, '404': { description: 'Alert not found.' } },
+        },
+      },
+      '/sandbox-rules': {
+        get: {
+          tags: ['Policy & Signals'],
+          summary: 'Get the sandbox limits (batch size and value caps) applied to every key',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          responses: { '200': { description: 'Active sandbox rules.' } },
+        },
+        put: {
+          tags: ['Policy & Signals'],
+          summary: 'Change the sandbox limits (platform key only)',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          responses: { '200': { description: 'Sandbox rules updated.' }, '400': { description: 'Validation error.' } },
+        },
+      },
+      '/warehouse/stock-updates': {
+        get: {
+          tags: ['Events'],
+          summary: 'List the warehouse stock updates received (used by the Ghost Return Monitor)',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          parameters: [{ name: 'limit', in: 'query', required: false, schema: { type: 'integer' } }],
+          responses: { '200': { description: 'Stock updates, newest first.' } },
+        },
+        post: {
+          tags: ['Events'],
+          summary: 'Send one or many warehouse stock updates ({ updates: [...] }). Duplicates by stock_event_id are ignored',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          responses: { '201': { description: 'Accepted and duplicate counts.' }, '400': { description: 'Validation error with details.' } },
+        },
+      },
       '/health': {
         get: {
           tags: ['Discovery'],
@@ -644,6 +714,12 @@ export function buildOpenApiSpec(baseUrl: string) {
         },
       },
       '/webhooks/logs': {
+        delete: {
+          tags: ['Webhooks'],
+          summary: 'Clear the log of RMS webhook deliveries',
+          security: [{ BearerAuth: [] }, { ApiKeyHeader: [] }],
+          responses: { '200': { description: 'Webhook log cleared.' } },
+        },
         get: {
           tags: ['Webhooks'],
           summary: 'Retrieve recent RMS webhook deliveries',

@@ -179,7 +179,8 @@ export interface RbacAuditRecord {
     | 'api_key_rotated'
     | 'shop_counters_reset'
     | 'burst_test_run'
-    | 'shop_status_changed';
+    | 'shop_status_changed'
+    | 'sessions_revoked';
   targetId: string;
   summary: string;
   createdAt: string;

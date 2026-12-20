@@ -702,6 +702,22 @@ export function AccessControlView({
     }
   };
 
+  const handleSignOutUser = async (u: AuthenticatedUser) => {
+    if (!authToken) return;
+    if (!window.confirm(`Sign ${u.userId} out of every device now? They can sign in again.`)) return;
+    setError(null);
+    const res = await fetch(`/api/auth/users/${encodeURIComponent(u.userId)}/sign-out`, {
+      method: 'POST',
+      headers: authedHeaders(),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok || !data.ok) {
+      setError(data.error ?? 'Unable to sign the user out.');
+      return;
+    }
+    setFeedback(`${u.userId} was signed out of all sessions.`);
+  };
+
   const toggleOnboardingScope = (scope: OnboardingReadOnlyScope) => {
     setSelectedScopes((prev) => {
       if (prev.includes(scope)) {
@@ -1433,6 +1449,15 @@ export function AccessControlView({
                               </option>
                             ))}
                           </select>
+                          {!isSelf && !isPending && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSignOutUser(u)}
+                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
+                            >
+                              Sign out
+                            </button>
+                          )}
                           {!isSelf && !isPending && (
                             <button
                               type="button"

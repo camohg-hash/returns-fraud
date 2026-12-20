@@ -17,6 +17,7 @@ import {
 import { DEMO_DATA_ENABLED, EXTENDED_SAMPLE_RETURNS, PROMPT_SAMPLE_RETURNS } from '../engine/sampleData';
 import { DecisionLabel } from './RiskRuler';
 import { useToast } from '../toast';
+import { buildBatchCsv } from '../engine/queueCsv';
 
 interface BatchViewProps {
   config: RuleConfig;
@@ -104,16 +105,7 @@ export function BatchView({ config, onImportToQueue }: BatchViewProps) {
 
   const handleDownloadCsv = () => {
     if (!batchEvaluation) return;
-    const header = ['request_id', 'action', 'risk_score', 'raw_score', 'total_value', 'signals'];
-    const rows = batchEvaluation.decisions.map((d) => [
-      d.request_id,
-      d.action,
-      d.risk_score.toFixed(1),
-      String(d.raw_score),
-      d.total_value.toFixed(2),
-      `"${d.signals.map((s) => `${s.name}(+${s.points})`).join('; ')}"`,
-    ]);
-    const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const csv = buildBatchCsv(batchEvaluation.decisions);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');

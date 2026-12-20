@@ -132,6 +132,9 @@ import {
   updateRolePermissions,
   acceptInvitation,
   adminCreatePasswordReset,
+  adminSignOutUser,
+  VERIFICATION_ADMIN_EMAIL,
+  assertSessionSecretConfigured,
   checkPasswordResetToken,
   completePasswordReset,
   createInvitation,
@@ -1167,6 +1170,7 @@ function recordDecision(params: {
 async function startServer() {
   // Database first: everything below reads from the stores it loads.
   assertEncryptionConfigured();
+  assertSessionSecretConfigured();
   registerAuthPersistence();
   registerTenantPersistence();
   registerDenyAlertPersistence();
@@ -1932,6 +1936,26 @@ async function startServer() {
   });
 
   // Administrator starts a reset for someone else.
+  // The administrator's address comes from ADMIN_EMAIL only; the sign-in screen asks the server for it.
+  app.get('/api/auth/public-config', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, adminEmail: VERIFICATION_ADMIN_EMAIL });
+  });
+
+  app.post('/api/auth/users/:userId/sign-out', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = adminSignOutUser({ actor, targetUserId: req.params.userId ?? '' });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, userId: result.userId });
+  });
+
   app.post('/api/auth/users/:userId/password-reset', async (req: Request, res: Response) => {
     const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
     if (!actor) {
