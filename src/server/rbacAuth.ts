@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { registerCollection, registerValue } from './db.ts';
+import { getAppBaseUrl, renderEmailHtml, sendEmail } from './mailer.ts';
+import { checkPasswordLocally } from './passwordPolicy.ts';
 import { decryptField, encryptField } from './dataCrypto.ts';
 import type {
   AccountStatus,
@@ -31,7 +33,9 @@ import {
   hasPermission,
   isExemptOperationalRole,
   isValidAccountStatus,
+  isValidEmail,
   isValidRole,
+  normalizeEmail,
   normalizeUserId,
   validateRegistrationFields,
 } from '../engine/rbac.ts';
@@ -62,6 +66,12 @@ interface StoredAccount {
   mfaRecoveryHashes: StoredRecoveryHash[];
   passwordSalt: string;
   passwordHash: string;
+  /** Hash settings used for the password: 1 = original, 2 = stronger (AUTH-07). Upgraded at next sign-in. */
+  passwordKdf?: number;
+  /** The next sign-in must set a new password first (admin-chosen or weak password). */
+  mustChangePassword?: boolean;
+  /** Sessions issued before this time are refused (set when the password changes). */
+  passwordChangedAtMs?: number;
   /** Wrong passwords in a row; after MAX_FAILED_LOGINS the account is locked for a while. */
   failedLogins?: number;
   lockedUntilMs?: number;
@@ -107,6 +117,33 @@ interface QrAuthSession {
   expiresAtMs: number;
 }
 
+interface InvitationRecord {
+  /** SHA-256 of the one-time token (the token itself is never stored). */
+  id: string;
+  email: string;
+  role: UserRole;
+  storeId: string;
+  displayName: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAtMs: number;
+  /** Wrong tries to use this invitation; it is cancelled after MAX_INVITATION_ATTEMPTS. */
+  attempts: number;
+  usedAt: string | null;
+  usedBy: string | null;
+  revokedAt: string | null;
+}
+
+interface PasswordResetRecord {
+  /** SHA-256 of the one-time token. */
+  id: string;
+  userId: string;
+  purpose: 'forgot' | 'admin_reset' | 'change_required';
+  createdAt: string;
+  expiresAtMs: number;
+  usedAt: string | null;
+}
+
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
 const CHALLENGE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const QR_SESSION_TTL_MS = 3 * 60 * 1000; // 3 minutes
@@ -123,8 +160,16 @@ const MAX_MERCHANT_ONBOARDINGS = 200;
 const MAX_RBAC_AUDIT_EVENTS = 300;
 const MAX_CONSUMED_CHALLENGES = 2000;
 const SCRYPT_KEYLEN = 64;
-const MAX_FAILED_LOGINS = 5;
+const MAX_FAILED_LOGINS = 5; // wrong passwords before one account locks
 const LOGIN_LOCK_MS = 15 * 60_000;
+const MAX_FAILED_LOGINS_PER_IP = 20; // wrong passwords from one address before it is blocked
+const IP_FAILURE_WINDOW_MS = 15 * 60_000;
+const INVITATION_TTL_MS = 72 * 60 * 60_000; // 3 days
+const RESET_TTL_MS = 30 * 60_000;
+const CHANGE_REQUIRED_TTL_MS = 15 * 60_000;
+const MAX_INVITATION_ATTEMPTS = 5;
+const MAX_INVITATIONS = 500;
+const MAX_PASSWORD_RESETS = 500;
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_MAX_REQUESTS = 30;
 // The one platform administrator's Google email, set in .env (ADMIN_EMAIL).
@@ -133,6 +178,11 @@ if (!BOOTSTRAPPED_ADMIN_EMAIL) {
   console.warn('[auth] ADMIN_EMAIL is not set: nobody can sign in as the platform administrator.');
 }
 export const VERIFICATION_ADMIN_EMAIL = BOOTSTRAPPED_ADMIN_EMAIL;
+
+/** The single super admin signs in with Google only. No password, invitation or reset can ever exist for that address. */
+function isSuperAdminEmail(email: string | undefined): boolean {
+  return Boolean(BOOTSTRAPPED_ADMIN_EMAIL && email && email.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL);
+}
 const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v1/certs';
 
 const ALLOWED_MERCHANT_PLATFORMS = new Set<MerchantOnboardingRecord['platform']>([
@@ -168,10 +218,10 @@ const authRateBuckets = new Map<string, number[]>();
 const rbacAuditLog: RbacAuditRecord[] = [];
 let auditSeq = 0;
 
-// First-run claimed admin verification key hash (used ONLY when process.env.MERCHANT_ADMIN_VERIFICATION_KEY is unset)
-let claimedAdminKeySalt: string | null = null;
-let claimedAdminKeyHash: string | null = null;
-let claimedAdminKeyAt: string | null = null;
+const invitations = new Map<string, InvitationRecord>();
+const passwordResets = new Map<string, PasswordResetRecord>();
+const ipFailures = new Map<string, { count: number; firstAtMs: number; blockedUntilMs: number }>();
+const adminEmailSentAt = new Map<string, number>();
 
 // Cached Google public X.509 certificates for Google ID token verification
 let googleCertCache: GoogleCertCache | null = null;
@@ -322,13 +372,24 @@ function toPublicUser(account: StoredAccount, sessionMfaVerified = false): Authe
   };
 }
 
-function hashPassword(password: string, saltHex: string): string {
-  return crypto.scryptSync(password, saltHex, SCRYPT_KEYLEN).toString('hex');
+// Password hashing (scrypt). Version 1 = Node's default cost (N=16384); version 2 = N=32768 (AUTH-07).
+// Older accounts keep working and are upgraded to version 2 the next time they sign in.
+const PASSWORD_KDF_CURRENT = 2;
+
+function scryptFor(password: string, saltHex: string, version: number): Buffer {
+  if (version >= 2) {
+    return crypto.scryptSync(password, saltHex, SCRYPT_KEYLEN, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+  }
+  return crypto.scryptSync(password, saltHex, SCRYPT_KEYLEN);
 }
 
-function verifyPassword(password: string, saltHex: string, expectedHashHex: string): boolean {
+function hashPassword(password: string, saltHex: string, version = PASSWORD_KDF_CURRENT): string {
+  return scryptFor(password, saltHex, version).toString('hex');
+}
+
+function verifyPassword(password: string, saltHex: string, expectedHashHex: string, version = 1): boolean {
   try {
-    const derived = crypto.scryptSync(password, saltHex, SCRYPT_KEYLEN);
+    const derived = scryptFor(password, saltHex, version);
     const expected = Buffer.from(expectedHashHex, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
@@ -341,26 +402,6 @@ function timingSafeCompareStrings(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
-}
-
-function getConfiguredEnvAdminVerificationKey(): string {
-  return (process.env.MERCHANT_ADMIN_VERIFICATION_KEY ?? '').trim();
-}
-
-export function getAdminVerificationStatus(): {
-  configuredViaEnv: boolean;
-  claimedFallbackActive: boolean;
-  verificationKeyReady: boolean;
-  claimedAt: string | null;
-} {
-  const configuredViaEnv = getConfiguredEnvAdminVerificationKey().length >= PASSWORD_MIN_LEN;
-  const claimedFallbackActive = !configuredViaEnv && Boolean(claimedAdminKeyHash);
-  return {
-    configuredViaEnv,
-    claimedFallbackActive,
-    verificationKeyReady: configuredViaEnv || claimedFallbackActive,
-    claimedAt: claimedFallbackActive ? claimedAdminKeyAt : null,
-  };
 }
 
 export function isMfaVerifiedActor(actor: AuthenticatedUser | null | undefined): boolean {
@@ -378,86 +419,6 @@ export function isPlatformAdminActor(actor: AuthenticatedUser | null | undefined
       actor.isAdmin === true &&
       actor.mfaVerified === true
   );
-}
-
-export function claimAdminVerificationKey(params: {
-  actor: AuthenticatedUser;
-  verificationKey: string;
-}):
-  | { ok: true; status: ReturnType<typeof getAdminVerificationStatus> }
-  | { ok: false; status: number; error: string } {
-  if (!isMfaVerifiedActor(params.actor) || params.actor.mfaVerified !== true) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'MFA verification is required to configure the Merchant Admin verification key.',
-    };
-  }
-  if (!isPlatformAdminActor(params.actor)) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'Forbidden: Only the Platform Administrator can claim the onboarding verification key.',
-    };
-  }
-  if (getConfiguredEnvAdminVerificationKey().length >= PASSWORD_MIN_LEN) {
-    return {
-      ok: false,
-      status: 409,
-      error: 'MERCHANT_ADMIN_VERIFICATION_KEY is already configured via environment secrets.',
-    };
-  }
-  if (claimedAdminKeyHash) {
-    return {
-      ok: false,
-      status: 409,
-      error: 'Admin verification key has already been claimed for this server session.',
-    };
-  }
-  const cleanKey = (params.verificationKey ?? '').trim();
-  if (cleanKey.length < PASSWORD_MIN_LEN || cleanKey.length > PASSWORD_MAX_LEN) {
-    return {
-      ok: false,
-      status: 400,
-      error: `Verification key must be between ${PASSWORD_MIN_LEN} and ${PASSWORD_MAX_LEN} characters.`,
-    };
-  }
-
-  const salt = crypto.randomBytes(16).toString('hex');
-  claimedAdminKeySalt = salt;
-  claimedAdminKeyHash = hashPassword(cleanKey, salt);
-  claimedAdminKeyAt = new Date().toISOString();
-
-  recordRbacAudit({
-    actorUid: params.actor.uid,
-    actorUserId: params.actor.userId,
-    actorRole: params.actor.role,
-    action: 'account_verified',
-    targetId: 'merchant_admin_verification_key',
-    summary: `MFA-verified admin ${params.actor.userId} initialized the first-run Merchant Admin verification key`,
-  });
-
-  return { ok: true, status: getAdminVerificationStatus() };
-}
-
-export function verifyAdminOnboardingCode(code: unknown): boolean {
-  if (typeof code !== 'string') return false;
-  const trimmed = code.trim();
-  if (trimmed.length < PASSWORD_MIN_LEN || trimmed.length > PASSWORD_MAX_LEN) {
-    return false;
-  }
-
-  // Configured environment secret always takes precedence over any first-run claimed fallback hash
-  const envKey = getConfiguredEnvAdminVerificationKey();
-  if (envKey.length >= PASSWORD_MIN_LEN) {
-    return timingSafeCompareStrings(trimmed, envKey);
-  }
-
-  if (claimedAdminKeySalt && claimedAdminKeyHash) {
-    return verifyPassword(trimmed, claimedAdminKeySalt, claimedAdminKeyHash);
-  }
-
-  return false;
 }
 
 export function checkAuthRateLimit(bucketKey: string): {
@@ -520,10 +481,13 @@ export function issueVerificationChallenge(input: {
   }
 
   const normalizedUserId = normalizeUserId(input.userId ?? '');
+  // Sign-in also accepts an email address (AUTH-05); registration needs a real User ID.
+  const looksLikeEmail = action === 'login' && isValidEmail(normalizedUserId);
   if (
-    normalizedUserId.length < USER_ID_MIN_LEN ||
-    normalizedUserId.length > USER_ID_MAX_LEN ||
-    !USER_ID_REGEX.test(normalizedUserId)
+    !looksLikeEmail &&
+    (normalizedUserId.length < USER_ID_MIN_LEN ||
+      normalizedUserId.length > USER_ID_MAX_LEN ||
+      !USER_ID_REGEX.test(normalizedUserId))
   ) {
     return {
       ok: false,
@@ -734,15 +698,106 @@ export function recordRbacAudit(entry: Omit<RbacAuditRecord, 'eventId' | 'create
   return record;
 }
 
+
+// =========================================================================
+// Account helpers: lookup by email, admin alerts, new-account builder
+// =========================================================================
+
+function findAccountByEmail(emailRaw: string): StoredAccount | undefined {
+  const email = normalizeEmail(emailRaw);
+  if (!email) return undefined;
+  for (const account of accountsByUserId.values()) {
+    if (account.email && normalizeEmail(account.email) === email) return account;
+  }
+  return undefined;
+}
+
+/** Sign-in accepts a User ID or an email address (AUTH-05). */
+function findAccountByIdentifier(identifierRaw: string): StoredAccount | undefined {
+  const identifier = normalizeUserId(identifierRaw ?? '');
+  if (!identifier) return undefined;
+  if (identifier.includes('@')) return findAccountByEmail(identifier);
+  return accountsByUserId.get(identifier);
+}
+
+/**
+ * Emails the Platform Administrator about something that needs attention.
+ * At most one email per kind every 10 minutes, so an attack cannot flood the inbox.
+ * The same events are always visible in the app (see listAdminAlerts).
+ */
+function notifyAdmin(kind: string, subject: string, lines: string[]): void {
+  if (!BOOTSTRAPPED_ADMIN_EMAIL) return;
+  const now = Date.now();
+  const last = adminEmailSentAt.get(kind) ?? 0;
+  if (now - last < 10 * 60_000) return;
+  adminEmailSentAt.set(kind, now);
+  const base = getAppBaseUrl();
+  void sendEmail({
+    to: BOOTSTRAPPED_ADMIN_EMAIL,
+    subject: `[Tudu] ${subject}`,
+    text: [...lines, base ? `Open the app: ${base}` : ''].filter(Boolean).join('\n\n'),
+    html: renderEmailHtml(subject, lines, base ? { label: 'Open Tudu', url: base } : undefined),
+  });
+}
+
+function newStoredAccount(params: {
+  userId: string;
+  displayName: string;
+  role: UserRole;
+  scopes: DataAccessScope[];
+  storeId: string;
+  email: string;
+  password: string;
+  verified: boolean;
+  verifiedBy: string | null;
+  mustChangePassword?: boolean;
+}): StoredAccount {
+  const nowIso = new Date().toISOString();
+  const salt = crypto.randomBytes(16).toString('hex');
+  return {
+    uid: `usr_${crypto.randomBytes(10).toString('hex')}`,
+    userId: params.userId,
+    displayName: params.displayName,
+    role: params.role,
+    scopes: params.scopes,
+    storeId: params.storeId,
+    status: 'active',
+    authSource: 'server_password',
+    email: params.email,
+    verificationStatus: params.verified ? 'verified' : 'pending_verification',
+    verifiedAt: params.verified ? nowIso : null,
+    verifiedBy: params.verified ? params.verifiedBy : null,
+    mfaEnabled: false,
+    mfaSecret: null,
+    mfaPendingSecret: null,
+    mfaLastUsedStep: null,
+    mfaRecoveryHashes: [],
+    passwordSalt: salt,
+    passwordHash: hashPassword(params.password, salt),
+    passwordKdf: PASSWORD_KDF_CURRENT,
+    mustChangePassword: params.mustChangePassword === true ? true : undefined,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+function newToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
 export function registerAccount(input: {
   userId: string;
   displayName: string;
   role: unknown;
   storeId?: string;
   password: string;
+  email?: string;
   requestedScopes?: unknown;
   verificationChallenge?: unknown;
-  adminVerificationCode?: unknown;
   actor?: AuthenticatedUser | null;
 }):
   | {
@@ -815,12 +870,12 @@ export function registerAccount(input: {
     return { ok: false, status: 400, error: validated.error };
   }
 
-  // 3. Determine backend admin verification authority (strictly Platform Administrator if using actor)
+  // 3. Only a signed-in Platform Administrator can create a verified account here.
+  //    (There is no shared "admin code" any more: staff join through invitations, see createInvitation.)
   const actorIsVerifiedAdmin = isPlatformAdminActor(input.actor);
-  const codeIsVerified = verifyAdminOnboardingCode(input.adminVerificationCode);
-  const backendVerifiedOnCreate = actorIsVerifiedAdmin || codeIsVerified;
+  const backendVerifiedOnCreate = actorIsVerifiedAdmin;
 
-  // Reject unverified self-registration of elevated operational/admin roles
+  // Reject self-registration of elevated operational/admin roles
   if (isExemptOperationalRole(validated.role) && !backendVerifiedOnCreate) {
     recordRbacAudit({
       actorUid: input.actor?.uid ?? 'anonymous',
@@ -834,9 +889,17 @@ export function registerAccount(input: {
       ok: false,
       status: 403,
       error:
-        'MFA-verified administrator approval or a valid Admin Verification Code is required to create Store Manager, Fraud Analyst, or Support Agent accounts.',
+        'Store Manager, Fraud Analyst and Support Agent accounts are created by invitation from the Platform Administrator.',
       verificationRequired: true,
     };
+  }
+
+  const policyError = checkPasswordLocally(input.password, {
+    userId: validated.normalizedUserId,
+    email: validated.cleanEmail,
+  });
+  if (policyError) {
+    return { ok: false, status: 400, error: policyError };
   }
 
   if (accountsByUserId.has(validated.normalizedUserId)) {
@@ -846,44 +909,27 @@ export function registerAccount(input: {
       error: `User ID "${validated.normalizedUserId}" is already registered.`,
     };
   }
+  if (isSuperAdminEmail(validated.cleanEmail)) {
+    return { ok: false, status: 400, error: 'That email cannot be used to create an account.' };
+  }
+  if (findAccountByEmail(validated.cleanEmail)) {
+    return { ok: false, status: 409, error: 'An account with this email already exists.' };
+  }
 
-  const nowIso = new Date().toISOString();
-  const salt = crypto.randomBytes(16).toString('hex');
-  const passwordHash = hashPassword(input.password, salt);
-  const uid = `usr_${crypto.randomBytes(10).toString('hex')}`;
-
-  const verificationStatus: VerificationStatus = backendVerifiedOnCreate
-    ? 'verified'
-    : 'pending_verification';
-  const verifiedBy = actorIsVerifiedAdmin
-    ? input.actor!.userId
-    : codeIsVerified
-      ? 'merchant_admin_verification_key'
-      : null;
-
-  const account: StoredAccount = {
-    uid,
+  const verifiedBy = actorIsVerifiedAdmin ? input.actor!.userId : null;
+  const account = newStoredAccount({
     userId: validated.normalizedUserId,
     displayName: validated.cleanDisplayName,
     role: validated.role,
     scopes: validated.scopes,
     storeId: validated.cleanStoreId,
-    status: 'active',
-    authSource: 'server_password',
-    verificationStatus,
-    verifiedAt: backendVerifiedOnCreate ? nowIso : null,
+    email: validated.cleanEmail,
+    password: input.password,
+    verified: backendVerifiedOnCreate,
     verifiedBy,
-    mfaEnabled: false,
-    mfaSecret: null,
-    mfaPendingSecret: null,
-    mfaLastUsedStep: null,
-    mfaRecoveryHashes: [],
-    passwordSalt: salt,
-    passwordHash,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-
+    // A password chosen by the administrator must be replaced by the person at first sign-in.
+    mustChangePassword: actorIsVerifiedAdmin,
+  });
   accountsByUserId.set(account.userId, account);
 
   const scopeNote = isExemptOperationalRole(account.role)
@@ -904,6 +950,11 @@ export function registerAccount(input: {
 
   const mfaRequired = isMfaRequiredForAccount(account);
   if (!backendVerifiedOnCreate) {
+    // AUTH-06: tell the administrator that someone is waiting.
+    notifyAdmin('pending_account', `New account waiting for approval: ${account.userId}`, [
+      `${account.displayName} (${account.userId}, ${account.email}) created an account and is waiting for your approval.`,
+      'Open Access Control and choose Approve or Reject.',
+    ]);
     return {
       ok: true,
       user: toPublicUser(account, false),
@@ -926,13 +977,7 @@ export function registerAccount(input: {
   };
 }
 
-export function loginAccount(input: {
-  userId: string;
-  password: string;
-  verificationChallenge?: unknown;
-  adminVerificationCode?: unknown;
-  mfaCode?: unknown;
-}):
+type LoginResult =
   | {
       ok: true;
       user: AuthenticatedUser;
@@ -947,23 +992,75 @@ export function loginAccount(input: {
       error: string;
       verificationRequired?: boolean;
       verificationEmail?: string;
-    } {
-  const userId = normalizeUserId(input.userId ?? '');
+      /** pending_verification or rejected, shown only after the correct password was given. */
+      accountStatus?: VerificationStatus;
+      submittedAt?: string;
+      /** The person must choose a new password first; sign in with this one-time token. */
+      passwordChangeRequired?: boolean;
+      resetToken?: string;
+    };
+
+function ipBlockedMinutes(ip: string, nowMs: number): number {
+  const entry = ipFailures.get(ip);
+  if (!entry || entry.blockedUntilMs <= nowMs) return 0;
+  return Math.max(1, Math.ceil((entry.blockedUntilMs - nowMs) / 60_000));
+}
+
+function recordIpFailure(ip: string, nowMs: number): void {
+  if (!ip) return;
+  let entry = ipFailures.get(ip);
+  if (!entry || nowMs - entry.firstAtMs > IP_FAILURE_WINDOW_MS) {
+    entry = { count: 0, firstAtMs: nowMs, blockedUntilMs: 0 };
+  }
+  entry.count += 1;
+  if (entry.count >= MAX_FAILED_LOGINS_PER_IP && entry.blockedUntilMs <= nowMs) {
+    entry.blockedUntilMs = nowMs + LOGIN_LOCK_MS;
+    entry.count = 0;
+    entry.firstAtMs = nowMs;
+    recordRbacAudit({
+      actorUid: 'anonymous',
+      actorUserId: ip,
+      actorRole: 'merchant_user',
+      action: 'ip_blocked',
+      targetId: ip,
+      summary: `Sign-in blocked for address ${ip} for 15 minutes after ${MAX_FAILED_LOGINS_PER_IP} wrong passwords`,
+    });
+    notifyAdmin('ip_blocked', 'Repeated wrong passwords from one address', [
+      `The address ${ip} entered ${MAX_FAILED_LOGINS_PER_IP} wrong passwords and is blocked from signing in for 15 minutes.`,
+    ]);
+  }
+  ipFailures.set(ip, entry);
+  if (ipFailures.size > 2000) {
+    const first = ipFailures.keys().next().value;
+    if (first) ipFailures.delete(first);
+  }
+}
+
+export function loginAccount(input: {
+  /** User ID or email address. */
+  userId: string;
+  password: string;
+  verificationChallenge?: unknown;
+  mfaCode?: unknown;
+  clientIp?: string;
+}): LoginResult {
+  const identifier = normalizeUserId(input.userId ?? '');
   const password = typeof input.password === 'string' ? input.password : '';
+  const clientIp = (input.clientIp ?? '').trim();
 
   // 1. Mandatory backend single-use verification challenge check
   const challengeCheck = consumeVerificationChallenge({
     challengeToken: input.verificationChallenge,
     expectedAction: 'login',
-    expectedUserId: userId,
+    expectedUserId: identifier,
   });
   if (!challengeCheck.ok) {
     recordRbacAudit({
       actorUid: 'anonymous',
-      actorUserId: userId || 'unknown',
+      actorUserId: identifier || 'unknown',
       actorRole: 'merchant_user',
       action: 'verification_denied',
-      targetId: userId || 'login',
+      targetId: identifier || 'login',
       summary: `Sign-in blocked: ${challengeCheck.error}`,
     });
     return {
@@ -974,22 +1071,30 @@ export function loginAccount(input: {
     };
   }
 
-  if (
-    !userId ||
-    password.length < PASSWORD_MIN_LEN ||
-    password.length > PASSWORD_MAX_LEN
-  ) {
+  // AUTH-03: one address that keeps guessing is blocked for a while, whichever accounts it tries.
+  const nowMs = Date.now();
+  const blockedMin = clientIp ? ipBlockedMinutes(clientIp, nowMs) : 0;
+  if (blockedMin > 0) {
+    return {
+      ok: false,
+      status: 429,
+      error: `Too many failed sign-in attempts from this address. Try again in ${blockedMin} minute${blockedMin === 1 ? '' : 's'}.`,
+    };
+  }
+
+  if (!identifier || password.length < 1 || password.length > PASSWORD_MAX_LEN) {
+    recordIpFailure(clientIp, nowMs);
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
   }
 
-  const account = accountsByUserId.get(userId);
-  if (!account || account.authSource !== 'server_password') {
+  const account = findAccountByIdentifier(identifier);
+  if (!account || account.authSource !== 'server_password' || account.isAdmin || isSuperAdminEmail(account.email)) {
+    recordIpFailure(clientIp, nowMs);
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
   }
 
   // Lock-out: after repeated wrong passwords the account refuses sign-in for a while,
   // even with the right password, so passwords cannot be guessed one after another.
-  const nowMs = Date.now();
   if (account.lockedUntilMs && account.lockedUntilMs > nowMs) {
     const minutes = Math.max(1, Math.ceil((account.lockedUntilMs - nowMs) / 60_000));
     return {
@@ -999,7 +1104,8 @@ export function loginAccount(input: {
     };
   }
 
-  if (!verifyPassword(password, account.passwordSalt, account.passwordHash)) {
+  if (!verifyPassword(password, account.passwordSalt, account.passwordHash, account.passwordKdf ?? 1)) {
+    recordIpFailure(clientIp, nowMs);
     account.failedLogins = (account.failedLogins ?? 0) + 1;
     if (account.failedLogins >= MAX_FAILED_LOGINS) {
       account.failedLogins = 0;
@@ -1008,16 +1114,27 @@ export function loginAccount(input: {
         actorUid: account.uid,
         actorUserId: account.userId,
         actorRole: account.role,
-        action: 'verification_denied',
+        action: 'account_locked',
         targetId: account.userId,
         summary: `Account locked for 15 minutes after ${MAX_FAILED_LOGINS} wrong passwords (${account.userId})`,
       });
+      notifyAdmin(`account_locked:${account.userId}`, `Account locked: ${account.userId}`, [
+        `${account.userId} entered ${MAX_FAILED_LOGINS} wrong passwords and is locked for 15 minutes.`,
+        'If this was not the account owner, you can send them a password reset from Access Control.',
+      ]);
     }
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
   }
   if (account.failedLogins || account.lockedUntilMs) {
     account.failedLogins = 0;
     account.lockedUntilMs = undefined;
+  }
+
+  // Stronger hashing (AUTH-07): move old hashes to the current cost now that the password is known.
+  if ((account.passwordKdf ?? 1) < PASSWORD_KDF_CURRENT) {
+    account.passwordSalt = crypto.randomBytes(16).toString('hex');
+    account.passwordHash = hashPassword(password, account.passwordSalt);
+    account.passwordKdf = PASSWORD_KDF_CURRENT;
   }
 
   if (account.status !== 'active') {
@@ -1028,7 +1145,8 @@ export function loginAccount(input: {
     };
   }
 
-  // 2. Enforce backend verification status before issuing a session token
+  // 2. Enforce backend verification status before issuing a session token.
+  //    The status is only revealed here, after the correct password (AUTH-06).
   if (account.verificationStatus === 'rejected') {
     recordRbacAudit({
       actorUid: account.uid,
@@ -1041,43 +1159,49 @@ export function loginAccount(input: {
     return {
       ok: false,
       status: 403,
-      error: 'Account verification was rejected by an administrator.',
+      error: 'Your account was not approved by the administrator. Contact them if you think this is a mistake.',
       verificationRequired: true,
+      accountStatus: 'rejected',
+      submittedAt: account.createdAt,
+      verificationEmail: VERIFICATION_ADMIN_EMAIL,
     };
   }
 
   if (account.verificationStatus !== 'verified') {
-    if (verifyAdminOnboardingCode(input.adminVerificationCode)) {
-      const nowIso = new Date().toISOString();
-      account.verificationStatus = 'verified';
-      account.verifiedAt = nowIso;
-      account.verifiedBy = 'merchant_admin_verification_key';
-      account.updatedAt = nowIso;
-      recordRbacAudit({
-        actorUid: account.uid,
-        actorUserId: account.userId,
-        actorRole: account.role,
-        action: 'account_verified',
-        targetId: account.userId,
-        summary: `Verified pending account (${account.userId}) via Merchant Admin verification key during sign-in`,
-      });
-    } else {
-      recordRbacAudit({
-        actorUid: account.uid,
-        actorUserId: account.userId,
-        actorRole: account.role,
-        action: 'verification_denied',
-        targetId: account.userId,
-        summary: `Blocked sign-in for unverified account (${account.userId}) — pending backend admin verification`,
-      });
-      return {
-        ok: false,
-        status: 403,
-        error: 'Merchant and user login requires administrator verification.',
-        verificationRequired: true,
-        verificationEmail: VERIFICATION_ADMIN_EMAIL,
-      };
-    }
+    recordRbacAudit({
+      actorUid: account.uid,
+      actorUserId: account.userId,
+      actorRole: account.role,
+      action: 'verification_denied',
+      targetId: account.userId,
+      summary: `Blocked sign-in for unverified account (${account.userId}) — pending backend admin verification`,
+    });
+    return {
+      ok: false,
+      status: 403,
+      error: 'Your account is waiting for administrator approval.',
+      verificationRequired: true,
+      accountStatus: 'pending_verification',
+      submittedAt: account.createdAt,
+      verificationEmail: VERIFICATION_ADMIN_EMAIL,
+    };
+  }
+
+  // A password that breaks today's rules (for example an old 8-character one), or one the
+  // administrator chose, must be replaced before a session is issued (AUTH-07, AUTH-08).
+  if (
+    account.mustChangePassword ||
+    checkPasswordLocally(password, { userId: account.userId, email: account.email })
+  ) {
+    account.mustChangePassword = true;
+    const resetToken = issuePasswordResetToken(account.userId, 'change_required', CHANGE_REQUIRED_TTL_MS);
+    return {
+      ok: false,
+      status: 403,
+      error: 'Choose a new password to continue.',
+      passwordChangeRequired: true,
+      resetToken,
+    };
   }
 
   // 3. Evaluate MFA requirement & optional inline TOTP code
@@ -1728,6 +1852,9 @@ export function authenticateBearerToken(
   ) {
     return null;
   }
+  if (account.passwordChangedAtMs && payload.iat < account.passwordChangedAtMs) {
+    return null; // issued before the password was changed
+  }
   const mfaRequired = isMfaRequiredForAccount(account);
   if (mfaRequired && !payload.mfa && !options?.allowPendingMfa) {
     return null;
@@ -1955,6 +2082,477 @@ export function listVisibleRbacAudit(actor: AuthenticatedUser): RbacAuditRecord[
     return rbacAuditLog.slice(0, 100);
   }
   return rbacAuditLog.filter((evt) => evt.actorUserId === actor.userId).slice(0, 50);
+}
+
+
+// =========================================================================
+// Password reset (AUTH-04) and forced password change (AUTH-07, AUTH-08)
+// =========================================================================
+
+function issuePasswordResetToken(
+  userId: string,
+  purpose: PasswordResetRecord['purpose'],
+  ttlMs: number
+): string {
+  const now = Date.now();
+  // One live link per account: older unused links stop working.
+  for (const [id, r] of passwordResets) {
+    if (r.userId === userId && !r.usedAt && r.expiresAtMs > now) {
+      r.usedAt = new Date(now).toISOString();
+      passwordResets.set(id, r);
+    }
+  }
+  if (passwordResets.size >= MAX_PASSWORD_RESETS) {
+    const oldest = passwordResets.keys().next().value;
+    if (oldest) passwordResets.delete(oldest);
+  }
+  const token = newToken();
+  passwordResets.set(hashToken(token), {
+    id: hashToken(token),
+    userId,
+    purpose,
+    createdAt: new Date(now).toISOString(),
+    expiresAtMs: now + ttlMs,
+    usedAt: null,
+  });
+  return token;
+}
+
+function resetLink(token: string): string | null {
+  const base = getAppBaseUrl();
+  return base ? `${base}/?reset=${encodeURIComponent(token)}` : null;
+}
+
+async function emailResetLink(account: StoredAccount, token: string, byAdmin: boolean): Promise<boolean> {
+  const link = resetLink(token);
+  if (!account.email || !link) return false;
+  const lines = [
+    `Hello ${account.displayName},`,
+    byAdmin
+      ? 'The administrator started a password reset for your Tudu account. Use the link below to choose a new password.'
+      : 'We received a request to reset your Tudu password. Use the link below to choose a new one.',
+    'The link works once and expires in 30 minutes. If you did not ask for this, you can ignore this email; your password stays the same.',
+  ];
+  return sendEmail({
+    to: account.email,
+    subject: 'Reset your Tudu password',
+    text: `${lines.join('\n\n')}\n\n${link}`,
+    html: renderEmailHtml('Reset your password', lines, { label: 'Choose a new password', url: link }),
+  });
+}
+
+/**
+ * "Forgot password": always succeeds from the caller's point of view, so it cannot be used to
+ * find out which emails or User IDs exist. The email is sent only when the account exists.
+ */
+export async function requestPasswordReset(identifier: string): Promise<void> {
+  const account = findAccountByIdentifier(identifier);
+  if (!account || account.authSource !== 'server_password' || account.isAdmin || isSuperAdminEmail(account.email) || account.status !== 'active' || !account.email) {
+    return;
+  }
+  const token = issuePasswordResetToken(account.userId, 'forgot', RESET_TTL_MS);
+  recordRbacAudit({
+    actorUid: account.uid,
+    actorUserId: account.userId,
+    actorRole: account.role,
+    action: 'password_reset_requested',
+    targetId: account.userId,
+    summary: `Password reset link requested for ${account.userId}`,
+  });
+  await emailResetLink(account, token, false);
+}
+
+/** Platform Administrator starts a reset for someone else (they cannot see or choose the password). */
+export async function adminCreatePasswordReset(params: {
+  actor: AuthenticatedUser;
+  targetUserId: string;
+}): Promise<
+  | { ok: true; emailed: boolean; link: string | null; expiresInMinutes: number }
+  | { ok: false; status: number; error: string }
+> {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can reset passwords.' };
+  }
+  const target = accountsByUserId.get(normalizeUserId(params.targetUserId));
+  if (!target) return { ok: false, status: 404, error: 'Account not found.' };
+  if (target.authSource !== 'server_password' || target.isAdmin || isSuperAdminEmail(target.email)) {
+    return { ok: false, status: 400, error: 'This account signs in with Google and has no password.' };
+  }
+  const token = issuePasswordResetToken(target.userId, 'admin_reset', RESET_TTL_MS);
+  recordRbacAudit({
+    actorUid: params.actor.uid,
+    actorUserId: params.actor.userId,
+    actorRole: params.actor.role,
+    action: 'password_reset_requested',
+    targetId: target.userId,
+    summary: `Administrator ${params.actor.userId} started a password reset for ${target.userId}`,
+  });
+  const emailed = await emailResetLink(target, token, true);
+  // When no email could be sent, the administrator gets the link to pass on safely.
+  return { ok: true, emailed, link: emailed ? null : resetLink(token), expiresInMinutes: RESET_TTL_MS / 60_000 };
+}
+
+function findLiveResetToken(token: string): PasswordResetRecord | null {
+  const record = passwordResets.get(hashToken(token));
+  if (!record || record.usedAt || record.expiresAtMs <= Date.now()) return null;
+  return record;
+}
+
+/** Tells the sign-in page whether a reset link is still valid (and for which kind of reset). */
+export function checkPasswordResetToken(token: unknown):
+  | { ok: true; purpose: PasswordResetRecord['purpose']; userId: string }
+  | { ok: false } {
+  if (typeof token !== 'string' || token.length < 20 || token.length > 100) return { ok: false };
+  const record = findLiveResetToken(token);
+  return record ? { ok: true, purpose: record.purpose, userId: record.userId } : { ok: false };
+}
+
+export function completePasswordReset(params: {
+  token: unknown;
+  newPassword: string;
+}): { ok: true; userId: string } | { ok: false; status: number; error: string } {
+  if (typeof params.token !== 'string' || params.token.length < 20 || params.token.length > 100) {
+    return { ok: false, status: 400, error: 'This reset link is not valid or has expired.' };
+  }
+  const record = findLiveResetToken(params.token);
+  const account = record ? accountsByUserId.get(record.userId) : undefined;
+  if (!record || !account) {
+    return { ok: false, status: 400, error: 'This reset link is not valid or has expired.' };
+  }
+  const policyError = checkPasswordLocally(params.newPassword, { userId: account.userId, email: account.email });
+  if (policyError) return { ok: false, status: 400, error: policyError };
+  if (verifyPassword(params.newPassword, account.passwordSalt, account.passwordHash, account.passwordKdf ?? 1)) {
+    return { ok: false, status: 400, error: 'Choose a different password from the current one.' };
+  }
+
+  const nowMs = Date.now();
+  account.passwordSalt = crypto.randomBytes(16).toString('hex');
+  account.passwordHash = hashPassword(params.newPassword, account.passwordSalt);
+  account.passwordKdf = PASSWORD_KDF_CURRENT;
+  account.mustChangePassword = undefined;
+  account.failedLogins = 0;
+  account.lockedUntilMs = undefined;
+  account.passwordChangedAtMs = nowMs; // every older session stops working
+  account.updatedAt = new Date(nowMs).toISOString();
+  record.usedAt = new Date(nowMs).toISOString();
+  passwordResets.set(record.id, record);
+
+  recordRbacAudit({
+    actorUid: account.uid,
+    actorUserId: account.userId,
+    actorRole: account.role,
+    action: 'password_reset_completed',
+    targetId: account.userId,
+    summary: `Password changed for ${account.userId} (${record.purpose.replace('_', ' ')})`,
+  });
+  return { ok: true, userId: account.userId };
+}
+
+// =========================================================================
+// Invitations (AUTH-02, AUTH-08): the only way to create staff accounts
+// =========================================================================
+
+function invitationLink(token: string): string | null {
+  const base = getAppBaseUrl();
+  return base ? `${base}/?invite=${encodeURIComponent(token)}` : null;
+}
+
+function publicInvitation(i: InvitationRecord): {
+  id: string;
+  email: string;
+  role: UserRole;
+  storeId: string;
+  displayName: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  status: 'pending' | 'used' | 'revoked' | 'expired';
+} {
+  const status = i.usedAt ? 'used' : i.revokedAt ? 'revoked' : i.expiresAtMs <= Date.now() ? 'expired' : 'pending';
+  return {
+    id: i.id.slice(0, 16),
+    email: i.email,
+    role: i.role,
+    storeId: i.storeId,
+    displayName: i.displayName,
+    createdBy: i.createdBy,
+    createdAt: i.createdAt,
+    expiresAt: new Date(i.expiresAtMs).toISOString(),
+    status,
+  };
+}
+
+export async function createInvitation(params: {
+  actor: AuthenticatedUser;
+  email: unknown;
+  role: unknown;
+  storeId?: unknown;
+  displayName?: unknown;
+}): Promise<
+  | {
+      ok: true;
+      invitation: ReturnType<typeof publicInvitation>;
+      emailed: boolean;
+      link: string | null;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can invite people.' };
+  }
+  const email = normalizeEmail(typeof params.email === 'string' ? params.email : '');
+  if (!isValidEmail(email)) return { ok: false, status: 400, error: 'Enter a valid email address.' };
+  if (!isValidRole(params.role)) return { ok: false, status: 400, error: 'Choose a valid role.' };
+  const storeId = (typeof params.storeId === 'string' ? params.storeId : '').trim().toUpperCase().slice(0, 32);
+  if (!/^[A-Z0-9_-]*$/.test(storeId)) return { ok: false, status: 400, error: 'Store ID may only contain letters, numbers, _ and -.' };
+  const displayName = (typeof params.displayName === 'string' ? params.displayName : '').trim().slice(0, 60);
+
+  if (isSuperAdminEmail(email)) {
+    return { ok: false, status: 400, error: 'That address is the Platform Administrator, who signs in with Google. It cannot be invited.' };
+  }
+  if (findAccountByEmail(email)) {
+    return { ok: false, status: 409, error: 'An account with this email already exists.' };
+  }
+  const now = Date.now();
+  for (const existing of invitations.values()) {
+    if (existing.email === email && !existing.usedAt && !existing.revokedAt && existing.expiresAtMs > now) {
+      return { ok: false, status: 409, error: 'This email already has a pending invitation. Cancel it first to send a new one.' };
+    }
+  }
+  if (invitations.size >= MAX_INVITATIONS) {
+    return { ok: false, status: 429, error: 'Too many invitations stored. Cancel old ones first.' };
+  }
+
+  const token = newToken();
+  const record: InvitationRecord = {
+    id: hashToken(token),
+    email,
+    role: params.role,
+    storeId,
+    displayName,
+    createdBy: params.actor.userId,
+    createdAt: new Date(now).toISOString(),
+    expiresAtMs: now + INVITATION_TTL_MS,
+    attempts: 0,
+    usedAt: null,
+    usedBy: null,
+    revokedAt: null,
+  };
+  invitations.set(record.id, record);
+  recordRbacAudit({
+    actorUid: params.actor.uid,
+    actorUserId: params.actor.userId,
+    actorRole: params.actor.role,
+    action: 'invitation_created',
+    targetId: email,
+    summary: `Administrator ${params.actor.userId} invited ${email} as ${ROLE_DEFINITIONS[record.role].label}`,
+  });
+
+  const link = invitationLink(token);
+  let emailed = false;
+  if (link) {
+    const lines = [
+      displayName ? `Hello ${displayName},` : 'Hello,',
+      `You are invited to join Tudu as ${ROLE_DEFINITIONS[record.role].label}.`,
+      'Open the link below to choose your User ID and password. The link works once and expires in 3 days.',
+    ];
+    emailed = await sendEmail({
+      to: email,
+      subject: 'You are invited to Tudu',
+      text: `${lines.join('\n\n')}\n\n${link}`,
+      html: renderEmailHtml('You are invited to Tudu', lines, { label: 'Create your account', url: link }),
+    });
+  }
+  return { ok: true, invitation: publicInvitation(record), emailed, link: emailed ? null : link };
+}
+
+export function listInvitations(actor: AuthenticatedUser): ReturnType<typeof publicInvitation>[] {
+  if (!isPlatformAdminActor(actor)) return [];
+  return Array.from(invitations.values())
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 50)
+    .map(publicInvitation);
+}
+
+export function revokeInvitation(params: {
+  actor: AuthenticatedUser;
+  invitationId: string;
+}): { ok: true } | { ok: false; status: number; error: string } {
+  if (!isPlatformAdminActor(params.actor)) {
+    return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can cancel invitations.' };
+  }
+  const record = Array.from(invitations.values()).find((i) => i.id.startsWith(params.invitationId) && params.invitationId.length >= 16);
+  if (!record || record.usedAt) return { ok: false, status: 404, error: 'Invitation not found.' };
+  record.revokedAt = new Date().toISOString();
+  invitations.set(record.id, record);
+  recordRbacAudit({
+    actorUid: params.actor.uid,
+    actorUserId: params.actor.userId,
+    actorRole: params.actor.role,
+    action: 'invitation_revoked',
+    targetId: record.email,
+    summary: `Administrator ${params.actor.userId} cancelled the invitation for ${record.email}`,
+  });
+  return { ok: true };
+}
+
+function findLiveInvitation(token: unknown): InvitationRecord | null {
+  if (typeof token !== 'string' || token.length < 20 || token.length > 100) return null;
+  const record = invitations.get(hashToken(token));
+  if (!record || record.usedAt || record.revokedAt || record.expiresAtMs <= Date.now()) return null;
+  return record;
+}
+
+/** Lets the invitation page show who the invitation is for (email and role), if the link is still valid. */
+export function previewInvitation(token: unknown):
+  | { ok: true; email: string; role: UserRole; displayName: string }
+  | { ok: false } {
+  const record = findLiveInvitation(token);
+  return record ? { ok: true, email: record.email, role: record.role, displayName: record.displayName } : { ok: false };
+}
+
+export function acceptInvitation(params: {
+  token: unknown;
+  userId: string;
+  displayName: string;
+  password: string;
+  verificationChallenge?: unknown;
+  clientIp?: string;
+}):
+  | { ok: true; user: AuthenticatedUser; token: string; expiresAt: string; mfaRequired: boolean }
+  | { ok: false; status: number; error: string } {
+  const nowMs = Date.now();
+  const clientIp = (params.clientIp ?? '').trim();
+  const blockedMin = clientIp ? ipBlockedMinutes(clientIp, nowMs) : 0;
+  if (blockedMin > 0) {
+    return { ok: false, status: 429, error: `Too many failed attempts from this address. Try again in ${blockedMin} minutes.` };
+  }
+
+  const invite = findLiveInvitation(params.token);
+  if (!invite) {
+    // A wrong or reused code: count it against the address and alert on repeats.
+    recordIpFailure(clientIp, nowMs);
+    recordRbacAudit({
+      actorUid: 'anonymous',
+      actorUserId: clientIp || 'unknown',
+      actorRole: 'merchant_user',
+      action: 'invitation_failed',
+      targetId: 'invitation',
+      summary: `Invalid or expired invitation code used from ${clientIp || 'unknown address'}`,
+    });
+    return { ok: false, status: 400, error: 'This invitation is not valid or has expired. Ask the administrator for a new one.' };
+  }
+
+  const normalizedCandidateId = normalizeUserId(params.userId || '');
+  const challengeCheck = consumeVerificationChallenge({
+    challengeToken: params.verificationChallenge,
+    expectedAction: 'register',
+    expectedUserId: normalizedCandidateId,
+  });
+  if (!challengeCheck.ok) return { ok: false, status: 403, error: challengeCheck.error };
+
+  const failAttempt = (status: number, error: string) => {
+    invite.attempts += 1;
+    if (invite.attempts >= MAX_INVITATION_ATTEMPTS) {
+      invite.revokedAt = new Date().toISOString();
+      recordRbacAudit({
+        actorUid: 'anonymous',
+        actorUserId: clientIp || 'unknown',
+        actorRole: 'merchant_user',
+        action: 'invitation_failed',
+        targetId: invite.email,
+        summary: `Invitation for ${invite.email} cancelled after ${MAX_INVITATION_ATTEMPTS} failed attempts`,
+      });
+      notifyAdmin(`invite_failed:${invite.email}`, `Invitation cancelled: ${invite.email}`, [
+        `The invitation for ${invite.email} was cancelled after ${MAX_INVITATION_ATTEMPTS} failed attempts. Send a new invitation if this was the right person.`,
+      ]);
+    }
+    invitations.set(invite.id, invite);
+    return { ok: false as const, status, error };
+  };
+
+  const validated = validateRegistrationFields({
+    userId: params.userId,
+    displayName: params.displayName || invite.displayName,
+    role: invite.role,
+    storeId: invite.storeId,
+    password: params.password,
+    email: invite.email,
+    requestedScopes: undefined,
+  });
+  if (!validated.ok) return failAttempt(400, validated.error);
+  const policyError = checkPasswordLocally(params.password, {
+    userId: validated.normalizedUserId,
+    email: invite.email,
+  });
+  if (policyError) return failAttempt(400, policyError);
+  if (accountsByUserId.has(validated.normalizedUserId)) {
+    return failAttempt(409, `User ID "${validated.normalizedUserId}" is already taken. Choose another.`);
+  }
+  if (isSuperAdminEmail(invite.email) || findAccountByEmail(invite.email)) {
+    return failAttempt(409, 'An account with this email already exists.');
+  }
+  if (accountsByUserId.size >= MAX_ACCOUNTS) {
+    return { ok: false, status: 429, error: 'Maximum workspace account limit reached.' };
+  }
+
+  const account = newStoredAccount({
+    userId: validated.normalizedUserId,
+    displayName: validated.cleanDisplayName,
+    role: validated.role,
+    scopes: validated.scopes,
+    storeId: validated.cleanStoreId,
+    email: invite.email,
+    password: params.password,
+    verified: true,
+    verifiedBy: `invitation:${invite.createdBy}`,
+  });
+  accountsByUserId.set(account.userId, account);
+  invite.usedAt = new Date().toISOString();
+  invite.usedBy = account.userId;
+  invitations.set(invite.id, invite);
+
+  recordRbacAudit({
+    actorUid: account.uid,
+    actorUserId: account.userId,
+    actorRole: account.role,
+    action: 'invitation_accepted',
+    targetId: account.userId,
+    summary: `${account.userId} accepted the invitation sent by ${invite.createdBy} and joined as ${ROLE_DEFINITIONS[account.role].label}`,
+  });
+  recordRbacAudit({
+    actorUid: account.uid,
+    actorUserId: account.userId,
+    actorRole: account.role,
+    action: 'account_created',
+    targetId: account.userId,
+    summary: `Created ${ROLE_DEFINITIONS[account.role].label} (${account.userId}) from an invitation [backend-verified by ${invite.createdBy}]`,
+  });
+
+  const { token, expiresAt } = signSessionToken(account, false);
+  return { ok: true, user: toPublicUser(account, false), token, expiresAt, mfaRequired: isMfaRequiredForAccount(account) };
+}
+
+// =========================================================================
+// Administrator alerts (AUTH-03, AUTH-06): who is waiting and what looks wrong
+// =========================================================================
+
+export function listAdminAlerts(actor: AuthenticatedUser): {
+  pendingAccounts: Array<{ userId: string; displayName: string; email: string | null; createdAt: string }>;
+  securityEvents: RbacAuditRecord[];
+} {
+  if (!isPlatformAdminActor(actor)) return { pendingAccounts: [], securityEvents: [] };
+  const pendingAccounts = Array.from(accountsByUserId.values())
+    .filter((a) => a.verificationStatus === 'pending_verification')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 50)
+    .map((a) => ({ userId: a.userId, displayName: a.displayName, email: a.email ?? null, createdAt: a.createdAt }));
+  const watched = new Set(['account_locked', 'ip_blocked', 'invitation_failed', 'password_reset_requested']);
+  const since = Date.now() - 7 * 86_400_000;
+  const securityEvents = rbacAuditLog
+    .filter((e) => watched.has(e.action) && Date.parse(e.createdAt) >= since)
+    .slice(0, 20);
+  return { pendingAccounts, securityEvents };
 }
 
 export function authorizePermission(
@@ -2254,9 +2852,10 @@ export function resetRbacStoreForTests(): void {
   authRateBuckets.clear();
   rbacAuditLog.length = 0;
   auditSeq = 0;
-  claimedAdminKeySalt = null;
-  claimedAdminKeyHash = null;
-  claimedAdminKeyAt = null;
+  invitations.clear();
+  passwordResets.clear();
+  ipFailures.clear();
+  adminEmailSentAt.clear();
   googleCertCache = null;
 }
 
@@ -2331,17 +2930,31 @@ export function registerAuthPersistence(): void {
     },
   });
 
-  registerValue<{ salt: string; hash: string; at: string | null }>({
-    key: 'claimed_admin_key',
-    read: () =>
-      claimedAdminKeySalt && claimedAdminKeyHash
-        ? { salt: claimedAdminKeySalt, hash: claimedAdminKeyHash, at: claimedAdminKeyAt }
-        : null,
-    hydrate: (v) => {
-      claimedAdminKeySalt = v.salt;
-      claimedAdminKeyHash = v.hash;
-      claimedAdminKeyAt = v.at;
+  registerCollection<InvitationRecord>({
+    table: 'invitations',
+    id: (i) => i.id,
+    read: () => Array.from(invitations.values()),
+    hydrate: (rows) => {
+      invitations.clear();
+      for (const i of rows) invitations.set(i.id, i);
     },
+    orderBy: 'seq ASC',
+  });
+
+  registerCollection<PasswordResetRecord>({
+    table: 'password_resets',
+    id: (r) => r.id,
+    read: () => {
+      const now = Date.now();
+      for (const [id, r] of passwordResets) if (r.expiresAtMs < now - 86_400_000) passwordResets.delete(id);
+      return Array.from(passwordResets.values());
+    },
+    hydrate: (rows) => {
+      passwordResets.clear();
+      const now = Date.now();
+      for (const r of rows) if (r.expiresAtMs >= now - 86_400_000) passwordResets.set(r.id, r);
+    },
+    orderBy: 'seq ASC',
   });
 
   // Session signing secret: generated once and kept in the database unless

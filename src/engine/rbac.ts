@@ -155,7 +155,16 @@ export interface RbacAuditRecord {
     | 'mfa_verified'
     | 'mfa_denied'
     | 'sandbox_rule_blocked'
-    | 'sandbox_rules_updated';
+    | 'sandbox_rules_updated'
+    | 'account_locked'
+    | 'ip_blocked'
+    | 'invitation_created'
+    | 'invitation_accepted'
+    | 'invitation_failed'
+    | 'invitation_revoked'
+    | 'password_reset_requested'
+    | 'password_reset_completed'
+    | 'password_changed';
   targetId: string;
   summary: string;
   createdAt: string;
@@ -178,8 +187,21 @@ export const STORE_DOMAIN_MIN_LEN = 3;
 export const STORE_DOMAIN_MAX_LEN = 120;
 export const STORE_DOMAIN_REGEX = /^[a-zA-Z0-9.-]+$/;
 
-export const PASSWORD_MIN_LEN = 8;
+/** New passwords need at least 12 characters (AUTH-07). Older, shorter passwords still sign in until changed. */
+export const PASSWORD_MIN_LEN = 12;
 export const PASSWORD_MAX_LEN = 128;
+export const EMAIL_MAX_LEN = 160;
+export const EMAIL_REGEX = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+export const USER_ID_HELP = 'Letters, numbers, dots (.), underscores (_) and hyphens (-), 3 to 32 characters.';
+
+export function normalizeEmail(raw: string): string {
+  return (raw ?? '').trim().toLowerCase();
+}
+
+export function isValidEmail(raw: string): boolean {
+  const email = normalizeEmail(raw);
+  return email.length >= 5 && email.length <= EMAIL_MAX_LEN && EMAIL_REGEX.test(email);
+}
 
 export interface RoleDefinition {
   id: UserRole;
@@ -662,11 +684,13 @@ export function validateRegistrationFields(input: {
   role: unknown;
   storeId?: string;
   password: string;
+  email?: string;
   requestedScopes?: unknown;
 }):
   | {
       ok: true;
       normalizedUserId: string;
+      cleanEmail: string;
       cleanDisplayName: string;
       cleanStoreId: string;
       role: UserRole;
@@ -730,8 +754,14 @@ export function validateRegistrationFields(input: {
     };
   }
 
+  const cleanEmail = normalizeEmail(input.email ?? '');
+  if (!isValidEmail(cleanEmail)) {
+    return { ok: false, error: 'Enter a valid email address.' };
+  }
+
   return {
     ok: true,
+    cleanEmail,
     normalizedUserId,
     cleanDisplayName,
     cleanStoreId,
