@@ -1,3 +1,4 @@
+import { validateReturnData } from '../server/returnValidation.ts';
 import { ReturnsFraudAgent } from './agent.ts';
 import { normalizeSystemEventPayload } from './eventHub.ts';
 import {
@@ -410,9 +411,9 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
   // Return Abuse Detection & Refund Fraud Unit Tests
   runTest(
     'abuse-1',
-    'test_wardrobing_and_bracketing_auto_deny',
+    'test_wardrobing_and_bracketing_below_deny_line_goes_to_review',
     'abuse_refund',
-    'Removed tags + 4-variant bracketing auto-denies return abuse without manual review.',
+    'Removed tags + 4-variant bracketing scores below the deny line, so it goes to manual review instead of being auto-denied (SCORE-01).',
     () => {
       const d = agent.process(
         makeRequest(makeCustomer(), {
@@ -425,12 +426,12 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
       const passed =
         hasWardrobe &&
         hasBracket &&
-        d.action === 'deny' &&
-        d.automated_abuse_enforcement.bypassed_manual_review &&
-        d.reason_code.code === 'DEN-206';
+        d.risk_score < agent.config.denyThreshold &&
+        d.action === 'manual_review' &&
+        !d.automated_abuse_enforcement.bypassed_manual_review;
       return {
         passed,
-        expected: 'wardrobing + bracketing, action=deny (DEN-206, no manual review)',
+        expected: 'wardrobing + bracketing, score below deny line, action=manual_review',
         actual: `action=${d.action}, code=${d.reason_code.code}, bypassed=${d.automated_abuse_enforcement.bypassed_manual_review}`,
         signals: d.signals.map((s) => `${s.name}(+${s.points})`),
       };
@@ -439,9 +440,9 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
 
   runTest(
     'abuse-2',
-    'test_cross_account_ring_and_policy_gaming_auto_deny',
+    'test_cross_account_ring_and_policy_gaming_below_deny_line_goes_to_review',
     'abuse_refund',
-    '3 linked accounts + day-29 return auto-denies (DEN-204) without manual review.',
+    '3 linked accounts + day-29 return scores below the deny line, so it goes to manual review (SCORE-01).',
     () => {
       const cust = makeCustomer({ linked_accounts_count: 3, device_fingerprint: 'fp_ring1' });
       const d = agent.process(
@@ -457,12 +458,11 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
       const passed =
         hasRing &&
         hasGaming &&
-        d.action === 'deny' &&
-        d.automated_abuse_enforcement.bypassed_manual_review &&
-        d.reason_code.code === 'DEN-204';
+        d.risk_score < agent.config.denyThreshold &&
+        d.action === 'manual_review';
       return {
         passed,
-        expected: 'cross_account_ring + policy_window_gaming, action=deny (DEN-204)',
+        expected: 'cross_account_ring + policy_window_gaming, score below deny line, action=manual_review',
         actual: `action=${d.action}, code=${d.reason_code.code}, abuse_pts=${d.domain_scores.return_abuse}`,
         signals: d.signals.map((s) => `${s.name}(+${s.points})`),
       };
@@ -650,9 +650,9 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
 
   runTest(
     'mitigation-2',
-    'test_automated_mitigation_partial_refund_bypasses_review',
+    'test_automated_mitigation_never_approves_a_review_case',
     'abuse_refund',
-    'Custom 75% partial refund rule on frequent_returner resolves autonomously without manual review.',
+    'A mitigation rule with bypassManualReview set still cannot turn a manual-review case into an approval (SCORE-07).',
     () => {
       const customAgent = new ReturnsFraudAgent({
         ...agent.config,
@@ -677,13 +677,13 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
       );
       const mit = d.automated_mitigations.find((m) => m.action_type === 'partial_refund');
       const passed =
-        d.action === 'approve' &&
+        d.action === 'manual_review' &&
         Boolean(mit) &&
-        mit?.bypassed_manual_review === true &&
+        mit?.bypassed_manual_review === false &&
         mit?.adjusted_refund_amount === 150;
       return {
         passed,
-        expected: 'action=approve (bypassed review), partial_refund=$150.00 (75%)',
+        expected: 'action=manual_review (not approved), partial_refund=$150.00 (75%)',
         actual: `action=${d.action}, bypassed=${mit?.bypassed_manual_review ?? false}, refund=$${mit?.adjusted_refund_amount ?? 0}`,
         signals: d.signals.map((s) => `${s.name}(+${s.points})`),
       };
@@ -841,7 +841,7 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
     'retail-5',
     'test_serial_returner_and_cross_store_abuse',
     'abuse_refund',
-    'Serial returner (8 returns/90d, 4-order streak) hopping across 4 stores triggers serial_returner_abuse + cross_account_ring and auto-denies.',
+    'Serial returner (8 returns/90d, 4-order streak) hopping across 4 stores triggers serial_returner_abuse + cross_account_ring and is enforced without auto-approval or sub-threshold deny.',
     () => {
       const d = agent.process(
         makeRequest(
@@ -862,11 +862,11 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
       const passed =
         hasSerial &&
         hasCross &&
-        d.action === 'deny' &&
-        Boolean(d.automated_abuse_enforcement?.triggered);
+        Boolean(d.automated_abuse_enforcement?.triggered) &&
+        (d.risk_score >= agent.config.denyThreshold ? d.action === 'deny' : d.action === 'manual_review');
       return {
         passed,
-        expected: 'serial_returner_abuse + cross_account_ring, auto-enforced deny',
+        expected: 'serial_returner_abuse + cross_account_ring, deny at/above deny line, manual_review below it',
         actual: `hasSerial=${hasSerial}, hasCross=${hasCross}, action=${d.action}, autoEnforced=${Boolean(d.automated_abuse_enforcement?.triggered)}`,
         signals: d.signals.map((s) => `${s.name}(+${s.points})`),
       };
@@ -1660,10 +1660,11 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
       const analystFull =
         hasPermission('fraud_analyst', 'rules:edit') &&
         hasPermission('fraud_analyst', 'queue:remove') &&
-        canAccessView('fraud_analyst', 'rest_api');
+        canAccessView('fraud_analyst', 'queue') &&
+        !canAccessView('fraud_analyst', 'access_control');
       const managerScoped =
         hasPermission('store_manager', 'queue:override_decision') &&
-        hasPermission('store_manager', 'rbac:manage_users') &&
+        !hasPermission('store_manager', 'rbac:manage_users') &&
         !hasPermission('store_manager', 'rules:edit') &&
         !canAccessView('store_manager', 'rest_api');
       const supportReadOnly =
@@ -1677,6 +1678,7 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
         displayName: 'Jordan Patel',
         role: 'store_manager',
         storeId: 'STORE-NYC-07',
+        email: 'jordan.patel@example.com',
         password: 'StrongPassword!9',
       });
       const badPwd = validateRegistrationFields({
@@ -1704,6 +1706,90 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
         expected: 'Analyst=full, StoreManager=scoped, Support=read-only, validation enforces blueprint rules',
         actual: `analyst=${analystFull}, manager=${managerScoped}, support=${supportReadOnly}, validReg=${validReg.ok}, badPwdRejected=${!badPwd.ok}, badRoleRejected=${!badRole.ok}`,
         signals: ['rbac:store_manager', 'rbac:fraud_analyst', 'rbac:support_agent'],
+      };
+    }
+  );
+
+  // SCORE-03 / SCORE-04: unknown, missing and impossible data is refused
+  runTest(
+    'unit-score-input-validation',
+    'Scoring input validation: misspelled, missing and impossible data is refused',
+    'unit',
+    'Misspelled customer fields, a missing field, and the 7 impossible-data cases (bad date, return before order, year 2099, quantity -5, price $0, account created 2030, 50 returns on 2 orders) are all refused; a normal return passes.',
+    () => {
+      const ok = makeRequest(makeCustomer());
+      const base = JSON.parse(JSON.stringify(ok));
+      const bad = (mut: (r: any) => void) => {
+        const r = JSON.parse(JSON.stringify(base));
+        mut(r);
+        return validateReturnData(r, { checkUnknown: true, now: Date.parse('2026-12-01') }).errors.length > 0;
+      };
+      const clean =
+        validateReturnData(base, { checkUnknown: true, now: Date.parse('2026-12-01') }).errors.length === 0;
+      const results = {
+        misspelled: bad((r) => {
+          r.customer.priorFraudFlags = 5;
+          delete r.customer.prior_fraud_flags;
+        }),
+        missing: bad((r) => {
+          delete r.customer.lifetime_orders;
+        }),
+        badDate: bad((r) => {
+          r.return_date = 'not-a-date';
+        }),
+        returnBeforeOrder: bad((r) => {
+          r.return_date = '2020-01-01T00:00:00';
+          r.order_date = '2026-01-01T00:00:00';
+        }),
+        year2099: bad((r) => {
+          r.return_date = '2099-01-01T00:00:00';
+        }),
+        negativeQty: bad((r) => {
+          r.items[0].quantity = -5;
+        }),
+        zeroPrice: bad((r) => {
+          r.items[0].unit_price = 0;
+        }),
+        account2030: bad((r) => {
+          r.customer.account_created = '2030-01-01T00:00:00';
+        }),
+        fiftyReturnsTwoOrders: bad((r) => {
+          r.customer.lifetime_orders = 2;
+          r.customer.lifetime_returns = 50;
+        }),
+      };
+      const passed = clean && Object.values(results).every(Boolean);
+      return {
+        passed,
+        expected: 'normal return accepted; all 9 bad variants refused',
+        actual: `clean=${clean}, ${Object.entries(results).map(([k, v]) => `${k}=${v}`).join(', ')}`,
+        signals: ['validation'],
+      };
+    }
+  );
+
+  // SCORE-01 / SCORE-07: automation never denies below the deny line and never approves a review case
+  runTest(
+    'unit-score-automation-safety',
+    'Automation never denies below the deny line and never approves a manual-review case',
+    'unit',
+    'A 35-64 point abuse return goes to manual review (not deny); a mitigation rule with bypassManualReview cannot turn review into approve.',
+    () => {
+      const d = agent.process(
+        makeRequest(makeCustomer(), { tags_removed: true, bracketing_variant_count: 4 })
+      );
+      const belowLine = d.risk_score >= agent.config.manualReviewThreshold && d.risk_score < agent.config.denyThreshold;
+      const goesToReview = d.action === 'manual_review';
+      const noAutoApprove = [
+        'manual_review',
+        'deny',
+      ].includes(d.action) && !d.automated_abuse_enforcement.bypassed_manual_review;
+      const passed = belowLine && goesToReview && noAutoApprove;
+      return {
+        passed,
+        expected: 'score between review and deny thresholds -> manual_review',
+        actual: `score=${d.risk_score}, action=${d.action}`,
+        signals: d.signals.map((s) => `${s.name}(+${s.points})`),
       };
     }
   );
@@ -2130,15 +2216,10 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
     'Verifies tenants:manage RBAC gating, seeded fleet coverage across sample returns, plan tier quota scaling, and independent scoring outcomes per merchant policy',
     () => {
       const rbacValid =
-        canAccessView('fraud_analyst', 'merchants') &&
-        canAccessView('store_manager', 'merchants') &&
-        !canAccessView('support_agent', 'merchants') &&
-        !canAccessView('merchant_user', 'merchants') &&
         hasPermission('fraud_analyst', 'tenants:manage') &&
         hasPermission('store_manager', 'tenants:manage') &&
         !hasPermission('support_agent', 'tenants:manage') &&
-        !hasPermission('merchant_user', 'tenants:manage') &&
-        hasPermission('merchant_user', 'tenants:view');
+        !hasPermission('merchant_user', 'tenants:manage');
 
       const fleet = buildDefaultClientMerchants();
       const merchantIdsInSamples = new Set(

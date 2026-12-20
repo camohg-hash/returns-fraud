@@ -632,7 +632,7 @@ function buildDeniedSummaryForAgent(
     lead =
       'This return was manually denied by an operations reviewer and automated refund disbursement has been blocked.';
   } else if (decision.automated_abuse_enforcement?.triggered) {
-    lead = `This return was automatically denied without manual review because return-abuse patterns triggered our policy rules (risk score ${decision.risk_score.toFixed(1)}/100).`;
+    lead = `This return was automatically denied because return-abuse patterns triggered our policy rules (risk score ${decision.risk_score.toFixed(1)}/100).`;
   } else if (hasAutoDenyMitigation) {
     lead = `This return was automatically denied by an active fraud prevention rule and the refund payout is blocked (risk score ${decision.risk_score.toFixed(1)}/100).`;
   } else {

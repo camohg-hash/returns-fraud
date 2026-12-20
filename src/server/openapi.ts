@@ -446,9 +446,9 @@ export function buildOpenApiSpec(baseUrl: string) {
             {
               name: 'Idempotency-Key',
               in: 'header',
-              required: false,
-              schema: { type: 'string', maxLength: 128 },
-              description: 'Optional unique key so retried RMS requests return the cached decision.',
+              required: true,
+              schema: { type: 'string', minLength: 1, maxLength: 128 },
+              description: 'Required unique key (one per return). Retries with the same key return the original decision. A request_id that was already scored is refused with 409.',
             },
             {
               name: 'X-RMS-Source',

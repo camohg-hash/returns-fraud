@@ -1320,7 +1320,7 @@ export function AbuseRefundView({
                 Return Abuse Detectors (Wardrobing · Bracketing · Window Gaming · Serial Returners · Cross-Account &amp; Cross-Store)
               </h2>
               <p className="mt-0.5 text-xs text-neutral-400">
-                Identifies serial policy exploiters automatically and enforces instant deny rules without manual review.
+                Identifies serial policy exploiters automatically and enforces instant deny rules. A return below the deny line goes to manual review instead of being auto-denied.
               </p>
             </div>
             <div className="overflow-x-auto">

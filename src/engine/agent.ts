@@ -1697,33 +1697,41 @@ export class ReturnsFraudAgent {
         riskScore >= autoCfg.autoDenyMinCompositeScore;
 
       if (meetsAbuseDenyThreshold) {
-        action = 'deny';
-        automatedAbuseDeny = true;
-        const bypassed = baseAction !== 'deny';
+        // SCORE-01: automation never denies below the deny line. A return under the deny
+        // threshold goes to a person (manual review); at or above it, it is denied.
+        const reachesDenyLine = riskScore >= this.config.denyThreshold;
+        if (reachesDenyLine) {
+          action = 'deny';
+          automatedAbuseDeny = true;
+        } else if (action === 'approve') {
+          action = 'manual_review';
+        }
         automatedAbuseEnforcement = {
           enabled: true,
           triggered: true,
-          bypassed_manual_review: bypassed,
+          bypassed_manual_review: false,
           original_action: baseAction,
-          enforced_action: 'deny',
+          enforced_action: action,
           matched_signals: triggeredAbuseSignals,
-          summary: bypassed
-            ? `Auto-denied return abuse (${triggeredAbuseSignals.join(', ')}) without manual review.`
-            : `Confirmed automated return abuse denial (${triggeredAbuseSignals.join(', ')}).`,
+          summary: reachesDenyLine
+            ? `Confirmed automated return abuse denial (${triggeredAbuseSignals.join(', ')}); score ${riskScore} is at or above the deny line (${this.config.denyThreshold}).`
+            : `Return abuse detected (${triggeredAbuseSignals.join(', ')}) but score ${riskScore} is below the deny line (${this.config.denyThreshold}); sent to manual review instead of auto-deny.`,
         };
         intakeNotes.push(
-          `Automated return abuse enforcement: auto-denied without manual review (${triggeredAbuseSignals.join(', ')}).`
+          reachesDenyLine
+            ? `Automated return abuse enforcement: denied (${triggeredAbuseSignals.join(', ')}).`
+            : `Automated return abuse enforcement: score below deny line, routed to manual review (${triggeredAbuseSignals.join(', ')}).`
         );
       } else if (baseAction === 'manual_review') {
-        action = 'approve';
+        // SCORE-07: automation never approves a case that policy sent to manual review.
         automatedAbuseEnforcement = {
           enabled: true,
           triggered: true,
-          bypassed_manual_review: true,
+          bypassed_manual_review: false,
           original_action: baseAction,
-          enforced_action: 'approve',
+          enforced_action: 'manual_review',
           matched_signals: triggeredAbuseSignals,
-          summary: `Low-severity return abuse (${domainScores.return_abuse} pts) auto-resolved to approve with warehouse QC hold (no manual review).`,
+          summary: `Low-severity return abuse (${domainScores.return_abuse} pts) kept in manual review; automation does not approve review cases.`,
         };
       }
     }
@@ -1763,8 +1771,7 @@ export class ReturnsFraudAgent {
       if (!matched) continue;
 
       const meta = MITIGATION_ACTION_METADATA[rule.actionType];
-      const prevAction = action;
-      let bypassedManualReview = false;
+      const bypassedManualReview = false;
       let executionDetail = meta.description;
       let restockingDelayDays: number | undefined;
       let partialRefundPct: number | undefined;
@@ -1794,16 +1801,18 @@ export class ReturnsFraudAgent {
         executionDetail = 'Revoked instant scan refund; payout deferred until warehouse receipt.';
         forceQcHoldGate = true;
       } else if (rule.actionType === 'block_and_auto_deny') {
-        action = 'deny';
         forceBlockGate = true;
-        bypassedManualReview = prevAction === 'manual_review';
-        executionDetail = 'Auto-denied return and blocked refund payout without human review.';
+        if (riskScore >= this.config.denyThreshold) {
+          action = 'deny';
+          executionDetail = 'Auto-denied return and blocked refund payout.';
+        } else {
+          // SCORE-01: below the deny line this goes to a person; payout stays blocked meanwhile.
+          if (action === 'approve') action = 'manual_review';
+          executionDetail = `Refund payout blocked; score ${riskScore} is below the deny line (${this.config.denyThreshold}), so the return goes to manual review instead of auto-deny.`;
+        }
       }
 
-      if (rule.actionType !== 'block_and_auto_deny' && rule.bypassManualReview && action === 'manual_review') {
-        action = 'approve';
-        bypassedManualReview = true;
-      }
+      // SCORE-07: bypassManualReview no longer turns a manual-review case into an approval.
 
       automatedMitigations.push({
         rule_id: rule.id,
