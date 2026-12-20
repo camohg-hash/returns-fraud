@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyText } from '../copyText';
 import { subscribeConsoleEvents } from '../workspaceApi';
 import {
   ArrowRight,
@@ -457,11 +458,10 @@ export function EventHubView({
   };
 
   const handleCopy = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, { silent: true })) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 1600);
-    } catch {
+    } else {
       setCopiedKey(null);
     }
   };

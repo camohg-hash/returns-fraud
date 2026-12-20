@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { resolveRequestMerchantId } from '../engine/tenants';
+import { copyText } from '../copyText';
 import { listWorkspace, putWorkspaceBulk } from '../workspaceApi';
 import { recordSearchInteraction } from '../hooks/useInteractionAnalytics';
 import {
@@ -71,6 +73,8 @@ interface ServerDecisionLedgerRecord {
 
 interface AuditLogsViewProps {
   workspaceLogs: AuditLogEntry[];
+  /** Merchant Scope: 'all', 'unassigned', or one shop ID. The log shows only that shop's decisions. */
+  merchantScope?: string;
   config: RuleConfig;
   canExportCsv?: boolean;
   canClearLogs?: boolean;
@@ -100,7 +104,8 @@ function formatUtcTimestamp(iso: string): { date: string; time: string; full: st
 }
 
 export function AuditLogsView({
-  workspaceLogs,
+  workspaceLogs: allWorkspaceLogs,
+  merchantScope = 'all',
   config,
   canExportCsv = false,
   canClearLogs = false,
@@ -109,6 +114,15 @@ export function AuditLogsView({
   onOpenEvaluator,
   onClearWorkspaceLogs,
 }: AuditLogsViewProps) {
+  const entryInScope = useCallback(
+    (entry: AuditLogEntry) =>
+      merchantScope === 'all' || resolveRequestMerchantId(entry.request) === merchantScope,
+    [merchantScope]
+  );
+  const workspaceLogs = useMemo(
+    () => allWorkspaceLogs.filter(entryInScope),
+    [allWorkspaceLogs, entryInScope]
+  );
   const [serverLogs, setServerLogs] = useState<AuditLogEntry[]>([]);
   // Older decisions are loaded page by page; null = everything is loaded.
   const [serverNextOffset, setServerNextOffset] = useState<number | null>(null);
@@ -210,7 +224,9 @@ export function AuditLogsView({
         },
         body: JSON.stringify({
           method: 'GET',
-          path: `/api/v1/decisions?limit=200&offset=${offset}`,
+          path: `/api/v1/decisions?limit=200&offset=${offset}${
+            merchantScope !== 'all' ? `&merchant_id=${encodeURIComponent(merchantScope)}` : ''
+          }`,
           sourceHeader: 'audit-logs-view',
         }),
       });
@@ -252,7 +268,7 @@ export function AuditLogsView({
     } finally {
       setLoadingServer(false);
     }
-  }, []);
+  }, [merchantScope]);
 
   useEffect(() => {
     void fetchServerDecisions();
@@ -263,7 +279,12 @@ export function AuditLogsView({
     for (const item of serverLogs) {
       byId.set(item.decision_id, item);
     }
+    // QUEUE-05: the server's saved record is the truth. A browser entry is added only for a return the server
+    // has no scoring entry for, and each return appears once.
+    const serverRequestIds = new Set(serverLogs.map((e) => e.request_id));
     for (const item of workspaceLogs) {
+      const isOverride = item.source.startsWith('manual_override_');
+      if (!isOverride && serverRequestIds.has(item.request_id)) continue;
       if (!byId.has(item.decision_id)) {
         byId.set(item.decision_id, item);
       }
@@ -614,13 +635,10 @@ export function AuditLogsView({
       type === 'request'
         ? JSON.stringify(selectedEntry.request, null, 2)
         : JSON.stringify(selectedEntry, null, 2);
-    try {
-      await navigator.clipboard.writeText(text);
-      toast.success('Copied to clipboard');
+    if (await copyText(text)) {
       setCopiedType(type);
       window.setTimeout(() => setCopiedType(null), 1600);
-    } catch {
-      toast.error('Could not copy. Allow clipboard access and try again.');
+    } else {
       setCopiedType(null);
     }
   };

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { copyText } from '../copyText';
 import {
   Activity,
   Check,
@@ -175,7 +176,12 @@ export function MerchantsScaleView({
     >();
     const scoreSums = new Map<string, number>();
 
+    // SHOP-10: each return counts once, by its ID.
+    const seenIds = new Set<string>();
     for (const row of allRows) {
+      const dedupeKey = `${resolveRequestMerchantId(row.request)}|${row.request.request_id}`;
+      if (seenIds.has(dedupeKey)) continue;
+      seenIds.add(dedupeKey);
       const mid = resolveRequestMerchantId(row.request);
       const curr = map.get(mid) ?? {
         count: 0,
@@ -208,25 +214,7 @@ export function MerchantsScaleView({
 
   // SHOP-02: say "Copied" only when the copy worked; try an older method if the first fails.
   const handleCopy = async (id: string, text: string) => {
-    let ok = false;
-    try {
-      await navigator.clipboard.writeText(text);
-      ok = true;
-    } catch {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        ok = document.execCommand('copy');
-        document.body.removeChild(ta);
-      } catch {
-        ok = false;
-      }
-    }
+    const ok = await copyText(text, { silent: true });
     if (ok) {
       setCopyFailedId(null);
       setCopiedId(id);
@@ -917,7 +905,7 @@ export function MerchantsScaleView({
             {formatUsd(combinedFleetExposure)}
           </div>
           <div className="text-[11px] text-neutral-400 tabular-nums">
-            {allRows.length} workspace + {fleet.totalEvaluatedReturns} API scored
+            {new Set(allRows.map((r) => r.request.request_id)).size} in the queue · {fleet.totalEvaluatedReturns} scored by the API (the same return is not counted twice)
           </div>
         </div>
       </section>
@@ -1138,7 +1126,8 @@ export function MerchantsScaleView({
                 const isSelected = selectedTenant?.merchantId === tenant.merchantId;
                 const isScoped = activeMerchantId === tenant.merchantId;
                 const ws = workspaceStatsByMerchant.get(tenant.merchantId);
-                const totalScored = (ws?.count ?? 0) + tenant.metrics.evaluatedReturns;
+                // The queue and the server's count describe the same returns, so never add them together.
+                const totalScored = Math.max(ws?.count ?? 0, tenant.metrics.evaluatedReturns);
                 const exposure = Math.max(
                   ws?.flaggedExposureUsd ?? 0,
                   tenant.metrics.flaggedExposureUsd

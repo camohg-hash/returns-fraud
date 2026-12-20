@@ -317,25 +317,15 @@ export function buildDefaultClientMerchants(): MerchantTenant[] {
   });
 }
 
-export function resolveRequestMerchantId(
-  request: { merchant_id?: string; request_id: string; region?: string; purchase_store_id?: string; items?: Array<{ category?: string }> }
-): string {
+/** SHOP-11: returns that carry no shop ID are shown under this label, never guessed into a shop. */
+export const UNASSIGNED_MERCHANT_ID = 'unassigned';
+
+export function resolveRequestMerchantId(request: { merchant_id?: string }): string {
   if (
     typeof request.merchant_id === 'string' &&
     MERCHANT_ID_REGEX.test(request.merchant_id.trim().toLowerCase())
   ) {
     return request.merchant_id.trim().toLowerCase();
   }
-  const store = (request.purchase_store_id ?? '').toUpperCase();
-  if (store.includes('DAL') || store.includes('HOU') || store.includes('POS')) {
-    return 'mch_summit_retail';
-  }
-  const primaryCat = request.items?.[0]?.category?.toLowerCase() ?? '';
-  if (primaryCat === 'apparel' || primaryCat === 'jewelry') {
-    return 'mch_atelier_moda';
-  }
-  if (primaryCat === 'general' || primaryCat === 'home') {
-    return 'mch_harbor_home';
-  }
-  return 'mch_nordic_tech';
+  return UNASSIGNED_MERCHANT_ID;
 }

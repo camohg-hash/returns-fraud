@@ -2305,6 +2305,10 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
         EXTENDED_SAMPLE_RETURNS.map((r) => resolveRequestMerchantId(r))
       );
       const allSeededCovered = fleet.every((t) => merchantIdsInSamples.has(t.merchantId));
+      // SHOP-11: a return with no shop ID is Unassigned, never guessed from store or category.
+      const unassignedOk =
+        resolveRequestMerchantId({ request_id: 'x', purchase_store_id: 'DAL-01', items: [{ category: 'apparel' }] } as never) === 'unassigned' &&
+        resolveRequestMerchantId({ merchant_id: 'Mch_Foo' }) === 'mch_foo';
 
       const starterQuota = buildQuotaForPlan('starter');
       const growthQuota = buildQuotaForPlan('growth');
@@ -2344,12 +2348,12 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
         strictDecision.action === 'manual_review' &&
         lenientDecision.action === 'approve';
 
-      const passed = rbacValid && allSeededCovered && quotasScaled && policyIsolated;
+      const passed = rbacValid && allSeededCovered && unassignedOk && quotasScaled && policyIsolated;
       return {
         passed,
         expected:
           'tenants:manage restricted to fraud_analyst/store_manager; all 4 seeded merchants tagged; quotas scale starter<growth<enterprise; isolated policies diverge on borderline return',
-        actual: `rbac=${rbacValid}, seededCovered=${allSeededCovered} (${merchantIdsInSamples.size}), quotasScaled=${quotasScaled}, policyIsolated=${policyIsolated} (strict=${strictDecision.action}, lenient=${lenientDecision.action}, score=${strictDecision.risk_score})`,
+        actual: `rbac=${rbacValid}, seededCovered=${allSeededCovered} (${merchantIdsInSamples.size}), unassigned=${unassignedOk}, quotasScaled=${quotasScaled}, policyIsolated=${policyIsolated} (strict=${strictDecision.action}, lenient=${lenientDecision.action}, score=${strictDecision.risk_score})`,
         signals: ['rbac:tenants:manage', 'scale:multi_tenant_isolation'],
       };
     }

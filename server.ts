@@ -5526,7 +5526,11 @@ async function startServer() {
       where.push(sql.replace('?', `$${params.length}`));
     };
     // A shop key sees only the decisions its own key created.
+    // QUEUE-06: operators can narrow to one shop (or "unassigned" for returns with no shop).
+    const merchantParam = typeof req.query.merchant_id === 'string' ? req.query.merchant_id.trim().toLowerCase() : '';
     if (req.merchantId) add('merchant_id = ?', req.merchantId);
+    else if (merchantParam === 'unassigned') where.push('merchant_id IS NULL');
+    else if (merchantParam) add('merchant_id = ?', merchantParam);
     if (actionParam) add('action = ?', actionParam);
     if (sourceParam) add(`lower(source) LIKE ?`, `%${sourceParam.replace(/[%_\\]/g, '')}%`);
     if (domainParam) add(`COALESCE((data->'decision'->'domain_scores'->>?)::numeric, 0) > 0`, domainParam);

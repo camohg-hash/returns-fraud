@@ -1,4 +1,5 @@
 import { useToast } from '../toast';
+import { copyText } from '../copyText';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
@@ -863,11 +864,10 @@ export function RestApiView({
   };
 
   const handleCopy = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, { silent: true })) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 1600);
-    } catch {
+    } else {
       setCopiedKey(null);
     }
   };

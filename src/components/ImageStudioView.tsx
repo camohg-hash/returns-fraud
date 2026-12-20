@@ -1,4 +1,5 @@
 import { ChangeEvent, useRef, useState } from 'react';
+import { copyText } from '../copyText';
 import {
   Check,
   Copy,
@@ -230,11 +231,10 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
   };
 
   const handleCopyPrompt = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text, { silent: true })) {
       setCopiedPrompt(true);
       window.setTimeout(() => setCopiedPrompt(false), 1600);
-    } catch {
+    } else {
       setCopiedPrompt(false);
     }
   };
