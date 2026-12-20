@@ -180,7 +180,13 @@ export interface RbacAuditRecord {
     | 'shop_counters_reset'
     | 'burst_test_run'
     | 'shop_status_changed'
-    | 'sessions_revoked';
+    | 'sessions_revoked'
+    | 'account_edited'
+    | 'account_deleted'
+    | 'shop_edited'
+    | 'shop_deleted'
+    | 'note_edited'
+    | 'note_deleted';
   targetId: string;
   summary: string;
   createdAt: string;

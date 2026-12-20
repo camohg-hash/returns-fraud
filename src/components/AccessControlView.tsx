@@ -700,6 +700,62 @@ export function AccessControlView({
     }
   };
 
+  // FUNC-01: edit name and email (the user ID never changes), and delete test accounts.
+  const [editing, setEditing] = useState<AuthenticatedUser | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const openEdit = (u: AuthenticatedUser) => {
+    setEditing(u);
+    setEditName(u.displayName);
+    setEditEmail(u.email ?? '');
+  };
+
+  const handleSaveEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editing || !authToken || savingEdit) return;
+    setSavingEdit(true);
+    setError(null);
+    const res = await fetch(`/api/auth/users/${encodeURIComponent(editing.userId)}`, {
+      method: 'PATCH',
+      headers: authedHeaders(),
+      body: JSON.stringify({ displayName: editName, ...(editEmail.trim() ? { email: editEmail } : {}) }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; user?: AuthenticatedUser; error?: string };
+    setSavingEdit(false);
+    if (!res.ok || !data.ok || !data.user) {
+      setError(data.error ?? 'Unable to save the changes.');
+      return;
+    }
+    setUsers((prev) => prev.map((x) => (x.userId === editing.userId ? data.user! : x)));
+    setFeedback(`Saved changes for ${editing.userId}. The change is recorded in the audit trail.`);
+    setEditing(null);
+    void loadDirectory();
+  };
+
+  const handleDeleteUser = async (u: AuthenticatedUser) => {
+    if (!authToken) return;
+    const typed = window.prompt(
+      `Delete test account ${u.userId}? This cannot be undone. Only deactivated accounts with no activity can be deleted.\n\nType the user ID to confirm:`
+    );
+    if (typed === null) return;
+    setError(null);
+    const res = await fetch(`/api/auth/users/${encodeURIComponent(u.userId)}`, {
+      method: 'DELETE',
+      headers: authedHeaders(),
+      body: JSON.stringify({ confirm: typed.trim() }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok || !data.ok) {
+      setError(data.error ?? 'Unable to delete the account.');
+      return;
+    }
+    setUsers((prev) => prev.filter((x) => x.userId !== u.userId));
+    setFeedback(`Deleted test account ${u.userId}.`);
+    void loadDirectory();
+  };
+
   const handleSignOutUser = async (u: AuthenticatedUser) => {
     if (!authToken) return;
     if (!window.confirm(`Sign ${u.userId} out of every device now? They can sign in again.`)) return;
@@ -1477,7 +1533,26 @@ export function AccessControlView({
                               }
                               className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
                             >
-                              {u.status === 'active' ? 'Suspend' : 'Activate'}
+                              {u.status === 'active' ? 'Deactivate' : 'Reactivate'}
+                            </button>
+                          )}
+                          {!isSelf && !isPending && (
+                            <button
+                              type="button"
+                              onClick={() => openEdit(u)}
+                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                          )}
+                          {!isSelf && u.status === 'suspended' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteUser(u)}
+                              title="Test accounts only"
+                              className="h-7 px-2.5 text-[11px] font-medium text-red-300 bg-red-950/40 border border-red-500/40 rounded-md hover:bg-red-950/70 cursor-pointer"
+                            >
+                              Delete
                             </button>
                           )}
                         </div>
@@ -1490,6 +1565,27 @@ export function AccessControlView({
           </table>
         </div>
       </section>
+
+      {editing && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label={`Edit ${editing.userId}`}>
+          <form onSubmit={handleSaveEdit} className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-5 space-y-3">
+            <h3 className="font-display text-sm font-semibold text-white">Edit account {editing.userId}</h3>
+            <p className="text-xs text-neutral-400">The user ID cannot change. Role, shop and active status are set in the table.</p>
+            <label className="block text-xs text-neutral-300">
+              Name
+              <input value={editName} onChange={(e) => setEditName(e.target.value)} maxLength={80} required className="mt-1 w-full h-8 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-100 focus:border-neutral-500 focus:outline-none" />
+            </label>
+            <label className="block text-xs text-neutral-300">
+              Email
+              <input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} className="mt-1 w-full h-8 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-100 focus:border-neutral-500 focus:outline-none" />
+            </label>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setEditing(null)} className="h-8 px-3 text-xs text-neutral-300 border border-neutral-800 rounded-md cursor-pointer">Cancel</button>
+              <button type="submit" disabled={savingEdit} className="h-8 px-3 text-xs font-semibold text-black bg-white rounded-md disabled:opacity-50 cursor-pointer">{savingEdit ? 'Saving…' : 'Save'}</button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Role-Based Permission Matrix */}
       {canManageUsers && (

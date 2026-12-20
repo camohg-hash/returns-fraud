@@ -1474,6 +1474,9 @@ function WorkspaceApp({
               authToken={authToken}
               notes={notes}
               onAddNote={handleAddNote}
+              currentUserUid={authUser.uid}
+              onNoteUpdated={(note) => setNotes((prev) => prev.map((n) => (n.noteId === note.noteId ? note : n)))}
+              onNoteDeleted={(noteId) => setNotes((prev) => prev.filter((n) => n.noteId !== noteId))}
               shortcutsDisabled={helpOpen}
               onShortcutFeedback={showFeedback}
               permissions={queuePermissions}
