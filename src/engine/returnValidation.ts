@@ -1,4 +1,5 @@
-import { RETURN_REASONS, suggestReason } from '../engine/models.ts';
+// Shared by the server and the browser (the built-in tests run in the browser), so it lives in src/engine.
+import { RETURN_REASONS, suggestReason } from './models.ts';
 
 // Input checks for return requests sent to the scoring API (SCORE-03 / SCORE-04).
 // A return with unknown, missing or impossible data is refused with a clear list,

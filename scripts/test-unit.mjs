@@ -2,9 +2,30 @@
 // Vite loads the files so the same code that runs in the browser is tested.
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const vite = await createServer({ root, server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent', configFile: `${root}/vite.config.ts` });
+// The web server never hands out src/server files, so browser code must not import them
+// (a single such import leaves the whole page blank).
+const badImports = [];
+const walk = (dir) => {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) {
+      if (name !== 'server') walk(full);
+    } else if (/\.(ts|tsx)$/.test(name) && /from ['"][^'"]*\/server\//.test(readFileSync(full, 'utf8'))) {
+      badImports.push(full.slice(root.length));
+    }
+  }
+};
+walk(join(root, 'src'));
+if (badImports.length) {
+  console.error(`FAIL browser code imports server-only files: ${badImports.join(', ')}`);
+  process.exitCode = 1;
+}
+
 try {
   const suite = await vite.ssrLoadModule('/src/engine/testSuite.ts');
   const models = await vite.ssrLoadModule('/src/engine/models.ts');
@@ -12,7 +33,20 @@ try {
   const failed = results.filter((r) => r.passed === false);
   for (const f of failed) console.error(`FAIL ${f.name}: ${String(f.actual).slice(0, 200)}`);
   console.log(`${results.length - failed.length}/${results.length} unit tests passed`);
-  process.exitCode = failed.length ? 1 : 0;
+  // Anyone can sign in with Google: a new email gets its own member account, held until the admin verifies it.
+  const auth = await vite.ssrLoadModule('/src/server/rbacAuth.ts');
+  const google = (uid, email) =>
+    auth.verifyGoogleIdTokenAndIssueSession({
+      idToken: 'test',
+      customVerifier: async () => ({ uid, email, emailVerified: true, name: 'Test' }),
+    });
+  const ga = await google('unit-sub-a', 'samename@a.example');
+  const gb = await google('unit-sub-b', 'samename@b.example');
+  const googleOk = !ga.ok && ga.verificationRequired && !gb.ok && gb.verificationRequired;
+  if (!googleOk) console.error('FAIL new Google sign-ins must be held for administrator verification');
+  else console.log('Google sign-up check passed');
+
+  process.exitCode = failed.length || badImports.length || !googleOk ? 1 : 0;
 } finally {
   await vite.close();
 }

@@ -1662,6 +1662,18 @@ function sanitizeGoogleUserId(email: string, uid: string): string {
   return `g_${uid.slice(0, 12).toLowerCase()}`;
 }
 
+/** A new User ID for a Google sign-up that is not already taken by another account. */
+function uniqueGoogleUserId(email: string, uid: string): string {
+  const base = sanitizeGoogleUserId(email, uid);
+  if (!accountsByUserId.has(base)) return base;
+  for (let i = 2; i < 1000; i += 1) {
+    const suffix = `_${i}`;
+    const candidate = `${base.slice(0, USER_ID_MAX_LEN - suffix.length)}${suffix}`;
+    if (!accountsByUserId.has(candidate)) return candidate;
+  }
+  return `g_${uid.slice(0, 12).toLowerCase()}`;
+}
+
 export async function verifyGoogleIdTokenAndIssueSession(params: {
   idToken: string;
   customVerifier?: (token: string) => Promise<{
@@ -1827,10 +1839,19 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
 
   const normalizedEmail = verifiedClaims.email.trim().toLowerCase();
   const isBootstrappedAdmin = normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL;
-  const userId = sanitizeGoogleUserId(normalizedEmail, verifiedClaims.uid);
   const nowIso = new Date().toISOString();
 
-  let account = accountsByUserId.get(userId);
+  // Find this person's account by their Google ID first, then by their verified email.
+  // Never by the part before the @: john@a.com and john@b.com are different people.
+  let account: StoredAccount | undefined;
+  for (const candidate of accountsByUserId.values()) {
+    if (candidate.authSource === 'google' && candidate.uid === verifiedClaims.uid) {
+      account = candidate;
+      break;
+    }
+  }
+  if (!account) account = findAccountByEmail(normalizedEmail);
+  const userId = account ? account.userId : uniqueGoogleUserId(normalizedEmail, verifiedClaims.uid);
   if (account && account.status !== 'active') {
     return {
       ok: false,

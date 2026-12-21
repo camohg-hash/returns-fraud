@@ -1,5 +1,5 @@
 import { describeGeminiError, redactSecrets } from './geminiErrors.ts';
-import { validateReturnData } from '../server/returnValidation.ts';
+import { validateReturnData } from './returnValidation.ts';
 import { ReturnsFraudAgent } from './agent.ts';
 import { normalizeSystemEventPayload } from './eventHub.ts';
 import {

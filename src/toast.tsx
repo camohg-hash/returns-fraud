@@ -76,20 +76,20 @@ function subscribe(listener: () => void) {
 
 const STYLES: Record<ToastKind, { box: string; icon: ReactElement }> = {
   success: {
-    box: 'border-emerald-500/40',
-    icon: <CheckCircle2 size={16} className="text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />,
+    box: 'border-neutral-200 border-l-emerald-600',
+    icon: <CheckCircle2 size={16} className="text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />,
   },
   error: {
-    box: 'border-red-500/50',
-    icon: <XCircle size={16} className="text-red-400 shrink-0 mt-0.5" aria-hidden="true" />,
+    box: 'border-neutral-200 border-l-red-600',
+    icon: <XCircle size={16} className="text-red-600 shrink-0 mt-0.5" aria-hidden="true" />,
   },
   warning: {
-    box: 'border-amber-500/40',
-    icon: <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />,
+    box: 'border-neutral-200 border-l-amber-500',
+    icon: <AlertTriangle size={16} className="text-amber-500 shrink-0 mt-0.5" aria-hidden="true" />,
   },
   info: {
-    box: 'border-neutral-600',
-    icon: <Info size={16} className="text-sky-400 shrink-0 mt-0.5" aria-hidden="true" />,
+    box: 'border-neutral-200 border-l-sky-600',
+    icon: <Info size={16} className="text-sky-600 shrink-0 mt-0.5" aria-hidden="true" />,
   },
 };
 
@@ -109,7 +109,7 @@ export function Toaster() {
         <div
           key={t.id}
           role={t.kind === 'error' ? 'alert' : 'status'}
-          className={`toast-enter pointer-events-auto flex items-start gap-2.5 px-3.5 py-3 text-xs text-neutral-100 bg-neutral-950 border rounded-md shadow-xl ${STYLES[t.kind].box}`}
+          className={`toast-enter pointer-events-auto flex items-start gap-2.5 px-3.5 py-3 text-xs font-medium text-neutral-900 bg-white border border-l-4 rounded-md shadow-xl ${STYLES[t.kind].box}`}
         >
           {STYLES[t.kind].icon}
           <p className="flex-1 leading-snug break-words">{t.message}</p>
@@ -117,7 +117,7 @@ export function Toaster() {
             type="button"
             onClick={() => dismiss(t.id)}
             aria-label="Dismiss notification"
-            className="text-neutral-500 hover:text-white cursor-pointer shrink-0"
+            className="text-neutral-400 hover:text-neutral-900 cursor-pointer shrink-0"
           >
             <X size={13} />
           </button>
