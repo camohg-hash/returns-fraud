@@ -746,6 +746,52 @@ function WorkspaceApp({
     });
   }, [activeMerchant, activeView, handleChangeConfig, isAdmin, showFeedback, trackConfigChange]);
 
+  // The Review Queue shows the decision the server saved for each return. Only a return the server has not
+  // scored yet is worked out in the browser (as a preview with the current rules).
+  const [savedDecisions, setSavedDecisions] = useState<Record<string, Decision>>({});
+  const requestIdsKey = useMemo(() => requests.map((r) => r.request_id).sort().join(','), [requests]);
+  useEffect(() => {
+    if (!authToken || !requestIdsKey) return;
+    let cancelled = false;
+    const ids = requestIdsKey.split(',').filter((id) => /^[a-zA-Z0-9._-]{1,128}$/.test(id));
+    void (async () => {
+      const found: Record<string, Decision> = {};
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        try {
+          const resp = await fetch('/api/console/try', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'ReturnsFraudConsole',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              method: 'GET',
+              path: `/api/v1/decisions?limit=250&request_ids=${encodeURIComponent(chunk.join(','))}`,
+              sourceHeader: 'review-queue',
+            }),
+          });
+          if (!resp.ok) continue;
+          const json = (await resp.json()) as {
+            decisions?: Array<{ request_id: string; merchant_id?: string | null; decision: Decision; request?: ReturnRequest }>;
+          };
+          // Newest first: keep the first (latest) saved decision per shop + return.
+          for (const rec of json.decisions ?? []) {
+            const key = `${resolveRequestMerchantId({ merchant_id: rec.merchant_id ?? rec.request?.merchant_id })}|${rec.request_id}`;
+            if (!found[key]) found[key] = rec.decision;
+          }
+        } catch {
+          // keep the browser preview for these
+        }
+      }
+      if (!cancelled) setSavedDecisions(found);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, requestIdsKey]);
+
   const allEvaluatedRows = useMemo(() => {
     const agentByMerchant = new Map<string, ReturnsFraudAgent>();
     for (const tenant of tenants) {
@@ -758,12 +804,13 @@ function WorkspaceApp({
         activeMerchantId === 'all'
           ? defaultAgent
           : agentByMerchant.get(mId) ?? defaultAgent;
+      const saved = savedDecisions[`${mId}|${request.request_id}`];
       return {
         request,
-        decision: agent.process(request),
+        decision: saved ?? agent.process(request),
       };
     });
-  }, [requests, tenants, config, activeMerchantId]);
+  }, [requests, tenants, config, activeMerchantId, savedDecisions]);
 
   const scopedRows = useMemo(() => {
     // A merchant user never sees another shop's returns. No shop assigned = nothing.

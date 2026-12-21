@@ -629,6 +629,12 @@ export function buildOpenApiSpec(baseUrl: string) {
               schema: { type: 'string', enum: ['core', 'return_abuse', 'refund_fraud'] },
             },
             {
+              name: 'request_ids',
+              in: 'query',
+              description: 'Comma-separated return IDs (up to 200): only the saved decisions for these returns.',
+              schema: { type: 'string' },
+            },
+            {
               name: 'merchant_id',
               in: 'query',
               description: 'Operators only: show one shop\'s decisions, or "unassigned" for returns with no shop. Shop keys always see only their own shop.',

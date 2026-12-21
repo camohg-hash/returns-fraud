@@ -265,6 +265,8 @@ interface ApiRequest extends Request {
   operatorId?: string;
   /** Console/trial data: saved, but marked as test and never counted as real shop activity. */
   isTestData?: boolean;
+  /** Set for API-console calls: the signed-in person they are counted against. */
+  consoleUserId?: string;
 }
 
 interface WebhookDeliveryLog {
@@ -857,6 +859,22 @@ function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
+/**
+ * Who a /api/v1 call is counted against for rate limits. Calls from the API console come from this server
+ * itself (127.0.0.1) with the master key, so they are counted per signed-in person instead; otherwise every
+ * console user would share one allowance.
+ */
+function getRateIdentity(req: Request): { bucket: string; consoleUserId: string | null } {
+  const remote = req.socket.remoteAddress ?? '';
+  const fromThisServer = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  const opToken = (req.header('x-operator-token') || '').trim();
+  if (fromThisServer && opToken) {
+    const op = authenticateBearerToken(opToken);
+    if (op) return { bucket: `console:${op.uid}`, consoleUserId: op.uid };
+  }
+  return { bucket: getClientIp(req), consoleUserId: null };
+}
+
 function getIdempotencyKey(req: Request): string | null {
   const raw = req.header('idempotency-key')?.trim();
   if (!raw) return null;
@@ -946,9 +964,12 @@ const ALLOWED_SIGNAL_NAMES = new Set<SignalName>(
   Object.keys(SIGNAL_METADATA) as SignalName[]
 );
 
+// Written without TypeScript-only syntax so plain `node server.ts` can run it.
 class PolicyValidationError extends Error {
-  constructor(public readonly problems: string[]) {
+  readonly problems: string[];
+  constructor(problems: string[]) {
     super(problems.join(' '));
+    this.problems = problems;
   }
 }
 
@@ -1383,8 +1404,10 @@ async function startServer() {
     }
 
     // Configurable token-bucket rate limiting for external RMS integrations
+    const rateIdentity = getRateIdentity(req);
+    (req as ApiRequest).consoleUserId = rateIdentity.consoleUserId ?? undefined;
     const rlDecision = consumeRateLimitToken({
-      clientIp: getClientIp(req),
+      clientIp: rateIdentity.bucket,
       rawRmsSource: req.header('x-rms-source'),
       path: req.path,
     });
@@ -1535,7 +1558,11 @@ async function startServer() {
     // API-03: a limit for this key on its own, whatever addresses it is used from.
     {
       const perKey = Number(process.env.API_KEY_RATE_PER_MINUTE ?? 600);
-      const budget = consumeKeyBudget(`platform:${crypto.createHash('sha256').update(candidateKey).digest('hex').slice(0, 12)}`, Number.isFinite(perKey) && perKey > 0 ? perKey : 600);
+      // Console calls are counted per signed-in person, not against the shared master key.
+      const budgetId = req.consoleUserId
+        ? `console:${req.consoleUserId}`
+        : `platform:${crypto.createHash('sha256').update(candidateKey).digest('hex').slice(0, 12)}`;
+      const budget = consumeKeyBudget(budgetId, Number.isFinite(perKey) && perKey > 0 ? perKey : 600);
       if (!budget.allowed) {
         res.setHeader('Retry-After', String(budget.retryAfterSeconds));
         sendApiError(req, res, 429, 'KEY_RATE_LIMITED', `This API key exceeded its limit. Retry in ${budget.retryAfterSeconds}s.`);
@@ -5576,6 +5603,12 @@ async function startServer() {
     else if (merchantParam === 'unassigned') where.push('merchant_id IS NULL');
     else if (merchantParam) add('merchant_id = ?', merchantParam);
     if (actionParam) add('action = ?', actionParam);
+    // The Review Queue asks for the saved decisions of the returns it shows (up to 200 IDs per call).
+    const idsParam = typeof req.query.request_ids === 'string' ? req.query.request_ids : '';
+    if (idsParam) {
+      const ids = idsParam.split(',').map((x) => x.trim()).filter((x) => /^[a-zA-Z0-9._-]{1,128}$/.test(x)).slice(0, 200);
+      add('request_id = ANY(?::text[])', ids);
+    }
     if (sourceParam) add(`lower(source) LIKE ?`, `%${sourceParam.replace(/[%_\\]/g, '')}%`);
     if (domainParam) add(`COALESCE((data->'decision'->'domain_scores'->>?)::numeric, 0) > 0`, domainParam);
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
