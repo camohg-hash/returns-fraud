@@ -176,6 +176,7 @@ export function AuthGateView({
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [email, setEmail] = useState('');
+  const [shopId, setShopId] = useState('');
   const [linkToken, setLinkToken] = useState('');
   const [inviteInfo, setInviteInfo] = useState<{ email: string; role: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
@@ -522,12 +523,16 @@ export function AuthGateView({
         displayName,
         email,
         role: 'merchant_user',
-        storeId: '',
+        storeId: shopId,
         password,
         requestedScopes,
       });
       if (!check.ok) {
         setError(check.error);
+        return;
+      }
+      if (!check.cleanStoreId) {
+        setError('Enter your shop ID. Every account belongs to a shop.');
         return;
       }
       if (password !== confirmPassword) {
@@ -1035,6 +1040,14 @@ export function AuthGateView({
               <div>
                 <label htmlFor="auth-email" className="block text-xs font-medium text-neutral-400 mb-1">Email</label>
                 <input id="auth-email" type="email" autoComplete="email" required maxLength={EMAIL_MAX_LEN} value={email} onChange={(e) => setEmail(e.target.value)} className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors" />
+              </div>
+            )}
+
+            {mode === 'signup' && (
+              <div>
+                <label htmlFor="auth-shop-id" className="block text-xs font-medium text-neutral-400 mb-1">Shop ID</label>
+                <input id="auth-shop-id" type="text" autoComplete="organization" required maxLength={32} pattern="[A-Za-z0-9_\-]+" value={shopId} onChange={(e) => setShopId(e.target.value)} className="w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none transition-colors" />
+                <p className="mt-1 text-[11px] text-neutral-500">The shop you work for. Ask your shop owner or the administrator if you don&apos;t know it.</p>
               </div>
             )}
 

@@ -13,8 +13,12 @@ PID=""
 start(){ node --import tsx server.ts > "$LOG" 2>&1 & PID=$!; for i in $(seq 1 60); do curl -s localhost:$PORT/api/v1/health >/dev/null && return 0; sleep 1; done; echo "server did not start"; cat "$LOG"; return 1; }
 stop(){ if [ -n "$PID" ]; then kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; fi; PID=""; }
 trap stop EXIT
+# Every account needs a shop, so the first phase starts with the demo shops to sign people up into.
+# They are removed before the main phase, which starts with no shops.
+export SEED_DEMO_MERCHANTS=true
 start || exit 1; node tests/integration.mjs pre || { stop; exit 1; }; stop
-psql "$TEST_DB" -qc "UPDATE accounts SET data = data || '{\"isAdmin\":true,\"role\":\"store_manager\",\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.admin'" \
+export SEED_DEMO_MERCHANTS=false
+psql "$TEST_DB" -qc "DELETE FROM tenants" -c "UPDATE accounts SET data = data || '{\"isAdmin\":true,\"role\":\"store_manager\",\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.admin'" \
   -c "UPDATE accounts SET data = data || '{\"role\":\"fraud_analyst\",\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.analyst'" \
   -c "UPDATE accounts SET data = data || '{\"role\":\"fraud_analyst\",\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.temp'" \
   -c "UPDATE accounts SET data = data || '{\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.shopper'"

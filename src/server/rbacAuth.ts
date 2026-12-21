@@ -782,16 +782,20 @@ export function registerShopLookup(fn: (shopId: string) => boolean): void {
   shopExists = fn;
 }
 
-/** Checks the shop link for a role. A merchant user must have a real shop; others may have none. */
+/**
+ * Checks the shop link. Every account belongs to a real shop; only the Platform Administrator
+ * (who looks after all shops) has none.
+ */
 export function validateShopLink(
-  role: UserRole,
-  storeIdRaw: unknown
+  _role: UserRole,
+  storeIdRaw: unknown,
+  options?: { isAdmin?: boolean }
 ): { ok: true; storeId: string } | { ok: false; error: string } {
   const storeId = (typeof storeIdRaw === 'string' ? storeIdRaw : '').trim().toLowerCase();
   if (!storeId) {
-    return role === 'merchant_user'
-      ? { ok: false, error: 'Choose the shop this merchant user belongs to.' }
-      : { ok: true, storeId: '' };
+    return options?.isAdmin
+      ? { ok: true, storeId: '' }
+      : { ok: false, error: 'Choose the shop this person belongs to. Every account needs a shop.' };
   }
   if (!/^[a-z0-9_-]{1,64}$/.test(storeId) || !shopExists(storeId)) {
     return { ok: false, error: 'That shop does not exist. Pick one from the list.' };
@@ -975,13 +979,11 @@ export function registerAccount(input: {
     return { ok: false, status: 409, error: 'An account with this email already exists.' };
   }
 
-  // Only the administrator links an account to a shop. A self-registered account has none until it is approved.
-  let linkedShop = '';
-  if (actorIsVerifiedAdmin) {
-    const link = validateShopLink(validated.role, validated.cleanStoreId);
-    if (!link.ok) return { ok: false, status: 400, error: link.error };
-    linkedShop = link.storeId;
-  }
+  // Every account belongs to a shop. On sign-up the person names their shop; the administrator
+  // checks it (and can change it) when approving the account.
+  const link = validateShopLink(validated.role, validated.cleanStoreId);
+  if (!link.ok) return { ok: false, status: 400, error: link.error };
+  const linkedShop = link.storeId;
 
   const verifiedBy = actorIsVerifiedAdmin ? input.actor!.userId : null;
   const account = newStoredAccount({
@@ -1574,7 +1576,9 @@ export function verifyAccountByAdmin(params: {
   if (params.decision === 'approve') {
     // A merchant user must be linked to a real shop before being approved (ROLE-05).
     const approvedRole: UserRole = params.role !== undefined && isValidRole(params.role) ? params.role : target.role;
-    const link = validateShopLink(approvedRole, params.storeId !== undefined ? params.storeId : target.storeId);
+    const link = validateShopLink(approvedRole, params.storeId !== undefined ? params.storeId : target.storeId, {
+      isAdmin: Boolean(target.isAdmin),
+    });
     if (!link.ok) return { ok: false, status: 400, error: link.error };
     if (link.storeId !== target.storeId) {
       recordRbacAudit({
@@ -2043,7 +2047,13 @@ export function updateAccountRoleOrStatus(params: {
     return { ok: false, status: 400, error: 'You cannot suspend your own active account.' };
   }
 
-  const link = validateShopLink(nextRole, params.storeId !== undefined ? params.storeId : target.storeId);
+  // A status-only change (switching an account on or off) leaves the shop as it is.
+  const statusOnly = params.role === undefined && params.storeId === undefined;
+  const link = statusOnly
+    ? ({ ok: true, storeId: target.storeId } as const)
+    : validateShopLink(nextRole, params.storeId !== undefined ? params.storeId : target.storeId, {
+        isAdmin: Boolean(target.isAdmin),
+      });
   if (!link.ok) return { ok: false, status: 400, error: link.error };
   if (link.storeId !== target.storeId) {
     recordRbacAudit({
@@ -2477,7 +2487,7 @@ export function adminEditAccount(params: {
     target.email = email;
   }
   if (params.storeId !== undefined) {
-    const link = validateShopLink(target.role, params.storeId);
+    const link = validateShopLink(target.role, params.storeId, { isAdmin: Boolean(target.isAdmin) });
     if (!link.ok) return { ok: false, status: 400, error: link.error };
     if (link.storeId !== target.storeId) changes.push(`shop "${target.storeId || 'none'}" -> "${link.storeId || 'none'}"`);
     target.storeId = link.storeId;

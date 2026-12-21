@@ -26,8 +26,12 @@ let seq=0;
 const mk=(o={})=>{seq++;return {request_id:'R-'+Date.now()+'-'+seq,order_date:'2026-11-01T00:00:00Z',return_date:'2026-11-05T00:00:00Z',reason:'wardrobing',opened:false,original_packaging:true,customer:cust2,items:[{sku:'A',name:'Shirt',category:'apparel',unit_price:40,quantity:1}],...o};};
 const hk=()=>({'idempotency-key':'k-'+crypto.randomUUID()});
 
-const reg=async(id,email)=>call('POST','/api/auth/register',{body:{userId:id,displayName:'Test '+id,email,role:'merchant_user',storeId:'',password:PW,requestedScopes:['only_request'],verificationChallenge:await ch('register',id)}});
+let SHOP0='';
+if(phase==='pre'){for(let i=0;i<40&&!SHOP0;i++){SHOP0=psql('SELECT id FROM tenants ORDER BY id LIMIT 1');if(!SHOP0)await new Promise(r=>setTimeout(r,500));}}
+const reg=async(id,email,storeId=SHOP0)=>call('POST','/api/auth/register',{body:{userId:id,displayName:'Test '+id,email,role:'merchant_user',storeId,password:PW,requestedScopes:['only_request'],verificationChallenge:await ch('register',id)}});
 if(phase==='pre'){
+  let r0=await reg('qa.noshop','qa.noshop@example.com',''); ok('sign-up without a shop is refused',r0.s===400&&/shop/i.test(r0.j.error),JSON.stringify([r0.s,r0.j]).slice(0,200));
+  r0=await reg('qa.badshop','qa.badshop@example.com','no-such-shop'); ok('sign-up with a shop that does not exist is refused',r0.s===400,String(r0.s));
   let r=await reg('qa.admin','qa.admin@example.com'); ok('register works',r.s===200||r.s===201,JSON.stringify([r.s,r.j]).slice(0,200));
   await reg('qa.temp','qa.temp@example.com'); await reg('qa.analyst','qa.analyst@example.com'); await reg('qa.shopper','qa.shopper@example.com');
   r=await reg('qa.temp','other@example.com'); ok('same user ID cannot register twice',r.s>=400,String(r.s));

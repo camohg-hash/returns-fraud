@@ -1352,15 +1352,15 @@ export function AccessControlView({
             </div>
             <div>
               <label className="block text-[11px] font-medium text-neutral-400 mb-1">
-                Shop{newRole === 'merchant_user' ? ' (required)' : ' (optional)'}
+                Shop (required)
               </label>
               <select
                 value={newStoreId}
-                required={newRole === 'merchant_user'}
+                required
                 onChange={(e) => setNewStoreId(e.target.value)}
                 className="w-full h-9 px-2 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none cursor-pointer"
               >
-                <option value="">{newRole === 'merchant_user' ? 'Choose a shop…' : 'No shop'}</option>
+                <option value="" disabled>Choose a shop…</option>
                 {shops.map((sh) => (
                   <option key={sh.merchantId} value={sh.merchantId}>
                     {sh.name}
@@ -1456,7 +1456,7 @@ export function AccessControlView({
                     {canManageUsers && (
                       <td className="py-3 px-5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
-                          {(u.role === 'merchant_user' || isPending) && (
+                          {!u.isAdmin && (
                             <select
                               aria-label={`Shop for ${u.userId}`}
                               value={shopChoice[u.userId] ?? u.storeId ?? ''}
@@ -1467,7 +1467,7 @@ export function AccessControlView({
                               }}
                               className="h-7 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none cursor-pointer max-w-[10rem]"
                             >
-                              <option value="">No shop</option>
+                              <option value="" disabled>Choose a shop…</option>
                               {shops.map((sh) => (
                                 <option key={sh.merchantId} value={sh.merchantId}>
                                   {sh.name}
