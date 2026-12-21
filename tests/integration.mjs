@@ -121,6 +121,15 @@ if(phase==='post'){
   ok('API-09: check fails with no secrets',run({})===1);
   ok('API-09: check fails with a short secret',run({FRAUD_AGENT_API_KEY:'short',RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===1);
   ok('API-09: check passes with all three',run({FRAUD_AGENT_API_KEY:'k'.repeat(30),RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===0);
+  // ---- start-up, console limits and queue decisions
+  const cget=(tok,pth)=>call('POST','/api/console/try',{token:tok,body:{method:'GET',path:pth}});
+  let a1=await cget(A,'/api/v1/signals'); let a2=await cget(A,'/api/v1/signals'); let b1=await cget(AN,'/api/v1/signals');
+  const ra1=Number(a1.h.get('x-ratelimit-remaining')), ra2=Number(a2.h.get('x-ratelimit-remaining')), rb1=Number(b1.h.get('x-ratelimit-remaining'));
+  ok('console: each signed-in person has their own rate limit',ra2<ra1&&rb1>ra2,[ra1,ra2,rb1].join(','));
+  const q1=mk({merchant_id:ss.id}), q2=mk({merchant_id:ss.id});
+  await call('POST','/api/v1/returns/batch',{key:ss.key,body:[q1,q2],hdr:hk()});
+  r=await call('GET','/api/v1/decisions?limit=250&request_ids='+q1.request_id+','+q2.request_id,{key:PK,hdr:OP});
+  ok('queue: saved decisions can be fetched by return ID',r.s===200&&r.j.total===2&&r.j.decisions.every(d=>[q1.request_id,q2.request_id].includes(d.request_id)),JSON.stringify([r.s,r.j.total]));
   // ---- changes are logged
   const audit=psql("SELECT string_agg(action, ',') FROM rbac_audit"); for(const a of ['account_edited','account_deleted','shop_edited','shop_deleted','note_edited','note_deleted']) ok('log: '+a+' is in the audit trail',audit.includes(a));
   // ---- CODE-02
