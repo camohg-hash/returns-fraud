@@ -1,3 +1,4 @@
+import { sessionAuthHeader } from '../workspaceApi';
 import type { ReturnRequest } from './models.ts';
 import type { SourceSystemId } from './eventHub.ts';
 
@@ -339,6 +340,7 @@ export async function fetchServerDecisionRequests(
     headers: {
       'Content-Type': 'application/json',
       'X-Requested-With': 'ReturnsFraudConsole',
+      ...sessionAuthHeader(),
     },
     body: JSON.stringify({
       method: 'GET',

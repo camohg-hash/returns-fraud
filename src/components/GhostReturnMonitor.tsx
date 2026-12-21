@@ -1,3 +1,4 @@
+import { sessionAuthHeader } from '../workspaceApi';
 import { toast } from '../toast';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -70,7 +71,7 @@ export function GhostReturnMonitor({
     try {
       const res = await fetch('/api/console/try', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader() },
         body: JSON.stringify({ method: 'GET', path: '/api/v1/warehouse/stock-updates?limit=500', sourceHeader: 'ghost-monitor' }),
       });
       const json = (await res.json().catch(() => ({}))) as { updates?: WarehouseStockUpdate[] };

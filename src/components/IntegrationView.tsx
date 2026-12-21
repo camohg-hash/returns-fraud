@@ -1,3 +1,4 @@
+import { sessionAuthHeader } from '../workspaceApi';
 import { useToast } from '../toast';
 import { copyText } from '../copyText';
 import { useEffect, useMemo, useState } from 'react';
@@ -170,7 +171,7 @@ export function IntegrationView({ config, onPushToQueue }: IntegrationViewProps)
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'ReturnsFraudConsole',
+          'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader(),
         },
         body: JSON.stringify({ method: 'GET', path: '/api/v1/webhooks/logs' }),
       });
@@ -201,7 +202,7 @@ export function IntegrationView({ config, onPushToQueue }: IntegrationViewProps)
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'ReturnsFraudConsole',
+          'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader(),
         },
         body: JSON.stringify({
           method: 'POST',
@@ -237,7 +238,7 @@ export function IntegrationView({ config, onPushToQueue }: IntegrationViewProps)
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'ReturnsFraudConsole',
+          'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader(),
         },
         body: JSON.stringify({ method: 'DELETE', path: '/api/v1/webhooks/logs' }),
       });

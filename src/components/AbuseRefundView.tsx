@@ -1,3 +1,4 @@
+import { sessionAuthHeader } from '../workspaceApi';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
@@ -126,7 +127,7 @@ async function callConsoleApi<T = Record<string, unknown>>(params: {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Requested-With': 'ReturnsFraudConsole',
+      'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader(),
     },
     body: JSON.stringify({
       method: params.method,

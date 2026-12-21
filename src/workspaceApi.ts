@@ -38,6 +38,11 @@ export async function sessionPost<T = unknown>(path: string, body: unknown): Pro
   return { ok: resp.ok, status: resp.status, data };
 }
 
+/** The signed-in session header, for any call to this server (for example /api/console/try). */
+export function sessionAuthHeader(): Record<string, string> {
+  return sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {};
+}
+
 function headers(json = false): Record<string, string> {
   return {
     'X-Requested-With': 'ReturnsFraudConsole',

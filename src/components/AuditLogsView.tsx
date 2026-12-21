@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { resolveRequestMerchantId } from '../engine/tenants';
 import { copyText } from '../copyText';
-import { listWorkspace, putWorkspaceBulk } from '../workspaceApi';
+import { listWorkspace, putWorkspaceBulk, sessionAuthHeader } from '../workspaceApi';
 import { recordSearchInteraction } from '../hooks/useInteractionAnalytics';
 import {
   ArrowUpDown,
@@ -220,7 +220,7 @@ export function AuditLogsView({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'ReturnsFraudConsole',
+          'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader(),
         },
         body: JSON.stringify({
           method: 'GET',
@@ -781,7 +781,7 @@ export function AuditLogsView({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'ReturnsFraudConsole',
+          'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader(),
         },
         body: JSON.stringify({
           method: 'DELETE',

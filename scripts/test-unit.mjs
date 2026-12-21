@@ -21,6 +21,33 @@ const walk = (dir) => {
   }
 };
 walk(join(root, 'src'));
+
+// Every call to the console proxy must send the signed-in session, or the server answers 401.
+const noSession = [];
+const walkConsole = (dir) => {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) {
+      if (name !== 'server') walkConsole(full);
+      continue;
+    }
+    if (!/\.(ts|tsx)$/.test(name)) continue;
+    const text = readFileSync(full, 'utf8');
+    let at = text.indexOf("fetch('/api/console/try'");
+    while (at >= 0) {
+      const call = text.slice(at, at + 500);
+      if (!/sessionAuthHeader|Authorization|consoleHeaders|buildConsoleHeaders|headers,/.test(call)) {
+        noSession.push(`${full.slice(root.length)}:${text.slice(0, at).split('\n').length}`);
+      }
+      at = text.indexOf("fetch('/api/console/try'", at + 1);
+    }
+  }
+};
+walkConsole(join(root, 'src'));
+if (noSession.length) {
+  console.error(`FAIL console calls without the sign-in session: ${noSession.join(', ')}`);
+  badImports.push(...noSession);
+}
 if (badImports.length) {
   console.error(`FAIL browser code imports server-only files: ${badImports.join(', ')}`);
   process.exitCode = 1;

@@ -1,3 +1,4 @@
+import { sessionAuthHeader } from '../workspaceApi';
 import { ChangeEvent, useMemo, useRef, useState } from 'react';
 import { copyText } from '../copyText';
 import {
@@ -150,7 +151,7 @@ export function BatchView({ config, shops, onImportToQueue }: BatchViewProps) {
     try {
       const resp = await fetch('/api/console/try', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader() },
         body: JSON.stringify({
           method: 'POST',
           path: '/api/v1/returns/batch',

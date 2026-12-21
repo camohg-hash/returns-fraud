@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { copyText } from '../copyText';
-import { subscribeConsoleEvents } from '../workspaceApi';
+import { subscribeConsoleEvents, sessionAuthHeader } from '../workspaceApi';
 import {
   ArrowRight,
   Check,
@@ -111,7 +111,7 @@ export function EventHubView({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'ReturnsFraudConsole',
+          'X-Requested-With': 'ReturnsFraudConsole', ...sessionAuthHeader(),
         },
         body: JSON.stringify({ method, path, body, sourceHeader }),
       });

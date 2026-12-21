@@ -240,8 +240,16 @@ export function AccessControlView({
         }
       }
 
-      // Always ensure sandbox rules posture is loaded even without an admin session
-      const sandboxRes = await fetch('/api/v1/sandbox-rules').catch(() => null);
+      // The sandbox rules come from the API, so they go through the console with the signed-in session.
+      const sandboxRes = await fetch('/api/console/try', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ReturnsFraudConsole',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ method: 'GET', path: '/api/v1/sandbox-rules', sourceHeader: 'access-control' }),
+      }).catch(() => null);
       if (sandboxRes && sandboxRes.ok) {
         const sData = (await sandboxRes.json().catch(() => null)) as
           | ({ ok?: boolean } & Partial<SandboxRulesSummary>)
