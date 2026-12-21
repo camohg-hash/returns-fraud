@@ -178,7 +178,7 @@ export function AuthGateView({
   const [email, setEmail] = useState('');
   const [shopId, setShopId] = useState('');
   const [linkToken, setLinkToken] = useState('');
-  const [inviteInfo, setInviteInfo] = useState<{ email: string; role: string } | null>(null);
+  const [inviteInfo, setInviteInfo] = useState<{ email: string; role: string; userId: string } | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const formRoot = useRef<HTMLElement | null>(null);
@@ -230,6 +230,7 @@ export function AuthGateView({
       }).then((r) => r.json().catch(() => ({}))) as Promise<{
         ok?: boolean;
         email?: string;
+        userId?: string;
         role?: string;
         displayName?: string;
       }>;
@@ -246,7 +247,8 @@ export function AuthGateView({
       void post('/api/auth/invitations/preview', inviteToken).then((d) => {
         if (d.ok) {
           setLinkToken(inviteToken);
-          setInviteInfo({ email: d.email ?? '', role: d.role ?? '' });
+          setInviteInfo({ email: d.email ?? '', role: d.role ?? '', userId: d.userId ?? '' });
+          if (d.userId) setUserId(d.userId);
           if (d.displayName) setDisplayName(d.displayName);
           setMode('invite');
         } else {
@@ -873,7 +875,7 @@ export function AuthGateView({
             </h1>
             {mode === 'invite' && inviteInfo && (
               <p className="text-xs text-neutral-400">
-                You were invited as <span className="text-white">{inviteInfo.role.replace(/_/g, ' ')}</span> ({inviteInfo.email}). Pick a User ID and password.
+                You were invited as <span className="text-white">{inviteInfo.role.replace(/_/g, ' ')}</span> ({inviteInfo.email}). {inviteInfo.userId ? 'Your User ID is set below. Choose a password.' : 'Pick a User ID and password.'}
               </p>
             )}
             {mode === 'forgot' && (
@@ -886,7 +888,7 @@ export function AuthGateView({
               <>
                 <div>
                   <label htmlFor="auth-inv-id" className="block text-xs font-medium text-neutral-400 mb-1">User ID</label>
-                  <input id="auth-inv-id" type="text" required maxLength={USER_ID_MAX_LEN} value={userId} onChange={(e) => setUserId(e.target.value)} className="w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+                  <input id="auth-inv-id" type="text" required maxLength={USER_ID_MAX_LEN} value={userId} readOnly={Boolean(inviteInfo?.userId)} onChange={(e) => setUserId(e.target.value)} className="read-only:text-neutral-400 w-full h-10 px-3 text-sm font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
                   <p className="mt-1 text-[11px] text-neutral-500">{USER_ID_HELP}</p>
                 </div>
                 <div>

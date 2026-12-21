@@ -132,6 +132,8 @@ interface InvitationRecord {
   /** SHA-256 of the one-time token (the token itself is never stored). */
   id: string;
   email: string;
+  /** The User ID the administrator chose for this person (older invitations have none). */
+  userId?: string;
   role: UserRole;
   storeId: string;
   displayName: string;
@@ -2624,6 +2626,7 @@ function invitationLink(token: string): string | null {
 function publicInvitation(i: InvitationRecord): {
   id: string;
   email: string;
+  userId: string;
   role: UserRole;
   storeId: string;
   displayName: string;
@@ -2636,6 +2639,7 @@ function publicInvitation(i: InvitationRecord): {
   return {
     id: i.id.slice(0, 16),
     email: i.email,
+    userId: i.userId ?? '',
     role: i.role,
     storeId: i.storeId,
     displayName: i.displayName,
@@ -2649,6 +2653,7 @@ function publicInvitation(i: InvitationRecord): {
 export async function createInvitation(params: {
   actor: AuthenticatedUser;
   email: unknown;
+  userId: unknown;
   role: unknown;
   storeId?: unknown;
   displayName?: unknown;
@@ -2666,6 +2671,14 @@ export async function createInvitation(params: {
   }
   const email = normalizeEmail(typeof params.email === 'string' ? params.email : '');
   if (!isValidEmail(email)) return { ok: false, status: 400, error: 'Enter a valid email address.' };
+  const userId = normalizeUserId(typeof params.userId === 'string' ? params.userId : '');
+  if (userId.length < USER_ID_MIN_LEN || userId.length > USER_ID_MAX_LEN || !USER_ID_REGEX.test(userId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `User ID must be ${USER_ID_MIN_LEN}-${USER_ID_MAX_LEN} letters, numbers, dots, underscores or hyphens.`,
+    };
+  }
   if (!isValidRole(params.role)) return { ok: false, status: 400, error: 'Choose a valid role.' };
   const shopCheck = validateShopLink(params.role as UserRole, params.storeId);
   if (!shopCheck.ok) return { ok: false, status: 400, error: shopCheck.error };
@@ -2678,10 +2691,17 @@ export async function createInvitation(params: {
   if (findAccountByEmail(email)) {
     return { ok: false, status: 409, error: 'An account with this email already exists.' };
   }
+  if (accountsByUserId.has(userId)) {
+    return { ok: false, status: 409, error: `User ID "${userId}" is already taken. Choose another.` };
+  }
   const now = Date.now();
   for (const existing of invitations.values()) {
-    if (existing.email === email && !existing.usedAt && !existing.revokedAt && existing.expiresAtMs > now) {
+    if (existing.usedAt || existing.revokedAt || existing.expiresAtMs <= now) continue;
+    if (existing.email === email) {
       return { ok: false, status: 409, error: 'This email already has a pending invitation. Cancel it first to send a new one.' };
+    }
+    if (existing.userId === userId) {
+      return { ok: false, status: 409, error: `User ID "${userId}" is already in a pending invitation. Choose another.` };
     }
   }
   if (invitations.size >= MAX_INVITATIONS) {
@@ -2692,6 +2712,7 @@ export async function createInvitation(params: {
   const record: InvitationRecord = {
     id: hashToken(token),
     email,
+    userId,
     role: params.role,
     storeId,
     displayName,
@@ -2770,10 +2791,12 @@ function findLiveInvitation(token: unknown): InvitationRecord | null {
 
 /** Lets the invitation page show who the invitation is for (email and role), if the link is still valid. */
 export function previewInvitation(token: unknown):
-  | { ok: true; email: string; role: UserRole; displayName: string }
+  | { ok: true; email: string; userId: string; role: UserRole; displayName: string }
   | { ok: false } {
   const record = findLiveInvitation(token);
-  return record ? { ok: true, email: record.email, role: record.role, displayName: record.displayName } : { ok: false };
+  return record
+    ? { ok: true, email: record.email, userId: record.userId ?? '', role: record.role, displayName: record.displayName }
+    : { ok: false };
 }
 
 export function acceptInvitation(params: {
@@ -2815,6 +2838,10 @@ export function acceptInvitation(params: {
     expectedUserId: normalizedCandidateId,
   });
   if (!challengeCheck.ok) return { ok: false, status: 403, error: challengeCheck.error };
+  // The administrator chose the User ID: the person cannot pick a different one.
+  if (invite.userId && normalizedCandidateId !== invite.userId) {
+    return { ok: false, status: 400, error: `This invitation is for User ID "${invite.userId}".` };
+  }
 
   const failAttempt = (status: number, error: string) => {
     invite.attempts += 1;

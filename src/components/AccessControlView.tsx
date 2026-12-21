@@ -31,6 +31,7 @@ import {
   STORE_DOMAIN_MAX_LEN,
   STORE_ID_MAX_LEN,
   USER_ID_MAX_LEN,
+  USER_ID_MIN_LEN,
   getRolePermissions,
   hasPermission,
   isExemptOperationalRole,
@@ -127,6 +128,7 @@ export function AccessControlView({
   // Inline create team member form (for Store Managers & Fraud Analysts)
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newDisplayName, setNewDisplayName] = useState('');
+  const [newUserId, setNewUserId] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('merchant_user');
   const [newStoreId, setNewStoreId] = useState('');
   const [creating, setCreating] = useState(false);
@@ -643,6 +645,7 @@ export function AccessControlView({
         headers: authedHeaders(),
         body: JSON.stringify({
           email: inviteEmail,
+          userId: newUserId,
           role: newRole,
           storeId: newStoreId,
           displayName: newDisplayName,
@@ -659,6 +662,7 @@ export function AccessControlView({
         return;
       }
       setInviteEmail('');
+      setNewUserId('');
       setNewDisplayName('');
       if (data.emailed) {
         setFeedback('Invitation emailed. The link works once and expires in 72 hours.');
@@ -1332,11 +1336,15 @@ export function AccessControlView({
         {showCreateForm && canManageUsers && (
           <form
             onSubmit={handleCreateInvitation}
-            className="p-5 border-b border-neutral-800 bg-black/60 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end"
+            className="p-5 border-b border-neutral-800 bg-black/60 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
           >
             <div>
               <label className="block text-[11px] font-medium text-neutral-400 mb-1">Email</label>
               <input type="email" required maxLength={254} value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} placeholder="name@company.com" className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-neutral-400 mb-1">User ID (unique)</label>
+              <input type="text" required minLength={USER_ID_MIN_LEN} maxLength={USER_ID_MAX_LEN} pattern="[A-Za-z0-9._\-]+" value={newUserId} onChange={(e) => setNewUserId(e.target.value)} placeholder="alex.rivera" className="w-full h-9 px-2.5 text-xs font-mono bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
             </div>
             <div>
               <label className="block text-[11px] font-medium text-neutral-400 mb-1">Name (optional)</label>

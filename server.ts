@@ -2104,10 +2104,11 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
       return;
     }
-    const body = req.body as { email?: unknown; role?: unknown; storeId?: unknown; displayName?: unknown };
+    const body = req.body as { email?: unknown; userId?: unknown; role?: unknown; storeId?: unknown; displayName?: unknown };
     const result = await createInvitation({
       actor,
       email: body?.email,
+      userId: body?.userId,
       role: body?.role,
       storeId: body?.storeId,
       displayName: body?.displayName,
@@ -2146,7 +2147,11 @@ async function startServer() {
       return;
     }
     const preview = previewInvitation((req.body as { token?: unknown })?.token);
-    res.json(preview.ok ? { ok: true, email: preview.email, role: preview.role, displayName: preview.displayName } : { ok: false });
+    res.json(
+      preview.ok
+        ? { ok: true, email: preview.email, userId: preview.userId, role: preview.role, displayName: preview.displayName }
+        : { ok: false }
+    );
   });
 
   app.post('/api/auth/invitations/accept', async (req: Request, res: Response) => {

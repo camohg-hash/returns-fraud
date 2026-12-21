@@ -50,6 +50,11 @@ if(phase==='post'){
   r=await call('POST','/api/tenants',{token:T,body:{name:'Nope Shop',domain:'nope.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); ok('roles: merchant user cannot create shops',r.s===403,String(r.s));
   // ---- API
   const sa=await call('POST','/api/tenants',{token:A,body:{name:'CI Alpha',domain:'ci-alpha.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); const shop={id:sa.j.tenant.merchantId,key:sa.j.initialApiKey};
+  {const inv=(b)=>call('POST','/api/auth/invitations',{token:A,body:{role:'merchant_user',storeId:shop.id,...b}});
+  let q=await inv({email:'inv.one@example.com'}); ok('invite: User ID is required',q.s===400&&/User ID/.test(q.j.error),JSON.stringify([q.s,q.j]).slice(0,160));
+  q=await inv({email:'inv.one@example.com',userId:'qa.admin'}); ok('invite: User ID already used by an account is refused',q.s===409,String(q.s));
+  q=await inv({email:'inv.one@example.com',userId:'inv.one'}); ok('invite: created with the chosen User ID',q.s===201&&q.j.invitation.userId==='inv.one',JSON.stringify([q.s,q.j]).slice(0,160));
+  q=await inv({email:'inv.two@example.com',userId:'INV.ONE'}); ok('invite: same User ID in another pending invitation is refused',q.s===409,String(q.s));}
   r=await call('POST','/api/v1/returns/score',{body:mk(),hdr:hk()}); ok('api: no key = 401',r.s===401,String(r.s));
   r=await call('POST','/api/v1/returns/score',{key:shop.key,body:mk(),hdr:hk()}); ok('api: shop key scores a return',r.s===200&&r.j.decision,JSON.stringify([r.s,r.j]).slice(0,160));
   r=await call('POST','/api/v1/returns/score',{key:shop.key,body:{...mk(),reason:'wardrobbing'},hdr:hk()}); ok('api: bad reason refused',r.s===400,String(r.s));
