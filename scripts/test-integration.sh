@@ -9,8 +9,9 @@ LOG=$(mktemp)
 psql postgres -qc "DROP DATABASE IF EXISTS $TEST_DB" -c "CREATE DATABASE $TEST_DB" || exit 1
 export AUTH_SESSION_SECRET=test-secret-for-ci-1234567890-abcdef DATABASE_URL="postgres://localhost/$TEST_DB" SEED_DEMO_MERCHANTS=false PASSWORD_BREACH_CHECK=off FRAUD_AGENT_API_KEY=platformkey-test-1234567890 RMS_WEBHOOK_SECRET=whsec-test-1234567890abcdef LOG_LEVEL=info SERVER_LOG=$LOG
 PID=""
-start(){ npx tsx server.ts > "$LOG" 2>&1 & PID=$!; for i in $(seq 1 60); do curl -s localhost:$PORT/api/v1/health >/dev/null && return 0; sleep 1; done; echo "server did not start"; cat "$LOG"; return 1; }
-stop(){ [ -n "$PID" ] && kill "$PID" 2>/dev/null; sleep 2; PID=""; }
+# node runs the server directly (not through npx), so stopping PID really stops the server.
+start(){ node --import tsx server.ts > "$LOG" 2>&1 & PID=$!; for i in $(seq 1 60); do curl -s localhost:$PORT/api/v1/health >/dev/null && return 0; sleep 1; done; echo "server did not start"; cat "$LOG"; return 1; }
+stop(){ if [ -n "$PID" ]; then kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; fi; PID=""; }
 trap stop EXIT
 start || exit 1; node tests/integration.mjs pre || { stop; exit 1; }; stop
 psql "$TEST_DB" -qc "UPDATE accounts SET data = data || '{\"isAdmin\":true,\"role\":\"store_manager\",\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.admin'" \
@@ -18,5 +19,5 @@ psql "$TEST_DB" -qc "UPDATE accounts SET data = data || '{\"isAdmin\":true,\"rol
   -c "UPDATE accounts SET data = data || '{\"role\":\"fraud_analyst\",\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.temp'" \
   -c "UPDATE accounts SET data = data || '{\"verificationStatus\":\"verified\",\"status\":\"active\"}'::jsonb WHERE id='qa.shopper'"
 start || exit 1; node tests/integration.mjs post; CODE=$?; stop
-psql postgres -qc "DROP DATABASE IF EXISTS $TEST_DB"
+psql postgres -qc "DROP DATABASE IF EXISTS $TEST_DB WITH (FORCE)"
 exit $CODE
