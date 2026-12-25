@@ -1683,6 +1683,9 @@ function clearQrParamsFromUrl(): void {
   }
 }
 
+/** sessionStorage key for this tab's sign-in token. */
+const TAB_SESSION_KEY = 'tudu.session';
+
 function AuthGatedApp() {
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
@@ -1713,10 +1716,60 @@ function AuthGatedApp() {
 
   const qrSessionActiveRef = useRef(false);
 
-  // Nothing is restored from the browser: the person signs in each visit, so the app is ready at once.
+  // The sign-in is kept for this browser tab only (sessionStorage), so a reload keeps the person
+  // signed in, with 2FA done. Closing the tab signs them out. The server checks the token again here.
   useEffect(() => {
-    setAuthReady(true);
+    let cancelled = false;
+    let saved: string | null = null;
+    try {
+      saved = window.sessionStorage.getItem(TAB_SESSION_KEY);
+    } catch {
+      saved = null;
+    }
+    if (!saved) {
+      setAuthReady(true);
+      return;
+    }
+    fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${saved}`, 'X-Requested-With': 'ReturnsFraudConsole' },
+    })
+      .then(async (resp) => {
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          user?: AuthenticatedUser;
+          mfa_required?: boolean;
+          mfa_verified?: boolean;
+        };
+        if (cancelled) return;
+        if (resp.ok && data.ok && data.user && data.user.backendVerified === true) {
+          setAuthUser({ ...data.user, mfaRequired: Boolean(data.mfa_required), mfaVerified: Boolean(data.mfa_verified) });
+          setAuthToken(saved);
+        } else {
+          try {
+            window.sessionStorage.removeItem(TAB_SESSION_KEY);
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setAuthReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    try {
+      if (authToken) window.sessionStorage.setItem(TAB_SESSION_KEY, authToken);
+      else window.sessionStorage.removeItem(TAB_SESSION_KEY);
+    } catch {
+      // Storage blocked: the person simply signs in again after a reload.
+    }
+  }, [authToken, authReady]);
 
   const handleAuthenticated = useCallback(
     (user: AuthenticatedUser, token: string | null, options?: { viaQr?: boolean }) => {

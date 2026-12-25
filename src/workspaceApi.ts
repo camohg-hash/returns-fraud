@@ -4,7 +4,7 @@ import { setRolePermissionOverrides } from './engine/rbac';
  * Client for /api/workspace/:kind. Everything the screens used to save in the browser
  * (rule templates, email report templates and send log, case reviews, queue overrides
  * and flags, returns added to the queue, usage analytics) is saved on the server in
- * PostgreSQL. The browser keeps nothing: the sign-in token is held in memory only.
+ * PostgreSQL. The browser keeps only the sign-in token, in this tab's sessionStorage.
  */
 export type WorkspaceKind =
   | 'policy_template'
