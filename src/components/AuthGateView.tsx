@@ -1170,6 +1170,11 @@ export function AuthGateView({
               </span>
             </span>
           </a>
+          <p className="mt-2 text-[11px] text-neutral-500">
+            <a href="/privacy" className="hover:text-white underline underline-offset-2">Privacy Policy</a>
+            {' · '}
+            <a href="/terms" className="hover:text-white underline underline-offset-2">Terms of Service</a>
+          </p>
         </div>
       </div>
     </main>

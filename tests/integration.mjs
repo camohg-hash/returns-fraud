@@ -122,6 +122,11 @@ if(phase==='post'){
   r=await call('GET','/api/v1/health'); ok('API-10: public health shows only ok',JSON.stringify(r.j)==='{"status":"ok"}',JSON.stringify(r.j));
   r=await call('GET','/api/v1/health/details',{key:PK}); ok('API-10: details refused without administrator sign-in',r.s===403,String(r.s));
   r=await call('GET','/api/v1/health/details',{key:PK,hdr:OP}); ok('API-10: administrator sees details',r.s===200&&r.j.active_policy_summary,String(r.s));
+  {const pg=async(u)=>{const x=await fetch(BASE+u);return{s:x.status,t:await x.text()};};
+  let q=await pg('/privacy'); ok('Google: privacy policy opens without sign-in',q.s===200&&/Privacy Policy/.test(q.t)&&/Limited Use/.test(q.t),String(q.s));
+  q=await pg('/terms'); ok('Google: terms of service open without sign-in',q.s===200&&/Terms of Service/.test(q.t),String(q.s));
+  q=await pg('/'); ok('Google: home page describes the app and links the privacy policy',q.s===200&&/href="\/privacy"/.test(q.t)&&/return fraud/i.test(q.t),String(q.s));
+  q=await pg('/tudu-logo-120.png'); ok('Google: 120x120 logo is served',q.s===200,String(q.s));}
   r=await call('GET','/api/tenants'); ok('API-11: shop list needs sign-in',r.s===401,String(r.s));
   r=await call('GET','/api/tenants',{token:T}); ok('API-11: a merchant user with no shop sees no shops',r.s===200&&r.j.tenants.length===0,JSON.stringify(r.j).slice(0,120));
   r=await call('GET','/api/tenants',{token:A}); ok('API-11: administrator sees all shops and key prefixes',r.s===200&&r.j.tenants.length>=2&&r.j.tenants[0].apiKeys[0].keyPrefix,String(r.s));

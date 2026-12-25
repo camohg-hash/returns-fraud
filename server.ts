@@ -51,6 +51,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { checkNewPassword } from './src/server/passwordPolicy.ts';
 import { isMailConfigured, sendEmail } from './src/server/mailer.ts';
 import { GoogleGenAI } from '@google/genai';
+import { registerLegalPages } from './src/server/legalPages.ts';
 import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
 import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from './src/server/transcribe.ts';
 import {
@@ -6050,6 +6051,9 @@ async function startServer() {
     }
     next();
   });
+
+  // Public Privacy Policy and Terms of Service (needed to publish the Google sign-in screen).
+  registerLegalPages(app);
 
   // =========================================================================
   // EMAIL REPORTS (REPORT-01): scheduled reports are sent by the server and every attempt is logged.

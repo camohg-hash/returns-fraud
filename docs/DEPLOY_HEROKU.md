@@ -34,6 +34,8 @@ Set these **before the first deploy**: `VITE_GOOGLE_CLIENT_ID` is built into the
 | `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `MAIL_FROM` | optional: to send invitation and reset emails |
 | `GEMINI_API_KEY` | optional: for the AI features |
 | `SEED_DEMO_MERCHANTS` | `false` to start without demo shops |
+| `LEGAL_OWNER_NAME` | the person or company that runs the service (shown on /privacy and /terms) |
+| `LEGAL_CONTACT_EMAIL` | contact for privacy questions and deletion requests |
 
 Make new secrets for production; never reuse the local ones. A random value:
 
@@ -47,6 +49,11 @@ Check that nothing is missing: `heroku run npm run check:env -a <app-name>`.
 ## 3. Google sign-in
 
 Google Cloud Console, APIs & Services, Credentials, your OAuth client: add `https://<app-name>.herokuapp.com` (and your own domain, if any) under **Authorized JavaScript origins**. No redirect URI is needed.
+
+### Publishing the Google sign-in (Google Auth Platform)
+
+- **Branding:** app name `Tudu Returns Fraud Agent`, logo `public/tudu-logo-120.png` (120x120), home page `https://<app-name>.herokuapp.com/`, privacy policy `https://<app-name>.herokuapp.com/privacy`, terms `https://<app-name>.herokuapp.com/terms`, and the authorized domain.
+- **Audience:** Publish app. The app only asks for email and profile, so no security review is needed; adding a logo means Google checks the branding first (usually a few days).
 
 ## 4. Deploy
 
