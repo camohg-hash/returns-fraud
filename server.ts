@@ -1276,6 +1276,14 @@ async function startServer() {
           next();
           return;
         }
+        // The API console calls this server itself on 127.0.0.1. That call never leaves the machine,
+        // so it is not redirected (a redirect would send it out to the public address without its key).
+        const remote = req.socket.remoteAddress ?? '';
+        const fromThisServer = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+        if (fromThisServer && !req.header('x-forwarded-for')) {
+          next();
+          return;
+        }
         res.redirect(308, `${appUrl}${req.originalUrl}`);
       });
     }
@@ -3854,6 +3862,8 @@ async function startServer() {
       method: params.method,
       headers,
       body: rawBody,
+      // Never follow a redirect: this call carries the master key and must stay on this machine.
+      redirect: 'manual',
     });
     const json = await resp.json().catch(() => ({ error: 'Non-JSON response received.' }));
     return {
