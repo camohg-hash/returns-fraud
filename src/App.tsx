@@ -77,6 +77,7 @@ import { RoleBadge } from './components/AccessControlView';
 import { AdminPanelView } from './components/AdminPanelView';
 import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import { TuduLogo } from './components/TuduLogo';
+import { LandingView } from './components/LandingView';
 import { MfaGateView } from './components/MfaGateView';
 import {
   hydrateInteractionEvents,
@@ -1875,10 +1876,15 @@ function AuthGatedApp() {
 
   if (!authUser || authUser.backendVerified !== true || !authToken) {
     return (
-      <AuthGateView
-        onAuthenticated={handleAuthenticated}
-        pendingQrRequest={pendingQrRequest}
-        initialVerificationRedirect={initialVerificationRedirect}
+      <LandingView
+        signIn={
+          <AuthGateView
+            onAuthenticated={handleAuthenticated}
+            pendingQrRequest={pendingQrRequest}
+            initialVerificationRedirect={initialVerificationRedirect}
+            embedded
+          />
+        }
       />
     );
   }
