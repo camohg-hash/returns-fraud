@@ -151,6 +151,9 @@ import {
   completePasswordReset,
   createInvitation,
   listAdminAlerts,
+  adminAlertId,
+  isAdminAlertRead,
+  markAdminAlertsRead,
   listInvitations,
   previewInvitation,
   requestPasswordReset,
@@ -805,6 +808,14 @@ function extractApiKey(req: Request): string | null {
   const headerKey = req.header('x-api-key')?.trim();
   return headerKey || null;
 }
+
+/** Plain titles for the security events shown in the administrator's alerts. */
+const ADMIN_ALERT_TITLES: Record<string, string> = {
+  account_locked: 'Account locked',
+  ip_blocked: 'Address blocked',
+  invitation_failed: 'Invitation failed',
+  password_reset_requested: 'Password reset requested',
+};
 
 function getConfiguredSecret(name: string): string | null {
   const raw = process.env[name]?.trim();
@@ -2222,12 +2233,66 @@ async function startServer() {
       return;
     }
     const alerts = listAdminAlerts(actor);
+    // One list for the bell's dropdown, newest first, each with a read flag.
+    const items = [
+      ...alerts.pendingAccounts.map((a) => {
+        const id = adminAlertId('pending', `${a.userId}:${a.createdAt}`);
+        return {
+          id,
+          kind: 'pending_account' as const,
+          title: 'Account waiting for approval',
+          detail: `${a.displayName || a.userId}${a.email ? ` (${a.email})` : ''}`,
+          created_at: a.createdAt,
+          read: isAdminAlertRead(id),
+        };
+      }),
+      ...alerts.securityEvents.map((e) => {
+        const id = adminAlertId('event', e.eventId);
+        return {
+          id,
+          kind: 'security_event' as const,
+          title: ADMIN_ALERT_TITLES[e.action] ?? 'Security event',
+          detail: e.summary,
+          created_at: e.createdAt,
+          read: isAdminAlertRead(id),
+        };
+      }),
+    ].sort((a, b) => b.created_at.localeCompare(a.created_at));
     res.json({
       ok: true,
       pending_accounts: alerts.pendingAccounts,
       security_events: alerts.securityEvents,
-      count: alerts.pendingAccounts.length + alerts.securityEvents.length,
+      items,
+      count: items.length,
+      unread_count: items.filter((i) => !i.read).length,
     });
+  });
+
+  app.post('/api/auth/alerts/read', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const body = req.body as { ids?: unknown; all?: unknown };
+    let ids: string[] = [];
+    if (body?.all === true) {
+      const alerts = listAdminAlerts(actor);
+      ids = [
+        ...alerts.pendingAccounts.map((a) => adminAlertId('pending', `${a.userId}:${a.createdAt}`)),
+        ...alerts.securityEvents.map((e) => adminAlertId('event', e.eventId)),
+      ];
+    } else if (Array.isArray(body?.ids)) {
+      ids = body.ids.filter((x): x is string => typeof x === 'string');
+    } else {
+      res.status(400).json({ ok: false, error: 'Send ids (a list) or all: true.' });
+      return;
+    }
+    if (!markAdminAlertsRead(actor, ids)) {
+      res.status(403).json({ ok: false, error: 'Only the administrator can do this.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/verify-google', async (req: Request, res: Response) => {

@@ -2949,6 +2949,34 @@ export function listAdminAlerts(actor: AuthenticatedUser): {
   return { pendingAccounts, securityEvents };
 }
 
+/** Alert ids the administrator has marked as read (saved in the database). */
+const readAdminAlertIds = new Set<string>();
+const MAX_READ_ALERT_IDS = 2000;
+
+export function adminAlertId(kind: 'pending' | 'event', key: string): string {
+  return `${kind}:${key}`;
+}
+
+export function isAdminAlertRead(id: string): boolean {
+  return readAdminAlertIds.has(id);
+}
+
+/** Marks the given alert ids as read. Only the administrator may do this. */
+export function markAdminAlertsRead(actor: AuthenticatedUser, ids: string[]): boolean {
+  if (!isPlatformAdminActor(actor)) return false;
+  for (const raw of ids.slice(0, 200)) {
+    const id = String(raw ?? '').trim().slice(0, 200);
+    if (/^(pending|event):/.test(id)) readAdminAlertIds.add(id);
+  }
+  // Keep the newest ids only, so the saved list cannot grow without end.
+  while (readAdminAlertIds.size > MAX_READ_ALERT_IDS) {
+    const oldest = readAdminAlertIds.values().next().value;
+    if (oldest === undefined) break;
+    readAdminAlertIds.delete(oldest);
+  }
+  return true;
+}
+
 export function authorizePermission(
   user: AuthenticatedUser | null,
   permission: RbacPermission
@@ -3258,6 +3286,14 @@ export function resetRbacStoreForTests(): void {
 // DATABASE PERSISTENCE (accounts, sessions, audit trail). See db.ts.
 // =========================================================================
 export function registerAuthPersistence(): void {
+  registerValue<string[]>({
+    key: 'admin_alerts_read',
+    read: () => Array.from(readAdminAlertIds),
+    hydrate: (v) => {
+      readAdminAlertIds.clear();
+      for (const id of Array.isArray(v) ? v : []) if (typeof id === 'string') readAdminAlertIds.add(id);
+    },
+  });
   registerCollection<StoredAccount>({
     table: 'accounts',
     id: (a) => a.userId,

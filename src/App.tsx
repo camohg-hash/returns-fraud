@@ -5,7 +5,6 @@ import {
   ClipboardList,
   FlaskConical,
   Image as ImageIcon,
-  Bell,
   Keyboard,
   ListChecks,
   Lock,
@@ -78,6 +77,7 @@ import { AdminPanelView } from './components/AdminPanelView';
 import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import { TuduLogo } from './components/TuduLogo';
 import { LandingView } from './components/LandingView';
+import { NotificationBell } from './components/NotificationBell';
 import { MfaGateView } from './components/MfaGateView';
 import {
   hydrateInteractionEvents,
@@ -549,29 +549,6 @@ function WorkspaceApp({
   const myShopId = (authUser.storeId || '').trim().toLowerCase();
 
   // Admin alerts: accounts waiting for approval and recent security events (locks, blocked addresses, bad invitation codes).
-  const [alertCount, setAlertCount] = useState(0);
-  useEffect(() => {
-    if (!isAdmin || !authToken) return;
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const res = await fetch('/api/auth/alerts', {
-          headers: { Authorization: `Bearer ${authToken}`, 'X-Requested-With': 'ReturnsFraudConsole' },
-        });
-        if (!res.ok) return;
-        const data = (await res.json()) as { count?: number };
-        if (!cancelled) setAlertCount(typeof data.count === 'number' ? data.count : 0);
-      } catch {
-        // Ignore: the badge simply stays as it was.
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), 60_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [isAdmin, authToken]);
 
   // Ensure activeView is always permitted for the user's current authority
   useEffect(() => {
@@ -1448,21 +1425,8 @@ function WorkspaceApp({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={() => navigateToView('admin_panel')}
-                title={alertCount > 0 ? `${alertCount} item(s) need your attention` : 'No new alerts'}
-                aria-label={`Admin alerts: ${alertCount}`}
-                className="relative h-7 w-7 inline-flex items-center justify-center text-neutral-400 hover:text-white bg-neutral-950 border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
-              >
-                <Bell size={13} />
-                {alertCount > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 text-[9px] font-semibold leading-4 text-white bg-pink-600 rounded-full text-center">
-                    {alertCount > 9 ? '9+' : alertCount}
-                  </span>
-                )}
-              </button>
+            {isAdmin && authToken && (
+              <NotificationBell token={authToken} onOpenItem={() => navigateToView('admin_panel')} />
             )}
             {isAdmin ? (
               activeView !== 'admin_panel' && (

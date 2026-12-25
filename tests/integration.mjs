@@ -142,6 +142,12 @@ if(phase==='post'){
   let a1=await cget(A,'/api/v1/signals'); let a2=await cget(A,'/api/v1/signals'); let b1=await cget(AN,'/api/v1/signals');
   const ra1=Number(a1.h.get('x-ratelimit-remaining')), ra2=Number(a2.h.get('x-ratelimit-remaining')), rb1=Number(b1.h.get('x-ratelimit-remaining'));
   // The bucket refills over time, so two quick calls may show the same count; the other person's bucket must still be fuller.
+  // ---- notifications (bell dropdown)
+  {
+  let n=await call('GET','/api/auth/alerts',{token:A}); ok('notifications: list has items with id and read flag',n.s===200&&Array.isArray(n.j.items)&&typeof n.j.unread_count==='number'&&n.j.items.every(i=>i.id&&typeof i.read==='boolean'),JSON.stringify([n.s,n.j.unread_count,(n.j.items||[]).length]));
+  let m=await call('POST','/api/auth/alerts/read',{token:T,body:{all:true}}); ok('notifications: only the administrator can mark them read',m.s===403,String(m.s));
+  m=await call('POST','/api/auth/alerts/read',{token:A,body:{}}); ok('notifications: bad request refused',m.s===400,String(m.s));
+  m=await call('POST','/api/auth/alerts/read',{token:A,body:{all:true}}); n=await call('GET','/api/auth/alerts',{token:A}); ok('notifications: mark all as read leaves none unread',m.s===200&&n.j.unread_count===0&&n.j.items.every(i=>i.read),JSON.stringify([m.s,n.j.unread_count]));}
   ok('console: each signed-in person has their own rate limit',ra2<=ra1&&rb1>ra2,[ra1,ra2,rb1].join(','));
   const q1=mk({merchant_id:ss.id}), q2=mk({merchant_id:ss.id});
   await call('POST','/api/v1/returns/batch',{key:ss.key,body:[q1,q2],hdr:hk()});
