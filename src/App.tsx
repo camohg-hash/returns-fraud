@@ -1344,73 +1344,61 @@ function WorkspaceApp({
         })}
       </nav>
 
-      {/* Signed-in operator footer & Sign Out */}
-      <div className="p-3 border-t border-neutral-800 space-y-2.5">
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-white truncate">
+      {/* Signed-in person, role, and Sign Out. Alerts live in the top bar. */}
+      <div className="p-3 border-t border-neutral-800 space-y-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div
+            aria-hidden="true"
+            className="w-8 h-8 shrink-0 rounded-full bg-pink-500/15 border border-pink-500/30 text-pink-300 text-[11px] font-semibold flex items-center justify-center uppercase"
+          >
+            {(authUser.displayName || authUser.userId)
+              .split(/\s+/)
+              .filter(Boolean)
+              .slice(0, 2)
+              .map((part) => part[0])
+              .join('')}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-medium text-white truncate" title={authUser.displayName}>
               {authUser.displayName}
             </div>
-            <div className="text-[11px] font-mono text-neutral-500 truncate">
-              {isAdmin ? authUser.userId : (authUser.email ?? authUser.userId)}
+            <div
+              className="text-[11px] font-mono text-neutral-500 truncate"
+              title={authUser.email ?? authUser.userId}
+            >
+              {authUser.email ?? authUser.userId}
             </div>
           </div>
         </div>
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <RoleBadge role={authUser.role} />
-            {isAdmin && (
-              <span className="text-[10px] font-mono uppercase tracking-wider text-pink-400 truncate">
-                Admin
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={() => navigateToView('admin_panel')}
-                title={alertCount > 0 ? `${alertCount} item(s) need your attention` : 'No new alerts'}
-                aria-label={`Admin alerts: ${alertCount}`}
-                className="relative p-1.5 text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
-              >
-                <Bell size={13} />
-                {alertCount > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 text-[9px] font-semibold leading-4 text-white bg-pink-600 rounded-full text-center">
-                    {alertCount > 9 ? '9+' : alertCount}
-                  </span>
-                )}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onOpenQrCodeApproval}
-              title="Approve QR sign-in code"
-              aria-label="Approve QR sign-in code"
-              className="p-1.5 text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
-            >
-              <QrCode size={13} />
-            </button>
-            <button
-              type="button"
-              onClick={() => setHelpOpen(true)}
-              title="Keyboard shortcuts (?)"
-              aria-label="Open keyboard shortcuts"
-              className="p-1.5 text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
-            >
-              <Keyboard size={13} />
-            </button>
-          </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <RoleBadge role={authUser.role} />
+          {isAdmin && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium text-pink-300 bg-pink-500/10 border border-pink-500/30 rounded-md">
+              <ShieldCheck size={10} aria-hidden="true" />
+              Admin
+            </span>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={() => void onSignOut()}
-          disabled={signingOut}
-          className="w-full h-8 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
-        >
-          <LogOut size={13} aria-hidden="true" />
-          <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void onSignOut()}
+            disabled={signingOut}
+            className="flex-1 h-8 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
+          >
+            <LogOut size={13} aria-hidden="true" />
+            <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenQrCodeApproval}
+            title="Approve QR sign-in code"
+            aria-label="Approve QR sign-in code"
+            className="w-8 h-8 shrink-0 inline-flex items-center justify-center text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
+          >
+            <QrCode size={13} />
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -1460,6 +1448,22 @@ function WorkspaceApp({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => navigateToView('admin_panel')}
+                title={alertCount > 0 ? `${alertCount} item(s) need your attention` : 'No new alerts'}
+                aria-label={`Admin alerts: ${alertCount}`}
+                className="relative h-7 w-7 inline-flex items-center justify-center text-neutral-400 hover:text-white bg-neutral-950 border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
+              >
+                <Bell size={13} />
+                {alertCount > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 text-[9px] font-semibold leading-4 text-white bg-pink-600 rounded-full text-center">
+                    {alertCount > 9 ? '9+' : alertCount}
+                  </span>
+                )}
+              </button>
+            )}
             {isAdmin ? (
               activeView !== 'admin_panel' && (
                 <button
