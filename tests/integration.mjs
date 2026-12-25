@@ -126,9 +126,9 @@ if(phase==='post'){
   let q=await pg('/privacy'); ok('Google: privacy policy opens without sign-in',q.s===200&&/Privacy Policy/.test(q.t)&&/Limited Use/.test(q.t),String(q.s));
   q=await pg('/terms'); ok('Google: terms of service open without sign-in',q.s===200&&/Terms of Service/.test(q.t),String(q.s));
   q=await pg('/'); ok('Google: home page describes the app and links the privacy policy',q.s===200&&/href="\/privacy"/.test(q.t)&&/return fraud/i.test(q.t),String(q.s));
-  q=await pg('/tudu-logo-120.png'); ok('Google: 120x120 logo is served',q.s===200,String(q.s));
-  q=await pg('/'); ok('Google: home page shows the logo',/src="\/tudu-logo\.png"/.test(q.t),'');
-  q=await pg('/privacy'); ok('Google: privacy page shows the logo',/src="\/tudu-logo\.png"/.test(q.t),'');}
+  q=await pg('/Tudu%20Pink%20Glow%20Logo.png'); ok('Google: logo is served',q.s===200,String(q.s));
+  q=await pg('/'); ok('Google: home page shows the logo',q.t.includes('src="/Tudu%20Pink%20Glow%20Logo.png"'),'');
+  q=await pg('/privacy'); ok('Google: privacy page shows the logo',q.t.includes('src="/Tudu%20Pink%20Glow%20Logo.png"'),'');}
   r=await call('GET','/api/tenants'); ok('API-11: shop list needs sign-in',r.s===401,String(r.s));
   r=await call('GET','/api/tenants',{token:T}); ok('API-11: a merchant user with no shop sees no shops',r.s===200&&r.j.tenants.length===0,JSON.stringify(r.j).slice(0,120));
   r=await call('GET','/api/tenants',{token:A}); ok('API-11: administrator sees all shops and key prefixes',r.s===200&&r.j.tenants.length>=2&&r.j.tenants[0].apiKeys[0].keyPrefix,String(r.s));

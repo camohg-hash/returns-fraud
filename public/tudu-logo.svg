@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <title>Tudu Returns Fraud Agent</title>
-  <rect width="512" height="512" rx="112" fill="#EC4899"/>
-  <!-- shield with a tick: returns checked for fraud -->
-  <path d="M256 70 L346 104 V170 C346 226 308 262 256 282 C204 262 166 226 166 170 V104 Z" fill="#000000"/>
-  <path d="M214 172 L246 204 L302 146" fill="none" stroke="#EC4899" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- wordmark -->
-  <text x="256" y="420" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="150" font-weight="800" letter-spacing="-6" fill="#000000">tudu</text>
-</svg>

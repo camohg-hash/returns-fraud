@@ -34,22 +34,13 @@ export function TuduLogo({
       className={`inline-flex items-center select-none ${styles.gap} ${className}`}
       aria-label="Tudu"
     >
+      {/* The logo image already contains the word "Tudu", so it is shown on its own. */}
       <img
-        src="/tudu-logo.png"
-        alt=""
-        width={styles.icon}
-        height={styles.icon}
-        className="shrink-0 block rounded-[22%]"
-        aria-hidden="true"
+        src="/Tudu%20Pink%20Glow%20Logo.png"
+        alt={showWordmark ? 'Tudu' : ''}
+        style={{ height: styles.icon * 2.2, width: 'auto' }}
+        className="shrink-0 block"
       />
-
-      {showWordmark && (
-        <span
-          className={`font-display font-semibold tracking-[-0.035em] text-white leading-none ${styles.text}`}
-        >
-          Tudu
-        </span>
-      )}
     </div>
   );
 }
