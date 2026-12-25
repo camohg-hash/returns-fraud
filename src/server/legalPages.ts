@@ -42,7 +42,7 @@ function page(title: string, body: string): string {
   body { margin: 0; background: #fff; color: #171717; font: 16px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width: 46rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
   header { display: flex; align-items: center; gap: .75rem; margin-bottom: 2rem; }
-  header img { width: 36px; height: 36px; }
+  header img { width: 48px; height: 48px; border-radius: 11px; }
   header a { color: inherit; text-decoration: none; font-weight: 600; }
   h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 .25rem; }
   h2 { font-size: 1.2rem; margin: 2rem 0 .5rem; }
@@ -55,7 +55,7 @@ function page(title: string, body: string): string {
 </head>
 <body>
 <main>
-<header><img src="/tudu-icon.svg" alt="" /><a href="/">${APP_NAME}</a></header>
+<header><img src="/tudu-logo.png" alt="Tudu logo" /><a href="/">${APP_NAME}</a></header>
 ${body}
 <footer><a href="/">Home</a><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a></footer>
 </main>
