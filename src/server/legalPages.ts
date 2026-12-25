@@ -37,7 +37,7 @@ function page(title: string, body: string): string {
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${escapeHtml(title)} | ${APP_NAME}</title>
-<link rel="icon" type="image/png" href="/Tudu%20Pink%20Glow%20Logo.png" />
+<link rel="icon" type="image/png" href="/tudu-tab-icon.png" />
 <style>
   body { margin: 0; background: #fff; color: #171717; font: 16px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width: 46rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
