@@ -3270,7 +3270,9 @@ export function runFraudAgentTestSuite(config?: Partial<RuleConfig>): TestCaseRe
         queueCtx
       );
       const viewSwitchValid =
-        VIEW_SHORTCUT_BINDINGS.length === 9 &&
+        VIEW_SHORTCUT_BINDINGS.length === 8 &&
+        getViewShortcutBinding('images')?.keys === 'Ctrl+7' &&
+        getViewShortcutBinding('admin_panel')?.keys === 'Ctrl+8' &&
         getViewShortcutBinding('queue')?.keys === 'Ctrl+1' &&
         getViewShortcutBinding('risk_overview')?.keys === 'Ctrl+2' &&
         ctrl1?.type === 'switch_view' &&

@@ -36,15 +36,15 @@ export interface ShortcutCatalogEntry {
 }
 
 export const VIEW_SHORTCUT_BINDINGS: readonly ViewShortcutBinding[] = [
+  // Numbered in the order the views appear in the sidebar. Email Reports and Rules are tabs of the Admin Panel.
   { digit: '1', view: 'queue', label: 'Review Queue', keys: 'Ctrl+1', compactKeys: '^1' },
   { digit: '2', view: 'risk_overview', label: 'Risk Overview', keys: 'Ctrl+2', compactKeys: '^2' },
-  { digit: '3', view: 'email_reports', label: 'Email Reports (Admin)', keys: 'Ctrl+3', compactKeys: '^3' },
-  { digit: '4', view: 'audit_logs', label: 'Audit Logs', keys: 'Ctrl+4', compactKeys: '^4' },
-  { digit: '5', view: 'events_hub', label: 'Event Hub', keys: 'Ctrl+5', compactKeys: '^5' },
-  { digit: '6', view: 'abuse_refund', label: 'Abuse & Refund Intel', keys: 'Ctrl+6', compactKeys: '^6' },
-  { digit: '7', view: 'evaluator', label: 'Live Simulator', keys: 'Ctrl+7', compactKeys: '^7' },
-  { digit: '8', view: 'rules', label: 'Rules & Tests (Admin)', keys: 'Ctrl+8', compactKeys: '^8' },
-  { digit: '9', view: 'admin_panel', label: 'Admin Panel', keys: 'Ctrl+9', compactKeys: '^9' },
+  { digit: '3', view: 'abuse_refund', label: 'Abuse & Refund Intel', keys: 'Ctrl+3', compactKeys: '^3' },
+  { digit: '4', view: 'events_hub', label: 'Event Hub', keys: 'Ctrl+4', compactKeys: '^4' },
+  { digit: '5', view: 'evaluator', label: 'Live Simulator', keys: 'Ctrl+5', compactKeys: '^5' },
+  { digit: '6', view: 'audit_logs', label: 'Audit Logs', keys: 'Ctrl+6', compactKeys: '^6' },
+  { digit: '7', view: 'images', label: 'Evidence Studio', keys: 'Ctrl+7', compactKeys: '^7' },
+  { digit: '8', view: 'admin_panel', label: 'Admin Panel', keys: 'Ctrl+8', compactKeys: '^8' },
 ] as const;
 
 const VIEW_BY_DIGIT = new Map<string, ViewShortcutBinding>(
