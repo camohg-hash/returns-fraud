@@ -118,6 +118,8 @@ interface AuthGateViewProps {
     options?: { viaQr?: boolean }
   ) => void;
   pendingQrRequest?: PendingQrAuthRequest | null;
+  /** Clicking the logo opens the public home page. */
+  onShowHome?: () => void;
   initialVerificationRedirect?: EmailVerificationRedirectState | null;
 }
 
@@ -165,6 +167,7 @@ export function AuthGateView({
   onAuthenticated,
   pendingQrRequest,
   initialVerificationRedirect = null,
+  onShowHome,
 }: AuthGateViewProps) {
   const [, setAdminEmailLoaded] = useState(MERCHANT_VERIFICATION_EMAIL);
   useEffect(() => {
@@ -787,7 +790,13 @@ export function AuthGateView({
     <main ref={formRoot} className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
       <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6">
         <div className="flex justify-center mb-5">
-          <TuduLogo size="md" />
+          {onShowHome ? (
+            <button type="button" onClick={onShowHome} title="Go to the home page" aria-label="Tudu home page" className="cursor-pointer">
+              <TuduLogo size="md" />
+            </button>
+          ) : (
+            <TuduLogo size="md" />
+          )}
         </div>
 
         {pendingQrRequest && (

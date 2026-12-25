@@ -1688,11 +1688,8 @@ function AuthGatedApp() {
   const [authUser, setAuthUser] = useState<AuthenticatedUser | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
-  const [showLanding, setShowLanding] = useState(() => {
-    if (typeof window === 'undefined') return true;
-    const p = new URLSearchParams(window.location.search);
-    return !(p.has('reset') || p.has('invite') || p.has('qr_auth'));
-  });
+  // The sign-in page comes first; its logo opens the public home page.
+  const [showLanding, setShowLanding] = useState(false);
   const [pendingQrRequest, setPendingQrRequest] = useState<PendingQrAuthRequest | null>(() =>
     readPendingQrRequestFromUrl()
   );
@@ -1880,8 +1877,7 @@ function AuthGatedApp() {
   }
 
   if (!authUser || authUser.backendVerified !== true || !authToken) {
-    // Visitors see the home page first; links from emails and QR approvals go straight to sign-in.
-    if (showLanding && !pendingQrRequest && !initialVerificationRedirect) {
+    if (showLanding) {
       return (
         <LandingView
           onSignIn={() => {
@@ -1896,6 +1892,10 @@ function AuthGatedApp() {
         onAuthenticated={handleAuthenticated}
         pendingQrRequest={pendingQrRequest}
         initialVerificationRedirect={initialVerificationRedirect}
+        onShowHome={() => {
+          setShowLanding(true);
+          window.scrollTo(0, 0);
+        }}
       />
     );
   }
