@@ -35,11 +35,11 @@ export function TuduLogo({
       aria-label="Tudu"
     >
       <img
-        src="/tudu-icon.svg"
+        src="/tudu-logo.png"
         alt=""
         width={styles.icon}
         height={styles.icon}
-        className="shrink-0 block"
+        className="shrink-0 block rounded-[22%]"
         aria-hidden="true"
       />
 
