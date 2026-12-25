@@ -118,8 +118,6 @@ interface AuthGateViewProps {
     options?: { viaQr?: boolean }
   ) => void;
   pendingQrRequest?: PendingQrAuthRequest | null;
-  /** Shown inside the landing page: no full-screen frame around the sign-in box. */
-  embedded?: boolean;
   initialVerificationRedirect?: EmailVerificationRedirectState | null;
 }
 
@@ -167,11 +165,7 @@ export function AuthGateView({
   onAuthenticated,
   pendingQrRequest,
   initialVerificationRedirect = null,
-  embedded = false,
 }: AuthGateViewProps) {
-  const shellClass = embedded
-    ? 'w-full text-neutral-100'
-    : 'min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4';
   const [, setAdminEmailLoaded] = useState(MERCHANT_VERIFICATION_EMAIL);
   useEffect(() => {
     void adminEmailReady.then(() => setAdminEmailLoaded(MERCHANT_VERIFICATION_EMAIL));
@@ -728,7 +722,7 @@ export function AuthGateView({
       method: verificationRedirect.method,
     });
     return (
-      <main className={shellClass}>
+      <main className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
         <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6 space-y-4">
           <div className="flex justify-center mb-2">
             <TuduLogo size="md" />
@@ -790,8 +784,8 @@ export function AuthGateView({
   }
 
   return (
-    <main ref={formRoot} className={shellClass}>
-      <div className={`w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6 ${embedded ? 'shadow-2xl shadow-pink-500/10' : ''}`}>
+    <main ref={formRoot} className="min-h-screen bg-black text-neutral-100 flex items-center justify-center p-4">
+      <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6">
         <div className="flex justify-center mb-5">
           <TuduLogo size="md" />
         </div>

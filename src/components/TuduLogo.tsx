@@ -39,7 +39,7 @@ export function TuduLogo({
         src="/Tudu%20Pink%20Glow%20Logo.png"
         alt={showWordmark ? 'Tudu' : ''}
         style={{ height: styles.icon * 2.2, width: 'auto' }}
-        className="shrink-0 block mix-blend-lighten"
+        className="shrink-0 block"
       />
     </div>
   );

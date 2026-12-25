@@ -1,4 +1,3 @@
-import type { ReactNode } from 'react';
 import {
   ArrowRight,
   Gauge,
@@ -14,13 +13,12 @@ import {
   Inbox,
   Scale,
 } from 'lucide-react';
-import { TuduLogo } from './TuduLogo';
 
 /**
- * Public home page shown before sign-in. The sign-in box sits in the first section,
- * so people can sign in straight away; the rest explains what Tudu does.
+ * Public home page shown first to visitors who are not signed in.
+ * "Sign in" and "Get started" open the normal sign-in page.
  */
-export function LandingView({ signIn }: { signIn: ReactNode }) {
+export function LandingView({ onSignIn }: { onSignIn: () => void }) {
   return (
     <div className="relative min-h-screen overflow-x-hidden bg-black text-neutral-100 font-sans">
       {/* soft pink glow behind the first section */}
@@ -30,19 +28,20 @@ export function LandingView({ signIn }: { signIn: ReactNode }) {
       />
 
       <header className="relative max-w-6xl mx-auto px-5 h-16 flex items-center justify-between">
-        <TuduLogo size="sm" />
+        <Logo />
         <nav className="hidden md:flex items-center gap-7 text-sm text-neutral-400">
           <a href="#how" className="hover:text-white transition-colors">How it works</a>
           <a href="#features" className="hover:text-white transition-colors">Features</a>
           <a href="#security" className="hover:text-white transition-colors">Security</a>
           <a href="#developers" className="hover:text-white transition-colors">Developers</a>
         </nav>
-        <a
-          href="#sign-in"
-          className="h-9 px-4 inline-flex items-center text-sm font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors"
+        <button
+          type="button"
+          onClick={onSignIn}
+          className="h-9 px-4 inline-flex items-center text-sm font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors cursor-pointer"
         >
           Sign in
-        </a>
+        </button>
       </header>
 
       {/* ---- Hero ---- */}
@@ -73,11 +72,24 @@ export function LandingView({ signIn }: { signIn: ReactNode }) {
               </li>
             ))}
           </ul>
+          <div className="mt-8 flex flex-wrap gap-3">
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="h-11 px-5 inline-flex items-center gap-2 text-sm font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors cursor-pointer"
+            >
+              Sign in <ArrowRight size={16} aria-hidden="true" />
+            </button>
+            <a
+              href="#how"
+              className="h-11 px-5 inline-flex items-center text-sm font-semibold text-white border border-neutral-700 rounded-md hover:border-neutral-400 transition-colors"
+            >
+              See how it works
+            </a>
+          </div>
         </div>
 
-        <div id="sign-in" className="min-w-0 scroll-mt-24 w-full max-w-sm mx-auto lg:ml-auto">
-          {signIn}
-        </div>
+        <SampleDecision />
       </section>
 
       {/* ---- How it works ---- */}
@@ -193,19 +205,20 @@ export function LandingView({ signIn }: { signIn: ReactNode }) {
               <h2 className="font-display text-2xl font-bold text-white">Ready to protect your refunds?</h2>
               <p className="mt-2 text-sm text-neutral-400">Sign in, or create an account with your shop ID and wait for approval.</p>
             </div>
-            <a
-              href="#sign-in"
-              className="h-11 px-5 inline-flex items-center gap-2 text-sm font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors shrink-0"
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="h-11 px-5 inline-flex items-center gap-2 text-sm font-semibold text-black bg-white rounded-md hover:bg-neutral-200 transition-colors shrink-0 cursor-pointer"
             >
               Get started <ArrowRight size={16} aria-hidden="true" />
-            </a>
+            </button>
           </div>
         </div>
       </section>
 
       <footer className="border-t border-neutral-900">
         <div className="max-w-6xl mx-auto px-5 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-neutral-500">
-          <TuduLogo size="sm" />
+          <Logo />
           <div className="flex items-center gap-5">
             <a href="/privacy" className="hover:text-white transition-colors">Privacy Policy</a>
             <a href="/terms" className="hover:text-white transition-colors">Terms of Service</a>
@@ -222,6 +235,64 @@ function SectionTitle({ kicker, title, align = 'center' }: { kicker: string; tit
     <div className={align === 'center' ? 'text-center max-w-2xl mx-auto' : ''}>
       <div className="text-xs font-semibold uppercase tracking-[0.18em] text-pink-500">{kicker}</div>
       <h2 className="mt-3 font-display text-3xl sm:text-4xl font-bold tracking-tight text-white">{title}</h2>
+    </div>
+  );
+}
+
+function Logo() {
+  return (
+    <img
+      src="/Tudu%20Pink%20Glow%20Logo.png"
+      alt="Tudu"
+      style={{ height: 56, width: 'auto' }}
+      className="block mix-blend-lighten"
+    />
+  );
+}
+
+/** An example of what the team sees for a risky return (illustration only). */
+function SampleDecision() {
+  const reasons = ['Serial returner: 6 returns in 30 days', 'Item worn, tags removed', 'Return after a sale ended'];
+  return (
+    <div className="min-w-0 w-full max-w-md mx-auto lg:ml-auto">
+      <div className="p-6 bg-neutral-950 border border-neutral-800 rounded-2xl shadow-2xl shadow-pink-500/10">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-[11px] uppercase tracking-[0.16em] text-neutral-500">Return</div>
+            <div className="mt-1 font-mono text-sm text-white">R-1042 · Silk dress</div>
+          </div>
+          <span className="px-2.5 py-1 text-[11px] font-semibold text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-full">
+            Manual review
+          </span>
+        </div>
+
+        <div className="mt-6">
+          <div className="flex items-baseline justify-between">
+            <span className="text-xs text-neutral-400">Risk score</span>
+            <span className="font-display text-3xl font-bold text-white">72</span>
+          </div>
+          <div className="mt-2 h-2 rounded-full bg-neutral-800 overflow-hidden">
+            <div className="h-full w-[72%] rounded-full bg-gradient-to-r from-pink-500 to-amber-400" />
+          </div>
+        </div>
+
+        <div className="mt-6 text-xs text-neutral-400">Why it was flagged</div>
+        <ul className="mt-2 space-y-2">
+          {reasons.map((r) => (
+            <li key={r} className="flex items-center gap-2 text-sm text-neutral-200">
+              <span className="w-1.5 h-1.5 rounded-full bg-pink-500 shrink-0" aria-hidden="true" />
+              {r}
+            </li>
+          ))}
+        </ul>
+
+        <div className="mt-6 grid grid-cols-3 gap-2 text-xs font-semibold">
+          <span className="h-9 inline-flex items-center justify-center rounded-md bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">Approve</span>
+          <span className="h-9 inline-flex items-center justify-center rounded-md bg-amber-500/10 text-amber-300 border border-amber-500/30">Review</span>
+          <span className="h-9 inline-flex items-center justify-center rounded-md bg-red-500/10 text-red-300 border border-red-500/30">Deny</span>
+        </div>
+      </div>
+      <p className="mt-3 text-center text-[11px] text-neutral-600">Example only</p>
     </div>
   );
 }
