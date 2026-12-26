@@ -1,6 +1,7 @@
 import { describeGeminiError, type GeminiFailure } from '../engine/geminiErrors.ts';
 
-export const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+// Low-cost model by default (it accepts audio). Change it with GEMINI_TRANSCRIBE_MODEL.
+export const TRANSCRIBE_MODEL = (process.env.GEMINI_TRANSCRIBE_MODEL ?? '').trim() || 'gemini-3.5-flash-lite';
 const PROMPT =
   'Transcribe this fraud analyst investigation note accurately into plain text with standard punctuation. Return only the transcribed words with no preamble or commentary.';
 
@@ -22,7 +23,7 @@ export async function transcribeAudio(
   try {
     const response = await ai.models.generateContent({
       model: TRANSCRIBE_MODEL,
-      contents: { parts: [{ inlineData: { mimeType: audio.mimeType, data: audio.audioBase64 } }, { text: PROMPT }] },
+      contents: [{ role: 'user', parts: [{ inlineData: { mimeType: audio.mimeType, data: audio.audioBase64 } }, { text: PROMPT }] }],
     });
     const text = (response.text ?? '').trim();
     return text ? { ok: true, text } : { ok: false, empty: true };

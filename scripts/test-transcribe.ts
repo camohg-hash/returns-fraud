@@ -1,6 +1,6 @@
 // AI-04 test: a short audio clip goes through the real transcription code with a pretend Google client.
 // Run with:  npm run test:ai
-import { transcribeAudio, type GeminiLike } from '../src/server/transcribe.ts';
+import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from '../src/server/transcribe.ts';
 import { validateAudioTranscriptionPayload } from '../src/engine/voiceDictation.ts';
 
 // 0.1 second of silence as a real WAV file (8 kHz, 16-bit mono).
@@ -30,7 +30,8 @@ let seen: unknown;
 const good: GeminiLike = { models: { generateContent: async (req) => { seen = req; return { text: ' Box arrived empty. ' }; } } };
 let r = await run(good, 'v1beta');
 ok('good answer is returned trimmed', r.ok && r.text === 'Box arrived empty.');
-ok('audio and model are sent to Google', JSON.stringify(seen).includes('gemini-3.5-transcribe') && JSON.stringify(seen).includes('audio/wav'));
+ok('audio and model are sent to Google', JSON.stringify(seen).includes(TRANSCRIBE_MODEL) && JSON.stringify(seen).includes('audio/wav'));
+ok('message is sent with role user (Vertex AI needs it)', JSON.stringify(seen).includes('"role":"user"'));
 
 r = await run({ models: { generateContent: async () => ({ text: '  ' }) } });
 ok('silence gives "empty", not an error', !r.ok && !!r.empty);

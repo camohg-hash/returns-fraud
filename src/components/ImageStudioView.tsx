@@ -468,7 +468,7 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
 
         <div className="px-5 py-3 bg-black/50 flex items-center justify-between text-xs text-neutral-400">
           <span>Model</span>
-          <span className="font-mono text-neutral-200">gemini-nano-banana-2.1</span>
+          <span className="font-mono text-neutral-200">Gemini Flash Lite Image</span>
         </div>
       </section>
 
@@ -530,7 +530,7 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
             <div className="text-center space-y-2">
               <Loader2 size={24} className="animate-spin text-neutral-400 mx-auto" aria-hidden="true" />
               <p className="text-sm font-medium text-neutral-100">
-                Rendering with gemini-nano-banana-2.1...
+                Rendering with Gemini Flash Lite Image...
               </p>
               <p className="text-xs text-neutral-500 font-mono">
                 {aspectRatio} · {imageSize}

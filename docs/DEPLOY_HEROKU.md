@@ -33,7 +33,9 @@ Set these **before the first deploy**: `VITE_GOOGLE_CLIENT_ID` is built into the
 | `BILLING_GRACE_DAYS` | optional: days after a shop's paid period ends before it is blocked (default 0) |
 | `GOOGLE_CLIENT_ID` / `VITE_GOOGLE_CLIENT_ID` | the same Google OAuth Client ID in both |
 | `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `MAIL_FROM` | optional: to send invitation and reset emails |
-| `GEMINI_API_KEY` | optional: for the AI features |
+| `GEMINI_API_KEY` | optional: for the AI features (image studio and voice notes) |
+| `GOOGLE_CLOUD_PROJECT` | optional: the Google Cloud project ID to use Vertex AI, billed to that project's Cloud billing account. Leave unset to use the Gemini API (AI Studio prepaid credit) |
+| `GEMINI_IMAGE_MODEL`, `GEMINI_TRANSCRIBE_MODEL` | optional: default to the low-cost `gemini-3.1-flash-lite-image` and `gemini-3.5-flash-lite` |
 | `SEED_DEMO_MERCHANTS` | `false` to start without demo shops |
 | `LEGAL_OWNER_NAME` | the person or company that runs the service (shown on /privacy and /terms) |
 | `LEGAL_CONTACT_EMAIL` | contact for privacy questions and deletion requests |

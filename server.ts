@@ -626,13 +626,31 @@ function emitUnifiedReturnEvent(params: {
   return envelope;
 }
 
-// Google serves these models only on the v1beta API. Change it with GEMINI_API_VERSION if that ever changes.
-const GEMINI_API_VERSION = (process.env.GEMINI_API_VERSION ?? '').trim() || GEMINI_API_VERSION_DEFAULT;
+// Two ways to reach Google's AI models, chosen by GOOGLE_CLOUD_PROJECT:
+// - set: Vertex AI (the Agent Platform API), billed to the project's Google Cloud billing account.
+// - not set: the Gemini API (AI Studio), billed to AI Studio prepaid credit.
+const VERTEX_PROJECT = (process.env.GOOGLE_CLOUD_PROJECT ?? '').trim();
+const VERTEX_LOCATION = (process.env.GOOGLE_CLOUD_LOCATION ?? '').trim() || 'global';
+const USE_VERTEX = VERTEX_PROJECT.length > 0;
+// Vertex AI serves these models on v1; the Gemini API only on v1beta. GEMINI_API_VERSION overrides both.
+const GEMINI_API_VERSION =
+  (process.env.GEMINI_API_VERSION ?? '').trim() || (USE_VERTEX ? 'v1' : GEMINI_API_VERSION_DEFAULT);
+// Low-cost models by default. Change them with GEMINI_IMAGE_MODEL / GEMINI_TRANSCRIBE_MODEL.
+const IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL ?? '').trim() || 'gemini-3.1-flash-lite-image';
 
 function createGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
+  }
+  if (USE_VERTEX) {
+    return new GoogleGenAI({
+      vertexai: true,
+      project: VERTEX_PROJECT,
+      location: VERTEX_LOCATION,
+      apiKey,
+      httpOptions: { apiVersion: GEMINI_API_VERSION },
+    });
   }
   return new GoogleGenAI({
     apiKey,
@@ -6095,7 +6113,7 @@ async function startServer() {
     );
   });
 
-  // Server-Side Image Creation & Editing Route (gemini-nano-banana-2.1)
+  // Server-Side Image Creation & Editing Route (IMAGE_MODEL, a low-cost Gemini image model by default)
   app.post('/api/images/generate', async (req: Request, res: Response) => {
     try {
       const ai = createGeminiClient();
@@ -6190,8 +6208,9 @@ async function startServer() {
       parts.push({ text: hardened.wrappedUserPrompt });
 
       const response = await ai.models.generateContent({
-        model: 'gemini-nano-banana-2.1',
-        contents: { parts },
+        model: IMAGE_MODEL,
+        // Vertex AI needs the role on every message; the Gemini API accepts it too.
+        contents: [{ role: 'user', parts }],
         config: {
           systemInstruction: hardened.systemInstruction,
           imageConfig: {
@@ -6239,14 +6258,14 @@ async function startServer() {
         imageDataUrl,
         mimeType: outputMime,
         textResponse: safeTextResponse,
-        model: 'gemini-nano-banana-2.1',
+        model: IMAGE_MODEL,
         aspectRatio,
         imageSize,
       });
     } catch (err: unknown) {
       const failure = describeGeminiError(err, {
         feature: 'image generation',
-        model: 'gemini-nano-banana-2.1',
+        model: IMAGE_MODEL,
         apiVersion: GEMINI_API_VERSION,
         secrets: [process.env.GEMINI_API_KEY ?? ''],
       });
