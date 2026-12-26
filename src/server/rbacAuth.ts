@@ -2961,6 +2961,18 @@ export function listAdminAlerts(actor: AuthenticatedUser): {
   return { pendingAccounts, securityEvents };
 }
 
+/** Emails of the active, approved people who belong to a shop (for payment reminders). */
+export function listShopUserEmails(merchantId: string): string[] {
+  const id = merchantId.trim().toLowerCase();
+  const out = new Set<string>();
+  for (const a of accountsByUserId.values()) {
+    if ((a.storeId || '').trim().toLowerCase() !== id) continue;
+    if (a.status !== 'active' || a.verificationStatus !== 'verified' || !a.email) continue;
+    out.add(a.email.trim().toLowerCase());
+  }
+  return Array.from(out);
+}
+
 /** Alert ids the administrator has marked as read (saved in the database). */
 const readAdminAlertIds = new Set<string>();
 const MAX_READ_ALERT_IDS = 2000;

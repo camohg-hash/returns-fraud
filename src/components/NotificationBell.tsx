@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, CheckCheck, ShieldAlert, UserPlus } from 'lucide-react';
+import { Bell, CheckCheck, CreditCard, ShieldAlert, UserPlus } from 'lucide-react';
 
 export interface AdminAlertItem {
   id: string;
-  kind: 'pending_account' | 'security_event';
+  kind: 'pending_account' | 'security_event' | 'billing';
   title: string;
   detail: string;
   created_at: string;
@@ -152,7 +152,7 @@ export function NotificationBell({ token, onOpenItem }: NotificationBellProps) {
               <div className="px-3 py-8 text-center text-xs text-neutral-500">No notifications</div>
             ) : (
               items.map((item) => {
-                const Icon = item.kind === 'pending_account' ? UserPlus : ShieldAlert;
+                const Icon = item.kind === 'pending_account' ? UserPlus : item.kind === 'billing' ? CreditCard : ShieldAlert;
                 return (
                   <button
                     key={item.id}

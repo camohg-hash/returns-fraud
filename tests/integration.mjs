@@ -142,6 +142,19 @@ if(phase==='post'){
   let a1=await cget(A,'/api/v1/signals'); let a2=await cget(A,'/api/v1/signals'); let b1=await cget(AN,'/api/v1/signals');
   const ra1=Number(a1.h.get('x-ratelimit-remaining')), ra2=Number(a2.h.get('x-ratelimit-remaining')), rb1=Number(b1.h.get('x-ratelimit-remaining'));
   // The bucket refills over time, so two quick calls may show the same count; the other person's bucket must still be fuller.
+  // ---- payments: an overdue shop is blocked, with the reason; recording a payment unblocks it
+  {const day=(n)=>new Date(Date.now()+n*86400000).toISOString().slice(0,10);
+  const sp=await call('POST','/api/tenants',{token:A,body:{name:'CI Billing',domain:'ci-billing.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}});
+  const bshop={id:sp.j.tenant.merchantId,key:sp.j.initialApiKey};
+  let r=await call('POST','/api/v1/returns/score',{key:bshop.key,body:mk(),hdr:hk()}); ok('billing: a shop with no payment yet is not blocked',r.s===200,String(r.s));
+  const pay=(start,end)=>call('POST','/api/billing/payments',{token:A,body:{merchantId:bshop.id,amount:299,currency:'USD',method:'bank_transfer',reference:'CI-'+start,planTier:'growth',periodStart:start,periodEnd:end,receivedOn:day(-60)}});
+  let p=await pay(day(-60),day(-10)); ok('billing: past payment recorded',p.s===200||p.s===201,JSON.stringify([p.s,p.j]).slice(0,200));
+  r=await call('POST','/api/v1/returns/score',{key:bshop.key,body:mk(),hdr:hk()}); ok('billing: overdue shop is blocked (402) with the reason',r.s===402&&JSON.stringify(r.j).includes('PAYMENT_OVERDUE')&&/payment is overdue/.test(JSON.stringify(r.j))&&JSON.stringify(r.j).includes(day(-10)),JSON.stringify([r.s,r.j]).slice(0,240));
+  let sm=await call('GET','/api/billing/summary',{token:A}); let row=(sm.j.shops||[]).find(x=>x.merchantId===bshop.id); ok('billing: summary shows the shop as blocked',row&&row.blocked===true&&row.blockedSince===day(-9),JSON.stringify(row).slice(0,200));
+  let al=await call('GET','/api/auth/alerts',{token:A}); ok('billing: admin notifications list the blocked shop',(al.j.items||[]).some(i=>i.kind==='billing'&&i.id.includes(bshop.id)&&/blocked/i.test(i.title)),'');
+  p=await pay(day(-10),day(3)); r=await call('POST','/api/v1/returns/score',{key:bshop.key,body:mk(),hdr:hk()}); ok('billing: recording the payment unblocks the shop',(p.s===200||p.s===201)&&r.s===200,JSON.stringify([p.s,r.s]));
+  sm=await call('GET','/api/billing/summary',{token:A}); row=(sm.j.shops||[]).find(x=>x.merchantId===bshop.id); ok('billing: 3 days left shows as due soon',row&&row.standing==='due_soon'&&row.blocked===false,JSON.stringify(row).slice(0,200));
+  r=await call('GET','/api/billing/my-shop'); ok('billing: my-shop needs sign-in',r.s===401,String(r.s));}
   // ---- notifications (bell dropdown)
   {
   let n=await call('GET','/api/auth/alerts',{token:A}); ok('notifications: list has items with id and read flag',n.s===200&&Array.isArray(n.j.items)&&typeof n.j.unread_count==='number'&&n.j.items.every(i=>i.id&&typeof i.read==='boolean'),JSON.stringify([n.s,n.j.unread_count,(n.j.items||[]).length]));

@@ -47,6 +47,8 @@ interface ShopStatus {
   standing: 'never_paid' | 'paid' | 'due_soon' | 'overdue';
   paidUntil: string | null;
   daysLeft: number | null;
+  blocked?: boolean;
+  blockedSince?: string | null;
   lastPaymentOn: string | null;
   totalPaid: Record<string, number>;
 }
@@ -259,7 +261,7 @@ export function BillingPanel({ authToken, tenants }: { authToken: string | null;
                 <td className="px-3 py-2 text-white">{s.name}</td>
                 <td className="px-3 py-2 text-neutral-300 capitalize">{s.planTier}</td>
                 <td className={`px-3 py-2 font-medium ${STANDING[s.standing].cls}`}>
-                  {STANDING[s.standing].label}
+                  {s.blocked ? 'Blocked' : STANDING[s.standing].label}
                   {s.daysLeft !== null && s.standing !== 'never_paid' ? ` (${s.daysLeft < 0 ? `${-s.daysLeft} days late` : `${s.daysLeft} days left`})` : ''}
                 </td>
                 <td className="px-3 py-2 font-mono text-neutral-300">{s.paidUntil ?? '-'}</td>

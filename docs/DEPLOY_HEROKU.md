@@ -30,6 +30,7 @@ Set these **before the first deploy**: `VITE_GOOGLE_CLIENT_ID` is built into the
 | `AUTH_SESSION_SECRET` | new random value, at least 32 characters |
 | `DATA_ENCRYPTION_KEY` | new random value, at least 16 characters. Keep a backup: without it saved authenticator secrets cannot be read |
 | `ADMIN_EMAIL` | the Google email(s) of the Platform Administrators; for more than one, separate with commas (`a@x.com,b@y.com`) |
+| `BILLING_GRACE_DAYS` | optional: days after a shop's paid period ends before it is blocked (default 0) |
 | `GOOGLE_CLIENT_ID` / `VITE_GOOGLE_CLIENT_ID` | the same Google OAuth Client ID in both |
 | `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `MAIL_FROM` | optional: to send invitation and reset emails |
 | `GEMINI_API_KEY` | optional: for the AI features |

@@ -571,6 +571,11 @@ export function buildOpenApiSpec(baseUrl: string) {
               content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
             },
             '401': { description: 'Missing or invalid API key.' },
+            '402': {
+              description:
+                "PAYMENT_OVERDUE: the shop's paid period has ended, so the shop is blocked until the next payment is recorded. The message says when it ended and whom to contact.",
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
             '429': { description: 'Rate limit exceeded.' },
           },
         },

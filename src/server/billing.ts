@@ -225,18 +225,54 @@ export interface ShopBillingStatus {
   daysLeft: number | null;
   lastPaymentOn: string | null;
   totalPaid: Record<string, number>;
+  /** Overdue past the grace days: the shop's API calls are refused until a payment is recorded. */
+  blocked: boolean;
+  /** The day the block started (YYYY-MM-DD), or null. */
+  blockedSince: string | null;
 }
+
+/** Days after the paid period ends before an overdue shop is blocked (BILLING_GRACE_DAYS, default 0). */
+export function billingGraceDays(): number {
+  const n = Number(process.env.BILLING_GRACE_DAYS ?? 0);
+  return Number.isFinite(n) && n >= 0 ? Math.min(60, Math.floor(n)) : 0;
+}
+
+/** Reminder emails go out this many days before the paid period ends. */
+export const PAYMENT_REMINDER_DAYS = 7;
 
 export function billingStatusFor(merchantId: string, now: number = Date.now()): ShopBillingStatus {
   const own = payments.filter((p) => p.merchantId === merchantId && p.status === 'recorded');
   const totalPaid: Record<string, number> = {};
   for (const p of own) totalPaid[p.currency] = Math.round(((totalPaid[p.currency] ?? 0) + p.amount) * 100) / 100;
-  if (own.length === 0) return { merchantId, standing: 'never_paid', paidUntil: null, daysLeft: null, lastPaymentOn: null, totalPaid };
+  // A shop that never paid is not blocked (new shops start before their first payment).
+  if (own.length === 0) return { merchantId, standing: 'never_paid', paidUntil: null, daysLeft: null, lastPaymentOn: null, totalPaid, blocked: false, blockedSince: null };
   const paidUntil = own.map((p) => p.periodEnd).sort().at(-1) as string;
   const lastPaymentOn = own.map((p) => p.receivedOn).sort().at(-1) as string;
   const daysLeft = Math.ceil(((dateMs(paidUntil) as number) - now) / 86_400_000);
-  const standing: PaymentStanding = daysLeft < 0 ? 'overdue' : daysLeft <= 7 ? 'due_soon' : 'paid';
-  return { merchantId, standing, paidUntil, daysLeft, lastPaymentOn, totalPaid };
+  const standing: PaymentStanding = daysLeft < 0 ? 'overdue' : daysLeft <= PAYMENT_REMINDER_DAYS ? 'due_soon' : 'paid';
+  // The paid period includes its last day; the block starts the day after it, plus any grace days.
+  const blockStartMs = (dateMs(paidUntil) as number) + (1 + billingGraceDays()) * 86_400_000;
+  const enforce = process.env.BILLING_BLOCK_OVERDUE !== 'false';
+  const blocked = enforce && standing === 'overdue' && now >= blockStartMs;
+  const blockedSince = blocked ? new Date(blockStartMs).toISOString().slice(0, 10) : null;
+  return { merchantId, standing, paidUntil, daysLeft, lastPaymentOn, totalPaid, blocked, blockedSince };
+}
+
+/** Payment notices already emailed, as "<shop>:<paid until>:<kind>" (saved, so none is sent twice). */
+const sentNotices = new Set<string>();
+const MAX_SENT_NOTICES = 5000;
+
+export function wasNoticeSent(key: string): boolean {
+  return sentNotices.has(key);
+}
+
+export function markNoticeSent(key: string): void {
+  sentNotices.add(key);
+  while (sentNotices.size > MAX_SENT_NOTICES) {
+    const oldest = sentNotices.values().next().value;
+    if (oldest === undefined) break;
+    sentNotices.delete(oldest);
+  }
 }
 
 export function resetBillingForTests(): void {
@@ -275,6 +311,14 @@ export function registerBillingPersistence(): void {
       planChanges.push(...rows);
     },
     orderBy: 'seq ASC',
+  });
+  registerValue<string[]>({
+    key: 'billing_notices_sent',
+    read: () => Array.from(sentNotices),
+    hydrate: (v) => {
+      sentNotices.clear();
+      for (const k of Array.isArray(v) ? v : []) if (typeof k === 'string') sentNotices.add(k);
+    },
   });
   registerValue<PlanPrices>({
     key: 'plan_prices',

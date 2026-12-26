@@ -78,6 +78,7 @@ import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import { TuduLogo } from './components/TuduLogo';
 import { LandingView } from './components/LandingView';
 import { NotificationBell } from './components/NotificationBell';
+import { PaymentBanner } from './components/PaymentBanner';
 import { MfaGateView } from './components/MfaGateView';
 import {
   hydrateInteractionEvents,
@@ -1467,6 +1468,7 @@ function WorkspaceApp({
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {authToken && !isAdmin && <PaymentBanner token={authToken} />}
           {activeView === 'queue' && (
             <QueueView
               rows={scopedRows}

@@ -30,6 +30,10 @@ import {
   CURRENCIES,
   PAYMENT_METHODS,
   billingStatusFor,
+  billingGraceDays,
+  wasNoticeSent,
+  markNoticeSent,
+  PAYMENT_REMINDER_DAYS,
   getPlanPrices,
   listPaymentsFor,
   listPlanChanges,
@@ -49,7 +53,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { checkNewPassword } from './src/server/passwordPolicy.ts';
-import { isMailConfigured, sendEmail } from './src/server/mailer.ts';
+import { getAppBaseUrl, isMailConfigured, renderEmailHtml, sendEmail } from './src/server/mailer.ts';
 import { GoogleGenAI } from '@google/genai';
 import { registerLegalPages } from './src/server/legalPages.ts';
 import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
@@ -155,6 +159,7 @@ import {
   adminAlertId,
   isAdminAlertRead,
   markAdminAlertsRead,
+  listShopUserEmails,
   listInvitations,
   previewInvitation,
   requestPasswordReset,
@@ -691,6 +696,10 @@ function resolveReturnShop(req: ApiRequest, item: unknown): ShopResolution {
       message: `Merchant tenant "${shop.name}" is suspended and cannot process API requests.`,
     };
   }
+  const bill = billingStatusFor(shop.merchantId);
+  if (bill.blocked) {
+    return { ok: false, status: 402, code: 'PAYMENT_OVERDUE', message: paymentBlockMessage(shop.name, bill.paidUntil) };
+  }
   return { ok: true, merchantId: shop.merchantId };
 }
 
@@ -808,6 +817,106 @@ function extractApiKey(req: Request): string | null {
   }
   const headerKey = req.header('x-api-key')?.trim();
   return headerKey || null;
+}
+
+/** Billing items for the administrator's notifications: shops due soon and shops blocked. */
+function billingAlertItems(): Array<{ id: string; kind: 'billing'; title: string; detail: string; created_at: string }> {
+  const items: Array<{ id: string; kind: 'billing'; title: string; detail: string; created_at: string }> = [];
+  for (const t of listMerchantTenants().tenants) {
+    const b = billingStatusFor(t.merchantId);
+    if (!b.paidUntil) continue;
+    if (b.blocked) {
+      items.push({
+        id: `event:billing:${t.merchantId}:${b.paidUntil}:blocked`,
+        kind: 'billing',
+        title: 'Shop blocked: payment overdue',
+        detail: `${t.name}: paid until ${b.paidUntil}, blocked since ${b.blockedSince}. Record a payment to unblock it.`,
+        created_at: `${b.blockedSince}T00:00:00.000Z`,
+      });
+    } else if (b.daysLeft !== null && b.daysLeft >= 0 && b.daysLeft <= PAYMENT_REMINDER_DAYS) {
+      const startMs = Date.parse(`${b.paidUntil}T00:00:00Z`) - PAYMENT_REMINDER_DAYS * 86_400_000;
+      items.push({
+        id: `event:billing:${t.merchantId}:${b.paidUntil}:due`,
+        kind: 'billing',
+        title: `Payment due in ${b.daysLeft} day${b.daysLeft === 1 ? '' : 's'}`,
+        detail: `${t.name}: paid until ${b.paidUntil}.`,
+        created_at: new Date(startMs).toISOString(),
+      });
+    }
+  }
+  return items;
+}
+
+/**
+ * Payment emails (runs every few hours): a reminder to the shop's people 7 days before the paid
+ * period ends, and a notice to the shop and the administrators when the shop gets blocked.
+ * Each is sent once per paid period; nothing is marked sent while email is not set up.
+ */
+async function runPaymentNotices(): Promise<void> {
+  if (!isMailConfigured()) return;
+  const base = getAppBaseUrl();
+  const contact = VERIFICATION_ADMIN_EMAIL;
+  for (const t of listMerchantTenants().tenants) {
+    if (t.status === 'suspended') continue;
+    const b = billingStatusFor(t.merchantId);
+    if (!b.paidUntil || b.daysLeft === null) continue;
+    const shopEmails = listShopUserEmails(t.merchantId);
+    if (b.blocked) {
+      const key = `${t.merchantId}:${b.paidUntil}:blocked`;
+      if (wasNoticeSent(key)) continue;
+      const subject = `${t.name} is blocked: payment overdue`;
+      const lines = [
+        paymentBlockMessage(t.name, b.paidUntil),
+        'Return scoring and API calls for this shop are stopped until the payment is recorded.',
+      ];
+      let sent = false;
+      if (shopEmails.length) {
+        sent = (await sendEmail({
+          to: shopEmails.join(', '),
+          subject: `[Tudu] ${subject}`,
+          text: [...lines, base ? `Open the app: ${base}` : ''].filter(Boolean).join('\n\n'),
+          html: renderEmailHtml(subject, lines, base ? { label: 'Open Tudu', url: base } : undefined),
+        })) || sent;
+      }
+      if (ALL_ADMIN_EMAILS_TO) {
+        const adminLines = [`${t.name} was blocked on ${b.blockedSince}: its paid period ended on ${b.paidUntil}.`, 'Record the payment in Admin Panel → Billing to unblock it.'];
+        sent = (await sendEmail({
+          to: ALL_ADMIN_EMAILS_TO,
+          subject: `[Tudu] ${subject}`,
+          text: adminLines.join('\n\n'),
+          html: renderEmailHtml(subject, adminLines),
+        })) || sent;
+      }
+      if (sent) markNoticeSent(key);
+    } else if (b.daysLeft >= 0 && b.daysLeft <= PAYMENT_REMINDER_DAYS && shopEmails.length) {
+      const key = `${t.merchantId}:${b.paidUntil}:due`;
+      if (wasNoticeSent(key)) continue;
+      const blockFrom = new Date(Date.parse(`${b.paidUntil}T00:00:00Z`) + (1 + billingGraceDays()) * 86_400_000).toISOString().slice(0, 10);
+      const subject = `Payment due in ${b.daysLeft} day${b.daysLeft === 1 ? '' : 's'} for ${t.name}`;
+      const lines = [
+        `Your Tudu plan for ${t.name} is paid until ${b.paidUntil}.`,
+        `Please renew before then. If no payment is recorded, the shop will be blocked from ${blockFrom} and returns cannot be scored until it is renewed.`,
+        contact ? `To renew, contact the administrator at ${contact}.` : 'To renew, contact the administrator.',
+      ];
+      const ok = await sendEmail({
+        to: shopEmails.join(', '),
+        subject: `[Tudu] ${subject}`,
+        text: [...lines, base ? `Open the app: ${base}` : ''].filter(Boolean).join('\n\n'),
+        html: renderEmailHtml(subject, lines, base ? { label: 'Open Tudu', url: base } : undefined),
+      });
+      if (ok) markNoticeSent(key);
+    }
+  }
+}
+
+/** Why a shop's API calls are refused when its payment is overdue (shown to the shop and in the API error). */
+function paymentBlockMessage(shopName: string, paidUntil: string | null): string {
+  const contact = VERIFICATION_ADMIN_EMAIL ? ` (${VERIFICATION_ADMIN_EMAIL})` : '';
+  return (
+    `Shop "${shopName}" is blocked because its payment is overdue: the paid period ended on ${paidUntil ?? 'an earlier date'}. ` +
+    `Returns cannot be scored until the next payment is recorded. Contact the administrator${contact} to renew; ` +
+    `access comes back as soon as the payment is recorded.`
+  );
 }
 
 /** Plain titles for the security events shown in the administrator's alerts. */
@@ -1538,6 +1647,13 @@ async function startServer() {
         );
         return;
       }
+      {
+        const bill = billingStatusFor(tenantMatch.tenant.merchantId);
+        if (bill.blocked) {
+          sendApiError(req, res, 402, 'PAYMENT_OVERDUE', paymentBlockMessage(tenantMatch.tenant.name, bill.paidUntil));
+          return;
+        }
+      }
       if (!quota.allowed) {
         res.setHeader('Retry-After', String(quota.retryAfterSeconds));
         sendApiError(
@@ -1625,6 +1741,13 @@ async function startServer() {
           `Merchant tenant "${foundTenant.name}" is suspended and cannot process API requests.`
         );
         return;
+      }
+      {
+        const bill = billingStatusFor(foundTenant.merchantId);
+        if (bill.blocked) {
+          sendApiError(req, res, 402, 'PAYMENT_OVERDUE', paymentBlockMessage(foundTenant.name, bill.paidUntil));
+          return;
+        }
       }
       if (!quota.allowed) {
         res.setHeader('Retry-After', String(quota.retryAfterSeconds));
@@ -2258,6 +2381,7 @@ async function startServer() {
           read: isAdminAlertRead(id),
         };
       }),
+      ...(isPlatformAdminActor(actor) ? billingAlertItems() : []).map((b) => ({ ...b, read: isAdminAlertRead(b.id) })),
     ].sort((a, b) => b.created_at.localeCompare(a.created_at));
     res.json({
       ok: true,
@@ -2282,6 +2406,7 @@ async function startServer() {
       ids = [
         ...alerts.pendingAccounts.map((a) => adminAlertId('pending', `${a.userId}:${a.createdAt}`)),
         ...alerts.securityEvents.map((e) => adminAlertId('event', e.eventId)),
+        ...(isPlatformAdminActor(actor) ? billingAlertItems().map((b) => b.id) : []),
       ];
     } else if (Array.isArray(body?.ids)) {
       ids = body.ids.filter((x): x is string => typeof x === 'string');
@@ -3716,6 +3841,39 @@ async function startServer() {
         monthlyReturnsLimit: t.quota.maxMonthlyReturns,
         ...billingStatusFor(t.merchantId),
       })),
+    });
+  });
+
+  // The signed-in person's own shop: payment standing, for the banner in the app.
+  app.get('/api/billing/my-shop', (req: Request, res: Response) => {
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const shopId = (actor.storeId || '').trim().toLowerCase();
+    const shop = shopId ? getMerchantTenantById(shopId) : undefined;
+    if (!shop) {
+      res.json({ ok: true, shop: null });
+      return;
+    }
+    const b = billingStatusFor(shop.merchantId);
+    const blockFrom = b.paidUntil
+      ? new Date(Date.parse(`${b.paidUntil}T00:00:00Z`) + (1 + billingGraceDays()) * 86_400_000).toISOString().slice(0, 10)
+      : null;
+    res.json({
+      ok: true,
+      shop: {
+        name: shop.name,
+        standing: b.standing,
+        paidUntil: b.paidUntil,
+        daysLeft: b.daysLeft,
+        blocked: b.blocked,
+        blockedSince: b.blockedSince,
+        blockFrom,
+        message: b.blocked ? paymentBlockMessage(shop.name, b.paidUntil) : null,
+        adminEmail: VERIFICATION_ADMIN_EMAIL || null,
+      },
     });
   });
 
@@ -6334,6 +6492,11 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
 
   // API-07: on a developer laptop the server listens on the laptop only. Set HOST=0.0.0.0 to open it to the
   // network on purpose. In production it listens on all addresses (it sits behind the hosting platform).
+  // Payment reminder and block emails: shortly after start, then every 6 hours.
+  const paymentNotices = () => void runPaymentNotices().catch((err) => log.error('payment_notices_failed', { error: err }));
+  setTimeout(paymentNotices, 60_000).unref();
+  setInterval(paymentNotices, 6 * 60 * 60_000).unref();
+
   const host = (process.env.HOST ?? '').trim() || (isProduction ? '0.0.0.0' : '127.0.0.1');
   app.listen(port, host, () => {
     log.info('server_started', { port, host, node: process.version });
