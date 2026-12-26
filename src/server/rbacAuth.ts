@@ -30,6 +30,7 @@ import {
   PASSWORD_MAX_LEN,
   PASSWORD_MIN_LEN,
   ROLE_DEFINITIONS,
+  TEAM_ASSIGNABLE_ROLES,
   STORE_DOMAIN_MAX_LEN,
   STORE_DOMAIN_MIN_LEN,
   STORE_DOMAIN_REGEX,
@@ -457,6 +458,51 @@ export function isPlatformAdminActor(actor: AuthenticatedUser | null | undefined
       actor.isAdmin === true &&
       actor.mfaVerified === true
   );
+}
+
+// ---- Team management by Store Managers ("Manage team" permission) -----------------------------
+
+/** A Store Manager (or a role given "Manage team") who manages the people of their own shop only. */
+export function isTeamManagerActor(actor: AuthenticatedUser | null | undefined): boolean {
+  return Boolean(
+    actor &&
+      !isPlatformAdminActor(actor) &&
+      isMfaVerifiedActor(actor) &&
+      actor.mfaVerified === true &&
+      (actor.storeId || '').trim() &&
+      hasPermission(actor.role, 'team:manage')
+  );
+}
+
+function sameShop(a: string | null | undefined, b: string | null | undefined): boolean {
+  const x = (a || '').trim().toLowerCase();
+  return Boolean(x) && x === (b || '').trim().toLowerCase();
+}
+
+/** Why a team manager may not act on this account, or null when they may. */
+function teamTargetError(actor: AuthenticatedUser, target: StoredAccount): string | null {
+  if (target.userId === actor.userId) return 'You cannot change your own account here.';
+  if (target.isAdmin || isSuperAdminEmail(target.email)) return 'Administrator accounts cannot be managed here.';
+  if (!sameShop(target.storeId, actor.storeId)) return 'You can only manage people in your own shop.';
+  if (!TEAM_ASSIGNABLE_ROLES.includes(target.role)) return 'Only the administrator can manage Store Managers.';
+  return null;
+}
+
+function teamRoleError(role: unknown): string | null {
+  if (role === undefined) return null;
+  return isValidRole(role) && TEAM_ASSIGNABLE_ROLES.includes(role)
+    ? null
+    : `You can give these roles only: ${TEAM_ASSIGNABLE_ROLES.map((r) => ROLE_DEFINITIONS[r].label).join(', ')}.`;
+}
+
+function teamShopError(actor: AuthenticatedUser, storeId: unknown): string | null {
+  if (storeId === undefined) return null;
+  return typeof storeId === 'string' && sameShop(storeId, actor.storeId) ? null : 'You can only add people to your own shop.';
+}
+
+/** Who did it, for the audit trail. */
+function actorLabel(actor: AuthenticatedUser): string {
+  return isPlatformAdminActor(actor) ? `Administrator ${actor.userId}` : `Store Manager ${actor.userId}`;
 }
 
 export function checkAuthRateLimit(bucketKey: string): {
@@ -1560,7 +1606,8 @@ export function verifyAccountByAdmin(params: {
       error: 'MFA-verified Platform Administrator session is required to verify merchant accounts.',
     };
   }
-  if (!isPlatformAdminActor(params.actor)) {
+  const teamVerify = isTeamManagerActor(params.actor);
+  if (!isPlatformAdminActor(params.actor) && !teamVerify) {
     return {
       ok: false,
       status: 403,
@@ -1579,6 +1626,10 @@ export function verifyAccountByAdmin(params: {
   const target = accountsByUserId.get(normalizedTarget);
   if (!target) {
     return { ok: false, status: 404, error: 'Target user account not found.' };
+  }
+  if (teamVerify) {
+    const why = teamTargetError(params.actor, target) ?? teamRoleError(params.role) ?? teamShopError(params.actor, params.storeId);
+    if (why) return { ok: false, status: 403, error: why };
   }
 
   if (params.role !== undefined && !isValidRole(params.role)) {
@@ -2007,6 +2058,13 @@ export function listVisibleAccounts(actor: AuthenticatedUser): AuthenticatedUser
       .map((acc) => toPublicUser(acc, acc.userId === actor.userId ? Boolean(actor.mfaVerified) : false))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
+  // A team manager sees everyone in their own shop.
+  if (isTeamManagerActor(actor)) {
+    return Array.from(accountsByUserId.values())
+      .filter((acc) => acc.userId === actor.userId || (sameShop(acc.storeId, actor.storeId) && !acc.isAdmin))
+      .map((acc) => toPublicUser(acc, acc.userId === actor.userId ? Boolean(actor.mfaVerified) : false))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
   const own = accountsByUserId.get(actor.userId);
   return own ? [toPublicUser(own, Boolean(actor.mfaVerified))] : [];
 }
@@ -2027,7 +2085,8 @@ export function updateAccountRoleOrStatus(params: {
       error: 'MFA verification is required to modify team roles or account status.',
     };
   }
-  if (!isPlatformAdminActor(params.actor)) {
+  const teamUpdate = isTeamManagerActor(params.actor);
+  if (!isPlatformAdminActor(params.actor) && !teamUpdate) {
     return {
       ok: false,
       status: 403,
@@ -2039,6 +2098,10 @@ export function updateAccountRoleOrStatus(params: {
   const target = accountsByUserId.get(normalizedTarget);
   if (!target) {
     return { ok: false, status: 404, error: 'Target user account not found.' };
+  }
+  if (teamUpdate) {
+    const why = teamTargetError(params.actor, target) ?? teamRoleError(params.role) ?? teamShopError(params.actor, params.storeId);
+    if (why) return { ok: false, status: 403, error: why };
   }
 
   const nextRole: UserRole =
@@ -2418,11 +2481,16 @@ export async function adminCreatePasswordReset(params: {
   | { ok: true; emailed: boolean; link: string | null; expiresInMinutes: number }
   | { ok: false; status: number; error: string }
 > {
-  if (!isPlatformAdminActor(params.actor)) {
+  const teamReset = isTeamManagerActor(params.actor);
+  if (!isPlatformAdminActor(params.actor) && !teamReset) {
     return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can reset passwords.' };
   }
   const target = accountsByUserId.get(normalizeUserId(params.targetUserId));
   if (!target) return { ok: false, status: 404, error: 'Account not found.' };
+  if (teamReset) {
+    const why = teamTargetError(params.actor, target);
+    if (why) return { ok: false, status: 403, error: why };
+  }
   if (target.authSource !== 'server_password' || target.isAdmin || isSuperAdminEmail(target.email)) {
     return { ok: false, status: 400, error: 'This account signs in with Google and has no password.' };
   }
@@ -2433,7 +2501,7 @@ export async function adminCreatePasswordReset(params: {
     actorRole: params.actor.role,
     action: 'password_reset_requested',
     targetId: target.userId,
-    summary: `Administrator ${params.actor.userId} started a password reset for ${target.userId}`,
+    summary: `${actorLabel(params.actor)} started a password reset for ${target.userId}`,
   });
   const emailed = await emailResetLink(target, token, true);
   // When no email could be sent, the administrator gets the link to pass on safely.
@@ -2445,11 +2513,16 @@ export function adminSignOutUser(params: {
   actor: AuthenticatedUser;
   targetUserId: string;
 }): { ok: true; userId: string } | { ok: false; status: number; error: string } {
-  if (!isPlatformAdminActor(params.actor)) {
+  const teamSignOut = isTeamManagerActor(params.actor);
+  if (!isPlatformAdminActor(params.actor) && !teamSignOut) {
     return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can sign a user out.' };
   }
   const target = accountsByUserId.get(normalizeUserId(params.targetUserId));
   if (!target) return { ok: false, status: 404, error: 'Account not found.' };
+  if (teamSignOut) {
+    const why = teamTargetError(params.actor, target);
+    if (why) return { ok: false, status: 403, error: why };
+  }
   target.sessionsRevokedAtMs = Date.now();
   target.updatedAt = new Date().toISOString();
   recordRbacAudit({
@@ -2458,7 +2531,7 @@ export function adminSignOutUser(params: {
     actorRole: params.actor.role,
     action: 'sessions_revoked',
     targetId: target.userId,
-    summary: `Administrator ${params.actor.userId} signed ${target.userId} out of all sessions`,
+    summary: `${actorLabel(params.actor)} signed ${target.userId} out of all sessions`,
   });
   return { ok: true, userId: target.userId };
 }
@@ -2471,11 +2544,16 @@ export function adminEditAccount(params: {
   email?: unknown;
   storeId?: unknown;
 }): { ok: true; user: AuthenticatedUser } | { ok: false; status: number; error: string } {
-  if (!isPlatformAdminActor(params.actor)) {
+  const teamEdit = isTeamManagerActor(params.actor);
+  if (!isPlatformAdminActor(params.actor) && !teamEdit) {
     return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can edit accounts.' };
   }
   const target = accountsByUserId.get(normalizeUserId(params.targetUserId));
   if (!target) return { ok: false, status: 404, error: 'Account not found.' };
+  if (teamEdit) {
+    const why = teamTargetError(params.actor, target) ?? teamShopError(params.actor, params.storeId);
+    if (why) return { ok: false, status: 403, error: why };
+  }
   const changes: string[] = [];
   if (params.displayName !== undefined) {
     const name = typeof params.displayName === 'string' ? params.displayName.trim().replace(/\s+/g, ' ') : '';
@@ -2514,7 +2592,7 @@ export function adminEditAccount(params: {
     actorRole: params.actor.role,
     action: 'account_edited',
     targetId: target.userId,
-    summary: `Administrator ${params.actor.userId} edited ${target.userId}: ${changes.join('; ')}`.slice(0, 240),
+    summary: `${actorLabel(params.actor)} edited ${target.userId}: ${changes.join('; ')}`.slice(0, 240),
   });
   return { ok: true, user: toPublicUser(target, target.userId === params.actor.userId) };
 }
@@ -2678,8 +2756,15 @@ export async function createInvitation(params: {
     }
   | { ok: false; status: number; error: string }
 > {
-  if (!isPlatformAdminActor(params.actor)) {
+  const teamInvite = isTeamManagerActor(params.actor);
+  if (!isPlatformAdminActor(params.actor) && !teamInvite) {
     return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can invite people.' };
+  }
+  if (teamInvite) {
+    // A team manager invites only to their own shop, and only into the roles they may give.
+    const why = teamRoleError(params.role) ?? teamShopError(params.actor, params.storeId ?? params.actor.storeId);
+    if (why) return { ok: false, status: 403, error: why };
+    if (params.storeId === undefined || params.storeId === '') params = { ...params, storeId: params.actor.storeId };
   }
   const email = normalizeEmail(typeof params.email === 'string' ? params.email : '');
   if (!isValidEmail(email)) return { ok: false, status: 400, error: 'Enter a valid email address.' };
@@ -2743,7 +2828,7 @@ export async function createInvitation(params: {
     actorRole: params.actor.role,
     action: 'invitation_created',
     targetId: email,
-    summary: `Administrator ${params.actor.userId} invited ${email} as ${ROLE_DEFINITIONS[record.role].label}`,
+    summary: `${actorLabel(params.actor)} invited ${email} as ${ROLE_DEFINITIONS[record.role].label}`,
   });
 
   const link = invitationLink(token);
@@ -2765,8 +2850,10 @@ export async function createInvitation(params: {
 }
 
 export function listInvitations(actor: AuthenticatedUser): ReturnType<typeof publicInvitation>[] {
-  if (!isPlatformAdminActor(actor)) return [];
+  const team = isTeamManagerActor(actor);
+  if (!isPlatformAdminActor(actor) && !team) return [];
   return Array.from(invitations.values())
+    .filter((i) => !team || sameShop(i.storeId, actor.storeId))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     .slice(0, 50)
     .map(publicInvitation);
@@ -2776,11 +2863,13 @@ export function revokeInvitation(params: {
   actor: AuthenticatedUser;
   invitationId: string;
 }): { ok: true } | { ok: false; status: number; error: string } {
-  if (!isPlatformAdminActor(params.actor)) {
+  const team = isTeamManagerActor(params.actor);
+  if (!isPlatformAdminActor(params.actor) && !team) {
     return { ok: false, status: 403, error: 'Only the MFA-verified Platform Administrator can cancel invitations.' };
   }
   const record = Array.from(invitations.values()).find((i) => i.id.startsWith(params.invitationId) && params.invitationId.length >= 16);
   if (!record || record.usedAt) return { ok: false, status: 404, error: 'Invitation not found.' };
+  if (team && !sameShop(record.storeId, params.actor.storeId)) return { ok: false, status: 404, error: 'Invitation not found.' };
   record.revokedAt = new Date().toISOString();
   invitations.set(record.id, record);
   recordRbacAudit({
@@ -2789,7 +2878,7 @@ export function revokeInvitation(params: {
     actorRole: params.actor.role,
     action: 'invitation_revoked',
     targetId: record.email,
-    summary: `Administrator ${params.actor.userId} cancelled the invitation for ${record.email}`,
+    summary: `${actorLabel(params.actor)} cancelled the invitation for ${record.email}`,
   });
   return { ok: true };
 }

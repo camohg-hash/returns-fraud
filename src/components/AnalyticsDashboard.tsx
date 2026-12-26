@@ -44,6 +44,7 @@ const VIEW_LABELS: Record<WorkspaceViewId, string> = {
   images: 'Evidence Studio',
   analytics_dashboard: 'Analytics Dashboard',
   access_control: 'Access Control',
+  team: 'My Team',
   admin_panel: 'Admin Panel',
 };
 

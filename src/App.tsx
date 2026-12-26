@@ -5,6 +5,7 @@ import {
   ClipboardList,
   FlaskConical,
   Image as ImageIcon,
+  UsersRound,
   Keyboard,
   ListChecks,
   Lock,
@@ -74,6 +75,7 @@ import { EvaluatorView } from './components/EvaluatorView';
 import { ImageStudioView } from './components/ImageStudioView';
 import { RoleBadge } from './components/AccessControlView';
 import { AdminPanelView } from './components/AdminPanelView';
+import { AccessControlView } from './components/AccessControlView';
 import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 import { TuduLogo } from './components/TuduLogo';
 import { LandingView } from './components/LandingView';
@@ -110,6 +112,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'evaluator', label: 'Live Simulator', section: 'Workspace', icon: FlaskConical },
   { id: 'audit_logs', label: 'Audit Logs', section: 'Workspace', icon: ClipboardList },
   { id: 'images', label: 'Evidence Studio', section: 'Workspace', icon: ImageIcon },
+  { id: 'team', label: 'My Team', section: 'Workspace', icon: UsersRound },
   { id: 'admin_panel', label: 'Admin Panel', section: 'Administration', icon: ShieldCheck },
 ];
 
@@ -1196,7 +1199,8 @@ function WorkspaceApp({
   }, [activeView, helpOpen, navigateToView]);
 
   const visibleNavItems = useMemo(
-    () => NAV_ITEMS.filter((item) => canAccessWorkspaceView(authUser, item.id)),
+    // Admins manage everyone in the Admin Panel, so they do not get the shop-only "My Team" page.
+    () => NAV_ITEMS.filter((item) => canAccessWorkspaceView(authUser, item.id) && !(item.id === 'team' && isPlatformAdmin(authUser))),
     [authUser]
   );
 
@@ -1562,6 +1566,17 @@ function WorkspaceApp({
 
           {activeView === 'images' && (
             <ImageStudioView authToken={authToken} readOnly={!canPerformMutation(authUser, 'images:use')} />
+          )}
+
+          {activeView === 'team' && !isAdmin && (
+            <AccessControlView
+              currentUser={authUser}
+              authToken={authToken}
+              onUserUpdated={onUserUpdated}
+              onSessionUpgraded={onSessionUpgraded}
+              onSignOut={() => void onSignOut()}
+              teamMode
+            />
           )}
 
           {activeView === 'admin_panel' && (

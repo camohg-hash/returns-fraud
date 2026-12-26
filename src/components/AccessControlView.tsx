@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import {
   ALL_USER_ROLES,
+  TEAM_ASSIGNABLE_ROLES,
   DISPLAY_NAME_MAX_LEN,
   MERCHANT_NAME_MAX_LEN,
   MUTATION_PERMISSIONS,
@@ -57,6 +58,8 @@ interface AccessControlViewProps {
   onUserUpdated: (updated: AuthenticatedUser) => void;
   onSessionUpgraded?: (updated: AuthenticatedUser, upgradedToken: string) => void;
   onSignOut: () => void;
+  /** "My Team": a Store Manager manages the people of their own shop only. */
+  teamMode?: boolean;
 }
 
 interface SandboxRulesConfig {
@@ -111,9 +114,21 @@ export function AccessControlView({
   onUserUpdated,
   onSessionUpgraded,
   onSignOut,
+  teamMode,
 }: AccessControlViewProps) {
+  const isTeam = Boolean(teamMode) && !currentUser.isAdmin && hasPermission(currentUser.role, 'team:manage');
   const canManageUsers =
-    hasPermission(currentUser.role, 'rbac:manage_users') || Boolean(currentUser.isAdmin);
+    hasPermission(currentUser.role, 'rbac:manage_users') || Boolean(currentUser.isAdmin) || isTeam;
+  /** Admin-only parts of this screen (permissions matrix, sandbox rules, audit trail). */
+  const isAdminView = canManageUsers && !isTeam;
+  const assignableRoles: readonly UserRole[] = isTeam ? TEAM_ASSIGNABLE_ROLES : ALL_USER_ROLES;
+  /** Can this signed-in person act on that account? A Store Manager: own shop, never admins or Store Managers. */
+  const canActOn = (u: AuthenticatedUser): boolean =>
+    !isTeam ||
+    (!u.isAdmin &&
+      u.userId !== currentUser.userId &&
+      (u.storeId || '').toLowerCase() === (currentUser.storeId || '').toLowerCase() &&
+      TEAM_ASSIGNABLE_ROLES.includes(u.role));
 
   const [users, setUsers] = useState<AuthenticatedUser[]>([currentUser]);
   const [onboardings, setOnboardings] = useState<MerchantOnboardingRecord[]>([]);
@@ -130,7 +145,7 @@ export function AccessControlView({
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newUserId, setNewUserId] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('merchant_user');
-  const [newStoreId, setNewStoreId] = useState('');
+  const [newStoreId, setNewStoreId] = useState(() => (teamMode ? currentUser.storeId || '' : ''));
   const [creating, setCreating] = useState(false);
 
   // Merchant Onboarding form (enforces only_request, read_orders, read_customers, read_returns, read_users)
@@ -848,6 +863,7 @@ export function AccessControlView({
 
   return (
     <div ref={formRoot} className="space-y-6">
+      {!isTeam && (<>
       {/* Active Session Summary Strip */}
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -916,6 +932,8 @@ export function AccessControlView({
         </div>
       </section>
 
+      </>)}
+
       {error && (
         <div
           role="alert"
@@ -936,6 +954,7 @@ export function AccessControlView({
         </div>
       )}
 
+      {!isTeam && (<>
       {/* MFA & Sandbox Rules Enforcement Posture */}
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3">
@@ -1276,8 +1295,10 @@ export function AccessControlView({
         )}
       </section>
 
+      </>)}
+
       {/* SHOP-03: one place to add a shop. The old onboarding form only saved a name and no shop or key. */}
-      {canManageUsers && (
+      {isAdminView && (
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg px-5 py-4">
         <div className="flex items-center gap-2">
           <Store size={15} className="text-neutral-300" aria-hidden="true" />
@@ -1298,13 +1319,17 @@ export function AccessControlView({
             <div className="flex items-center gap-2">
               <Users size={15} className="text-neutral-300" aria-hidden="true" />
               <h3 className="font-display text-sm font-semibold text-white">
-                {canManageUsers
-                  ? 'Workspace Operator & Merchant Accounts'
-                  : 'Workspace Directory (Read-Only: read_users)'}
+                {isTeam
+                  ? `My Team${shops[0]?.name ? `: ${shops[0].name}` : ''}`
+                  : canManageUsers
+                    ? 'Workspace Operator & Merchant Accounts'
+                    : 'Workspace Directory (Read-Only: read_users)'}
               </h3>
             </div>
             <p className="mt-0.5 text-xs text-neutral-400">
-              {canManageUsers
+              {isTeam
+                ? 'Approve, invite and manage the people of your shop. Store Managers and administrators are managed by the administrator.'
+                : canManageUsers
                 ? 'Manage Store Manager, Fraud Analyst, Customer Support Agent, and read-only Merchant User roles.'
                 : 'Read-only visibility granted via read_users scope. Only Store Managers and Fraud Analysts can modify roles.'}
             </p>
@@ -1353,7 +1378,7 @@ export function AccessControlView({
             <div>
               <label className="block text-[11px] font-medium text-neutral-400 mb-1">Role</label>
               <select value={newRole} onChange={(e) => setNewRole(e.target.value as UserRole)} className="w-full h-9 px-2.5 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none cursor-pointer">
-                {ALL_USER_ROLES.map((r) => (
+                {assignableRoles.map((r) => (
                   <option key={r} value={r}>{ROLE_DEFINITIONS[r].label}</option>
                 ))}
               </select>
@@ -1365,6 +1390,7 @@ export function AccessControlView({
               <select
                 value={newStoreId}
                 required
+                disabled={isTeam}
                 onChange={(e) => setNewStoreId(e.target.value)}
                 className="w-full h-9 px-2 text-xs bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none cursor-pointer"
               >
@@ -1432,7 +1458,7 @@ export function AccessControlView({
                     <td className="py-3 px-4 align-middle whitespace-nowrap">
                       {u.isAdmin ? (
                         <span className="text-[11px] text-neutral-500">All shops</span>
-                      ) : canManageUsers ? (
+                      ) : canManageUsers && !isTeam ? (
                         <select
                           aria-label={`Shop for ${u.userId}`}
                           value={shopChoice[u.userId] ?? u.storeId ?? ''}
@@ -1455,7 +1481,7 @@ export function AccessControlView({
                       )}
                     </td>
                     <td className="py-3 px-4 align-middle whitespace-nowrap">
-                      {canManageUsers ? (
+                      {canManageUsers && canActOn(u) ? (
                         <select
                           aria-label={`Change role for ${u.userId}`}
                           value={u.role}
@@ -1464,7 +1490,7 @@ export function AccessControlView({
                           onChange={(e) => void handleUpdateUser(u, e.target.value as UserRole, u.status)}
                           className="disabled:opacity-60 disabled:cursor-default h-7 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none cursor-pointer w-full max-w-[11rem]"
                         >
-                          {ALL_USER_ROLES.map((r) => (
+                          {assignableRoles.map((r) => (
                             <option key={r} value={r}>
                               {ROLE_DEFINITIONS[r].label}
                             </option>
@@ -1498,6 +1524,8 @@ export function AccessControlView({
                     {canManageUsers && (
                       <td className="py-3 px-5 align-middle">
                         <div className="flex flex-wrap items-center gap-1.5 min-w-[16rem]">
+                          {!canActOn(u) && !isSelf && <span className="text-[11px] text-neutral-600">Managed by the administrator</span>}
+                          {canActOn(u) && (<>
                           {isPending && authToken && (
                             <>
                               <button
@@ -1542,7 +1570,7 @@ export function AccessControlView({
                               Edit
                             </button>
                           )}
-                          {!isSelf && u.status === 'suspended' && (
+                          {!isSelf && !isTeam && u.status === 'suspended' && (
                             <button
                               type="button"
                               onClick={() => void handleDeleteUser(u)}
@@ -1552,6 +1580,7 @@ export function AccessControlView({
                               Delete
                             </button>
                           )}
+                          </>)}
                           {isSelf && <span className="text-[11px] text-neutral-600">-</span>}
                         </div>
                       </td>
@@ -1586,7 +1615,7 @@ export function AccessControlView({
       )}
 
       {/* Role-Based Permission Matrix */}
-      {canManageUsers && (
+      {isAdminView && (
       <section className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800">
           <div className="flex items-center gap-2">
@@ -1699,7 +1728,7 @@ export function AccessControlView({
       )}
 
       {/* RBAC Audit Trail */}
-      {canManageUsers && (
+      {isAdminView && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <section className="lg:col-span-7 bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-neutral-800 flex items-center justify-between">

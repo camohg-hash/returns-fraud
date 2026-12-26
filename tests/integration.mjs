@@ -161,6 +161,31 @@ if(phase==='post'){
   let m=await call('POST','/api/auth/alerts/read',{token:T,body:{all:true}}); ok('notifications: only the administrator can mark them read',m.s===403,String(m.s));
   m=await call('POST','/api/auth/alerts/read',{token:A,body:{}}); ok('notifications: bad request refused',m.s===400,String(m.s));
   m=await call('POST','/api/auth/alerts/read',{token:A,body:{all:true}}); n=await call('GET','/api/auth/alerts',{token:A}); ok('notifications: mark all as read leaves none unread',m.s===200&&n.j.unread_count===0&&n.j.items.every(i=>i.read),JSON.stringify([m.s,n.j.unread_count]));}
+  // ---- team management: a Store Manager manages the people of their own shop only
+  {const mkShop=async(n)=>(await call('POST','/api/tenants',{token:A,body:{name:n,domain:n.toLowerCase().replace(/\s+/g,'-')+'.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}})).j.tenant.merchantId;
+  const teamShop=await mkShop('CI Team Shop'), otherShop=await mkShop('CI Other Shop');
+  await reg('team.boss','team.boss@example.com',teamShop); await reg('team.member','team.member@example.com',teamShop); await reg('other.member','other.member@example.com',otherShop);
+  let v=await call('POST','/api/auth/users/team.boss/verify',{token:A,body:{decision:'approve',storeId:teamShop}});
+  v=await call('PATCH','/api/auth/users/team.boss/role',{token:A,body:{role:'store_manager'}}); ok('team: admin makes a Store Manager',v.s===200,JSON.stringify([v.s,v.j]).slice(0,160));
+  const SM=mint('team.boss','store_manager');
+  let r=await call('GET','/api/auth/users',{token:SM}); const ids=(r.j.users||[]).map(u=>u.userId);
+  ok('team: Store Manager sees own shop only',r.s===200&&ids.includes('team.member')&&!ids.includes('other.member')&&!ids.includes('qa.admin'),JSON.stringify(ids));
+  r=await call('POST','/api/auth/users/team.member/verify',{token:SM,body:{decision:'approve',storeId:teamShop}}); ok('team: Store Manager approves own shop member',r.s===200,JSON.stringify([r.s,r.j]).slice(0,160));
+  r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{role:'fraud_analyst'}}); ok('team: Store Manager changes a member role',r.s===200&&r.j.user?.role==='fraud_analyst',JSON.stringify([r.s,r.j]).slice(0,160));
+  r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{role:'store_manager'}}); ok('team: cannot make another Store Manager',r.s===403,String(r.s));
+  r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{role:'merchant_user',storeId:otherShop}}); ok('team: cannot move someone to another shop',r.s===403,String(r.s));
+  r=await call('POST','/api/auth/users/other.member/verify',{token:SM,body:{decision:'approve',storeId:otherShop}}); ok('team: cannot approve someone in another shop',r.s===403,String(r.s));
+  r=await call('PATCH','/api/auth/users/qa.admin/role',{token:SM,body:{status:'suspended'}}); ok('team: cannot touch the administrator',r.s===403,String(r.s));
+  r=await call('POST','/api/auth/invitations',{token:SM,body:{email:'team.new@example.com',userId:'team.new',role:'merchant_user',storeId:otherShop}}); ok('team: cannot invite to another shop',r.s===403,String(r.s));
+  r=await call('POST','/api/auth/invitations',{token:SM,body:{email:'team.new@example.com',userId:'team.new',role:'merchant_user'}}); ok('team: invites to own shop',r.s===201&&r.j.invitation?.storeId===teamShop,JSON.stringify([r.s,r.j]).slice(0,200));
+  r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{status:'suspended'}}); ok('team: deactivates a member',r.s===200&&r.j.user?.status==='suspended',String(r.s));
+  // Take "Manage team" away from Store Managers: the same actions are refused.
+  const pm=await call('GET','/api/auth/permissions',{token:A}); const smPerms=(pm.j.matrix?.roles??pm.j.roles??{}).store_manager;
+  const base=Array.isArray(smPerms)?smPerms.filter(p=>p!=='team:manage'):['queue:view'];
+  let u=await call('PUT','/api/auth/permissions/store_manager',{token:A,body:{permissions:base}});
+  r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{status:'active'}}); ok('team: without the permission it is refused',u.s===200&&r.s===403,JSON.stringify([u.s,r.s]));
+  await call('POST','/api/auth/permissions/store_manager/reset',{token:A});
+  r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{status:'active'}}); ok('team: permission back after reset',r.s===200,String(r.s));}
   ok('console: each signed-in person has their own rate limit',ra2<=ra1&&rb1>ra2,[ra1,ra2,rb1].join(','));
   const q1=mk({merchant_id:ss.id}), q2=mk({merchant_id:ss.id});
   await call('POST','/api/v1/returns/batch',{key:ss.key,body:[q1,q2],hdr:hk()});

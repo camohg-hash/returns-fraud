@@ -67,6 +67,7 @@ export type WorkspaceViewId =
   | 'rules'
   | 'analytics_dashboard'
   | 'access_control'
+  | 'team'
   | 'admin_panel';
 
 export type RbacPermission =
@@ -98,6 +99,7 @@ export type RbacPermission =
   | 'rules:edit'
   | 'analytics:view'
   | 'rbac:manage_users'
+  | 'team:manage'
   | 'admin:panel';
 
 export type AuthSource = 'server_password' | 'google';
@@ -304,6 +306,7 @@ export const ROLE_DEFINITIONS: Record<UserRole, RoleDefinition> = {
       'evaluator:view',
       'evaluator:add_to_queue',
       'images:use',
+      'team:manage',
     ],
     allowedViews: [
       'queue',
@@ -524,6 +527,7 @@ export const PERMISSION_CATALOG: Array<{
   { id: 'tenants:view', group: 'Multi-Merchant Scale', label: 'View assigned merchant tenant profile & quota' },
   { id: 'tenants:manage', group: 'Multi-Merchant Scale', label: 'Provision merchants, rotate API keys & manage tenant quotas' },
   { id: 'rbac:manage_users', group: 'Access Control', label: 'Manage workspace team roles & account status' },
+  { id: 'team:manage', group: 'Access Control', label: 'Manage the people of their own shop (approve, invite, roles, deactivate)' },
   { id: 'admin:panel', group: 'Administration', label: 'Access unified Platform Administrator control panel' },
 ];
 
@@ -654,6 +658,9 @@ export function enforceMerchantOnboardingScopes(
 // the permissions given to the user's role (see the matrix on the Access Control screen).
 export const ADMIN_ONLY_VIEWS: readonly WorkspaceViewId[] = ['admin_panel', 'access_control'] as const;
 
+/** Roles a Store Manager with "Manage team" may give to the people of their own shop. */
+export const TEAM_ASSIGNABLE_ROLES: readonly UserRole[] = ['merchant_user', 'support_agent', 'fraud_analyst', 'auditor'];
+
 /** Permissions that belong to the Platform Administrator alone. They can never be given to a role. */
 export const ADMIN_ONLY_PERMISSIONS: ReadonlySet<RbacPermission> = new Set<RbacPermission>([
   'rbac:manage_users',
@@ -682,6 +689,7 @@ export const MUTATION_PERMISSIONS: ReadonlySet<RbacPermission> = new Set<RbacPer
   'images:use',
   'rules:edit',
   'rbac:manage_users',
+  'team:manage',
   'admin:panel',
 ]);
 
@@ -745,6 +753,7 @@ const VIEW_PERMISSION: Record<WorkspaceViewId, RbacPermission | null> = {
   rules: 'rules:view',
   analytics_dashboard: 'analytics:view',
   access_control: 'rbac:manage_users', // Platform Administrator only
+  team: 'team:manage', // Store Managers: the people of their own shop
   admin_panel: 'admin:panel',
 };
 
