@@ -1400,15 +1400,14 @@ export function AccessControlView({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-neutral-800 text-xs font-medium text-neutral-400">
-                <th className="py-2.5 px-5 whitespace-nowrap">User ID</th>
-                <th className="py-2.5 px-4 whitespace-nowrap">Operator</th>
-                <th className="py-2.5 px-4 whitespace-nowrap">Assigned Role</th>
-                <th className="py-2.5 px-4 whitespace-nowrap">Enforced Scopes</th>
-                <th className="py-2.5 px-4 whitespace-nowrap">Verification</th>
-                <th className="py-2.5 px-4 whitespace-nowrap">Status</th>
-                {canManageUsers && (
-                  <th className="py-2.5 px-5 text-right whitespace-nowrap">Role &amp; Verification</th>
-                )}
+                <th className="py-2.5 px-5 whitespace-nowrap align-middle">User ID</th>
+                <th className="py-2.5 px-4 whitespace-nowrap align-middle">Name</th>
+                <th className="py-2.5 px-4 whitespace-nowrap align-middle">Sign-in</th>
+                <th className="py-2.5 px-4 whitespace-nowrap align-middle">Shop</th>
+                <th className="py-2.5 px-4 whitespace-nowrap align-middle">Role</th>
+                <th className="py-2.5 px-4 whitespace-nowrap align-middle">Verification</th>
+                <th className="py-2.5 px-4 whitespace-nowrap align-middle">Status</th>
+                {canManageUsers && <th className="py-2.5 px-5 whitespace-nowrap align-middle">Actions</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-800/70 text-xs">
@@ -1417,29 +1416,68 @@ export function AccessControlView({
                 const vStatus = u.verificationStatus ?? (u.backendVerified ? 'verified' : 'verified');
                 const isPending = vStatus === 'pending_verification';
                 const isRejected = vStatus === 'rejected';
+                // Google accounts have no password in Tudu, so they cannot get a password reset.
+                const hasPassword = u.authSource === 'server_password' && !u.isAdmin;
+                const shopName = shops.find((sh) => sh.merchantId === u.storeId)?.name;
                 return (
                   <tr key={`${u.uid}_${u.userId}`} className="hover:bg-neutral-900/50 transition-colors">
-                    <td className="py-3 px-5 font-mono text-white whitespace-nowrap">
+                    <td className="py-3 px-5 align-middle font-mono text-white whitespace-nowrap">
                       {u.userId}
-                      {isSelf && (
-                        <span className="ml-2 text-[10px] font-mono text-neutral-500 uppercase">
-                          (You)
-                        </span>
+                      {isSelf && <span className="ml-2 text-[10px] font-mono text-neutral-500 uppercase">(You)</span>}
+                    </td>
+                    <td className="py-3 px-4 align-middle text-neutral-200 whitespace-nowrap">{u.displayName}</td>
+                    <td className="py-3 px-4 align-middle whitespace-nowrap">
+                      <span className="font-mono text-[11px] text-neutral-400">{hasPassword ? 'Password' : 'Google'}</span>
+                    </td>
+                    <td className="py-3 px-4 align-middle whitespace-nowrap">
+                      {u.isAdmin ? (
+                        <span className="text-[11px] text-neutral-500">All shops</span>
+                      ) : canManageUsers ? (
+                        <select
+                          aria-label={`Shop for ${u.userId}`}
+                          value={shopChoice[u.userId] ?? u.storeId ?? ''}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setShopChoice((prev) => ({ ...prev, [u.userId]: v }));
+                            if (!isPending) void handleUpdateUser(u, u.role, u.status, v);
+                          }}
+                          className="h-7 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none cursor-pointer w-full max-w-[11rem]"
+                        >
+                          <option value="" disabled>Choose a shop…</option>
+                          {shops.map((sh) => (
+                            <option key={sh.merchantId} value={sh.merchantId}>
+                              {sh.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-neutral-300">{shopName ?? '-'}</span>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-neutral-200 whitespace-nowrap">
-                      {u.displayName}
+                    <td className="py-3 px-4 align-middle whitespace-nowrap">
+                      {canManageUsers ? (
+                        <select
+                          aria-label={`Change role for ${u.userId}`}
+                          value={u.role}
+                          disabled={isSelf || u.isAdmin}
+                          title={isSelf || u.isAdmin ? 'An administrator\'s role cannot be changed here' : undefined}
+                          onChange={(e) => void handleUpdateUser(u, e.target.value as UserRole, u.status)}
+                          className="disabled:opacity-60 disabled:cursor-default h-7 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none cursor-pointer w-full max-w-[11rem]"
+                        >
+                          {ALL_USER_ROLES.map((r) => (
+                            <option key={r} value={r}>
+                              {ROLE_DEFINITIONS[r].label}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <RoleBadge role={u.role} />
+                      )}
+                      <div className="mt-1 font-mono text-[10px] text-neutral-500">
+                        {u.scopes.length} scopes{!isExemptOperationalRole(u.role) ? ' · read-only' : ''}
+                      </div>
                     </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <RoleBadge role={u.role} />
-                    </td>
-                    <td className="py-3 px-4">
-                      <span className="font-mono text-[11px] text-neutral-400">
-                        {u.scopes.length} scopes
-                        {!isExemptOperationalRole(u.role) ? ' (read-only)' : ''}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
+                    <td className="py-3 px-4 align-middle whitespace-nowrap">
                       <span
                         className={`inline-flex items-center px-2 py-0.5 text-[10px] font-mono rounded-xs border ${
                           isPending
@@ -1452,37 +1490,14 @@ export function AccessControlView({
                         {isPending ? 'pending' : isRejected ? 'rejected' : 'verified'}
                       </span>
                     </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <span
-                        className={`font-mono text-[11px] ${
-                          u.status === 'active' ? 'text-emerald-400' : 'text-red-400'
-                        }`}
-                      >
+                    <td className="py-3 px-4 align-middle whitespace-nowrap">
+                      <span className={`font-mono text-[11px] ${u.status === 'active' ? 'text-emerald-400' : 'text-red-400'}`}>
                         {u.status}
                       </span>
                     </td>
                     {canManageUsers && (
-                      <td className="py-3 px-5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
-                          {!u.isAdmin && (
-                            <select
-                              aria-label={`Shop for ${u.userId}`}
-                              value={shopChoice[u.userId] ?? u.storeId ?? ''}
-                              onChange={(e) => {
-                                const v = e.target.value;
-                                setShopChoice((prev) => ({ ...prev, [u.userId]: v }));
-                                if (!isPending) void handleUpdateUser(u, u.role, u.status, v);
-                              }}
-                              className="h-7 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none cursor-pointer max-w-[10rem]"
-                            >
-                              <option value="" disabled>Choose a shop…</option>
-                              {shops.map((sh) => (
-                                <option key={sh.merchantId} value={sh.merchantId}>
-                                  {sh.name}
-                                </option>
-                              ))}
-                            </select>
-                          )}
+                      <td className="py-3 px-5 align-middle">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-[16rem]">
                           {isPending && authToken && (
                             <>
                               <button
@@ -1503,63 +1518,27 @@ export function AccessControlView({
                               </button>
                             </>
                           )}
-                          <select
-                            aria-label={`Change role for ${u.userId}`}
-                            value={u.role}
-                            onChange={(e) =>
-                              void handleUpdateUser(
-                                u,
-                                e.target.value as UserRole,
-                                u.status
-                              )
-                            }
-                            className="h-7 px-2 text-xs bg-black border border-neutral-800 rounded-md text-neutral-200 focus:border-neutral-500 focus:outline-none cursor-pointer"
-                          >
-                            {ALL_USER_ROLES.map((r) => (
-                              <option key={r} value={r}>
-                                {ROLE_DEFINITIONS[r].label}
-                              </option>
-                            ))}
-                          </select>
                           {!isSelf && !isPending && (
-                            <button
-                              type="button"
-                              onClick={() => void handleSignOutUser(u)}
-                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
-                            >
+                            <button type="button" onClick={() => void handleSignOutUser(u)} className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer whitespace-nowrap">
                               Sign out
                             </button>
                           )}
-                          {!isSelf && !isPending && (
-                            <button
-                              type="button"
-                              onClick={() => void handleResetPassword(u)}
-                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
-                            >
+                          {!isSelf && !isPending && hasPassword && (
+                            <button type="button" onClick={() => void handleResetPassword(u)} className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer whitespace-nowrap">
                               Reset password
                             </button>
                           )}
                           {!isSelf && (
                             <button
                               type="button"
-                              onClick={() =>
-                                void handleUpdateUser(
-                                  u,
-                                  u.role,
-                                  u.status === 'active' ? 'suspended' : 'active'
-                                )
-                              }
-                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
+                              onClick={() => void handleUpdateUser(u, u.role, u.status === 'active' ? 'suspended' : 'active')}
+                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer whitespace-nowrap"
                             >
                               {u.status === 'active' ? 'Deactivate' : 'Reactivate'}
                             </button>
                           )}
                           {!isSelf && !isPending && (
-                            <button
-                              type="button"
-                              onClick={() => openEdit(u)}
-                              className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer"
-                            >
+                            <button type="button" onClick={() => openEdit(u)} className="h-7 px-2.5 text-[11px] font-medium text-neutral-300 bg-neutral-900 border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white cursor-pointer whitespace-nowrap">
                               Edit
                             </button>
                           )}
@@ -1573,6 +1552,7 @@ export function AccessControlView({
                               Delete
                             </button>
                           )}
+                          {isSelf && <span className="text-[11px] text-neutral-600">-</span>}
                         </div>
                       </td>
                     )}
