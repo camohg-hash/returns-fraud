@@ -189,16 +189,27 @@ const MAX_INVITATIONS = 500;
 const MAX_PASSWORD_RESETS = 500;
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_MAX_REQUESTS = 30;
-// The one platform administrator's Google email, set in .env (ADMIN_EMAIL).
-const BOOTSTRAPPED_ADMIN_EMAIL = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
-if (!BOOTSTRAPPED_ADMIN_EMAIL) {
+// The platform administrators' Google emails, set in .env (ADMIN_EMAIL). Several are allowed,
+// separated by commas: ADMIN_EMAIL=first@example.com,second@example.com
+export const ADMIN_EMAILS: readonly string[] = Array.from(
+  new Set(
+    (process.env.ADMIN_EMAIL ?? '')
+      .split(/[,;\s]+/)
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e))
+  )
+);
+if (ADMIN_EMAILS.length === 0) {
   console.warn('[auth] ADMIN_EMAIL is not set: nobody can sign in as the platform administrator.');
 }
-export const VERIFICATION_ADMIN_EMAIL = BOOTSTRAPPED_ADMIN_EMAIL;
+/** The first administrator is the contact address shown to people. */
+export const VERIFICATION_ADMIN_EMAIL = ADMIN_EMAILS[0] ?? '';
+/** Every administrator, for alert emails (one message to all of them). */
+export const ALL_ADMIN_EMAILS_TO = ADMIN_EMAILS.join(', ');
 
-/** The single super admin signs in with Google only. No password, invitation or reset can ever exist for that address. */
-function isSuperAdminEmail(email: string | undefined): boolean {
-  return Boolean(BOOTSTRAPPED_ADMIN_EMAIL && email && email.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL);
+/** Administrators sign in with Google only. No password, invitation or reset can ever exist for their addresses. */
+function isSuperAdminEmail(email: string | undefined | null): boolean {
+  return Boolean(email && ADMIN_EMAILS.includes(email.trim().toLowerCase()));
 }
 const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v1/certs';
 
@@ -761,14 +772,14 @@ function findAccountByIdentifier(identifierRaw: string): StoredAccount | undefin
  * The same events are always visible in the app (see listAdminAlerts).
  */
 function notifyAdmin(kind: string, subject: string, lines: string[]): void {
-  if (!BOOTSTRAPPED_ADMIN_EMAIL) return;
+  if (ADMIN_EMAILS.length === 0) return;
   const now = Date.now();
   const last = adminEmailSentAt.get(kind) ?? 0;
   if (now - last < 10 * 60_000) return;
   adminEmailSentAt.set(kind, now);
   const base = getAppBaseUrl();
   void sendEmail({
-    to: BOOTSTRAPPED_ADMIN_EMAIL,
+    to: ALL_ADMIN_EMAILS_TO,
     subject: `[Tudu] ${subject}`,
     text: [...lines, base ? `Open the app: ${base}` : ''].filter(Boolean).join('\n\n'),
     html: renderEmailHtml(subject, lines, base ? { label: 'Open Tudu', url: base } : undefined),
@@ -1844,7 +1855,7 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
   }
 
   const normalizedEmail = verifiedClaims.email.trim().toLowerCase();
-  const isBootstrappedAdmin = normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+  const isBootstrappedAdmin = isSuperAdminEmail(normalizedEmail);
   const nowIso = new Date().toISOString();
 
   // Find this person's account by their Google ID first, then by their verified email.
@@ -1897,7 +1908,8 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     account.uid = verifiedClaims.uid;
     account.authSource = 'google';
     account.email = verifiedClaims.email;
-    account.isAdmin = isBootstrappedAdmin || account.isAdmin;
+    // Admin comes only from ADMIN_EMAIL: taking an email off the list removes its admin rights.
+    account.isAdmin = isBootstrappedAdmin;
     if (isBootstrappedAdmin) {
       if (account.role !== 'fraud_analyst') {
         account.role = 'fraud_analyst';
@@ -3312,7 +3324,11 @@ export function registerAuthPersistence(): void {
     read: () => Array.from(accountsByUserId.values()),
     hydrate: (rows) => {
       accountsByUserId.clear();
-      for (const a of rows) accountsByUserId.set(a.userId, a);
+      for (const a of rows) {
+        // A Google account is admin only while its email is in ADMIN_EMAIL.
+        if (a.authSource === 'google' && a.isAdmin && !isSuperAdminEmail(a.email)) a.isAdmin = false;
+        accountsByUserId.set(a.userId, a);
+      }
     },
     orderBy: 'seq ASC',
   });

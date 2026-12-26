@@ -61,6 +61,8 @@ try {
   for (const f of failed) console.error(`FAIL ${f.name}: ${String(f.actual).slice(0, 200)}`);
   console.log(`${results.length - failed.length}/${results.length} unit tests passed`);
   // Anyone can sign in with Google: a new email gets its own member account, held until the admin verifies it.
+  // Two administrators in ADMIN_EMAIL (comma-separated); both must get admin rights.
+  process.env.ADMIN_EMAIL = 'boss.one@admins.example, Boss.Two@admins.example';
   const auth = await vite.ssrLoadModule('/src/server/rbacAuth.ts');
   const google = (uid, email) =>
     auth.verifyGoogleIdTokenAndIssueSession({
@@ -72,6 +74,18 @@ try {
   const googleOk = !ga.ok && ga.verificationRequired && !gb.ok && gb.verificationRequired;
   if (!googleOk) console.error('FAIL new Google sign-ins must be held for administrator verification');
   else console.log('Google sign-up check passed');
+  const a1 = await google('unit-admin-1', 'boss.one@admins.example');
+  const a2 = await google('unit-admin-2', 'boss.two@admins.example');
+  const multiOk =
+    auth.ADMIN_EMAILS.length === 2 &&
+    a1.ok && a1.user.isAdmin === true &&
+    a2.ok && a2.user.isAdmin === true &&
+    auth.VERIFICATION_ADMIN_EMAIL === 'boss.one@admins.example' &&
+    ga.ok === false;
+  if (!multiOk) {
+    console.error('FAIL every email in ADMIN_EMAIL must sign in as administrator', JSON.stringify({ n: auth.ADMIN_EMAILS.length, a1: a1.ok && a1.user.isAdmin, a2: a2.ok && a2.user.isAdmin }));
+    process.exitCode = 1;
+  } else console.log('Multiple admins check passed');
 
   process.exitCode = failed.length || badImports.length || !googleOk ? 1 : 0;
 } finally {

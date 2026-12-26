@@ -146,6 +146,7 @@ import {
   adminCreatePasswordReset,
   adminSignOutUser,
   VERIFICATION_ADMIN_EMAIL,
+  ALL_ADMIN_EMAILS_TO,
   assertSessionSecretConfigured,
   checkPasswordResetToken,
   completePasswordReset,
@@ -6317,8 +6318,8 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
 
   // CODE-02: alerts go to the log, to ALERT_WEBHOOK_URL (if set) and by email to the administrator (if mail is set up).
   setAlertSender((subject, text) => {
-    if (isMailConfigured() && VERIFICATION_ADMIN_EMAIL) {
-      void sendEmail({ to: VERIFICATION_ADMIN_EMAIL, subject: `[Returns Fraud Agent] ${subject}`, text });
+    if (isMailConfigured() && ALL_ADMIN_EMAILS_TO) {
+      void sendEmail({ to: ALL_ADMIN_EMAILS_TO, subject: `[Returns Fraud Agent] ${subject}`, text });
     }
   });
   process.on('unhandledRejection', (reason) => {
