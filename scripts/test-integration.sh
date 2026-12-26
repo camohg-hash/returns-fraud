@@ -6,6 +6,9 @@ cd "$(dirname "$0")/.."
 export TEST_DB=${TEST_DB:-returns_fraud_test}
 export PORT=3100
 LOG=$(mktemp)
+# The queue's "Simulate Incoming" returns, written out so the tests can send them like the button does.
+export SIM_SPECS=$(mktemp)
+node --import tsx -e "import('./src/engine/liveFeed.ts').then(m=>require('fs').writeFileSync(process.env.SIM_SPECS,JSON.stringify([0,1,2,3,4,5].map(i=>m.buildIncomingReturnEventPayload(i)))))" || exit 1
 psql postgres -qc "DROP DATABASE IF EXISTS $TEST_DB" -c "CREATE DATABASE $TEST_DB" || exit 1
 export AUTH_SESSION_SECRET=test-secret-for-ci-1234567890-abcdef DATABASE_URL="postgres://localhost/$TEST_DB" SEED_DEMO_MERCHANTS=false PASSWORD_BREACH_CHECK=off FRAUD_AGENT_API_KEY=platformkey-test-1234567890 RMS_WEBHOOK_SECRET=whsec-test-1234567890abcdef LOG_LEVEL=info SERVER_LOG=$LOG
 PID=""

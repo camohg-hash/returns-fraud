@@ -118,7 +118,7 @@ export function buildIncomingReturnEventPayload(
         ],
         order_date: orderIso,
         return_date: returnIso,
-        reason: 'wrong_item',
+        reason: 'counterfeit_swap',
         opened: true,
         original_packaging: false,
         shipped_weight_grams: 1420,
@@ -304,7 +304,7 @@ export function buildIncomingReturnEventPayload(
       ],
       order_date: makeIsoOffset(now, -9),
       return_date: returnIso,
-      reason: 'item_not_received',
+      reason: 'not_as_described',
       opened: false,
       original_packaging: true,
       chargeback_filed: true,
@@ -414,7 +414,12 @@ export async function dispatchIncomingReturnEvent(
   });
 
   if (!res.ok) {
-    return { ok: false, request: null, error: `HTTP ${res.status}` };
+    // Show the server's own reason (e.g. a missing shop) rather than only the status code.
+    const detail = await res
+      .json()
+      .then((j: { error?: unknown }) => (typeof j?.error === 'string' ? j.error.slice(0, 200) : ''))
+      .catch(() => '');
+    return { ok: false, request: null, error: detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}` };
   }
 
   const envelope = (await res.json()) as {

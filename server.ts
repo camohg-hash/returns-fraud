@@ -1695,6 +1695,14 @@ async function startServer() {
       getConfiguredSecret('RMS_WEBHOOK_SECRET') &&
       req.header('x-webhook-signature')
     ) {
+      // The console signs the events it sends too; a signed-in operator sent with it is still
+      // recognised, so console test returns (Simulate Incoming) get the same treatment as other console calls.
+      const signedOperatorToken = (req.header('x-operator-token') || '').trim();
+      const signedOperator = signedOperatorToken ? authenticateBearerToken(signedOperatorToken) : null;
+      req.operatorVerified = Boolean(signedOperator);
+      req.operatorAdmin = Boolean(signedOperator && isPlatformAdminActor(signedOperator));
+      req.operatorId = signedOperator?.userId;
+      req.isTestData = Boolean(signedOperator) && req.header('x-test-data') === 'true';
       next();
       return;
     }

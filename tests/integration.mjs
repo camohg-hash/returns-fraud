@@ -138,6 +138,10 @@ if(phase==='post'){
   ok('API-09: check fails with a short secret',run({FRAUD_AGENT_API_KEY:'short',RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===1);
   ok('API-09: check passes with all three',run({FRAUD_AGENT_API_KEY:'k'.repeat(30),RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===0);
   // ---- start-up, console limits and queue decisions
+  // ---- queue "Simulate Incoming": every built-in test return is accepted, as the button sends it
+  if(process.env.SIM_SPECS){const specs=JSON.parse(readFileSync(process.env.SIM_SPECS,'utf8'));
+    for(const sp of specs){const rr=await call('POST','/api/console/try',{token:A,body:{method:'POST',path:'/api/v1/events',sourceHeader:'queue-live-feed',body:{event_id:sp.event_id+'-t',source_system:sp.source_system,event_type:sp.event_type,payload:sp.payload}}});
+      ok('simulate incoming: '+sp.label,rr.s===200,JSON.stringify([rr.s,rr.j]).slice(0,300));}}
   const cget=(tok,pth)=>call('POST','/api/console/try',{token:tok,body:{method:'GET',path:pth}});
   let a1=await cget(A,'/api/v1/signals'); let a2=await cget(A,'/api/v1/signals'); let b1=await cget(AN,'/api/v1/signals');
   const ra1=Number(a1.h.get('x-ratelimit-remaining')), ra2=Number(a2.h.get('x-ratelimit-remaining')), rb1=Number(b1.h.get('x-ratelimit-remaining'));
