@@ -1,3 +1,4 @@
+import { DEMO_DATA_ENABLED } from '../engine/sampleData';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { copyText } from '../copyText';
 import { subscribeConsoleEvents } from '../workspaceApi';
@@ -2341,7 +2342,8 @@ export function QueueView({
                 </button>
               )}
 
-              {isPromptOnly ? (
+              {/* Demo builds only: these replace the whole queue (and the saved copy on the server) with samples. */}
+              {!DEMO_DATA_ENABLED ? null : isPromptOnly ? (
                 <button
                   type="button"
                   onClick={onResetExtendedSamples}
@@ -2555,13 +2557,15 @@ export function QueueView({
               <div className="mt-4 flex items-center justify-center gap-3">
                 {rows.length === 0 ? (
                   <>
-                    <button
-                      type="button"
-                      onClick={onResetExtendedSamples}
-                      className="px-4 py-2 text-xs font-medium text-neutral-200 bg-neutral-900 border border-neutral-700 rounded-md hover:bg-neutral-800 whitespace-nowrap cursor-pointer"
-                    >
-                      Reload Samples
-                    </button>
+                    {DEMO_DATA_ENABLED && (
+                      <button
+                        type="button"
+                        onClick={onResetExtendedSamples}
+                        className="px-4 py-2 text-xs font-medium text-neutral-200 bg-neutral-900 border border-neutral-700 rounded-md hover:bg-neutral-800 whitespace-nowrap cursor-pointer"
+                      >
+                        Reload Samples
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={onOpenEvaluator}

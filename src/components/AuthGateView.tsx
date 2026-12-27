@@ -457,10 +457,9 @@ export function AuthGateView({
     setNotice(null);
     setSubmitting(true);
     try {
+      // No self-service reset: the shop owner or platform administrator sends a one-time link.
       if (mode === 'forgot') {
-        const { res, data } = await postJson('/api/auth/password/forgot', { identifier: userId.trim() });
-        if (!res.ok) setError(data.error ?? 'Unable to send the reset link.');
-        else setNotice(data.message ?? 'If an account exists, a reset link has been sent.');
+        switchMode('signin');
         return;
       }
       if (password !== confirmPassword) {
@@ -880,7 +879,7 @@ export function AuthGateView({
         {mode === 'forgot' || mode === 'reset' || mode === 'invite' ? (
           <form onSubmit={handleSpecialSubmit} className="mt-4 space-y-3">
             <h1 className="text-sm font-semibold text-white">
-              {mode === 'forgot' ? 'Reset your password' : mode === 'reset' ? 'Choose a new password' : 'Set up your account'}
+              {mode === 'forgot' ? 'Forgot your password?' : mode === 'reset' ? 'Choose a new password' : 'Set up your account'}
             </h1>
             {mode === 'invite' && inviteInfo && (
               <p className="text-xs text-neutral-400">
@@ -888,9 +887,10 @@ export function AuthGateView({
               </p>
             )}
             {mode === 'forgot' && (
-              <div>
-                <label htmlFor="auth-forgot-id" className="block text-xs font-medium text-neutral-400 mb-1">User ID or email</label>
-                <input id="auth-forgot-id" type="text" required maxLength={EMAIL_MAX_LEN} value={userId} onChange={(e) => setUserId(e.target.value)} className="w-full h-10 px-3 text-sm bg-black border border-neutral-800 rounded-md text-white focus:border-neutral-400 focus:outline-none" />
+              <div className="space-y-2 text-xs text-neutral-300 leading-relaxed">
+                <p>Passwords are reset by your <span className="text-white">shop owner</span> (Store Manager) or the <span className="text-white">platform administrator</span>.</p>
+                <p>Ask either of them to reset your password. They will send you a one-time link (valid for 30 minutes) where you choose a new password.</p>
+                <p className="text-neutral-500">Signed up with Google? You have no password here: use Sign in with Google.</p>
               </div>
             )}
             {mode === 'invite' && (
@@ -920,11 +920,13 @@ export function AuthGateView({
               </>
             )}
             <button type="submit" disabled={submitting} className="w-full h-10 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 cursor-pointer">
-              {submitting ? 'Please wait...' : mode === 'forgot' ? 'Email me a reset link' : mode === 'reset' ? 'Change password' : 'Create my account'}
+              {submitting ? 'Please wait...' : mode === 'forgot' ? 'Back to sign in' : mode === 'reset' ? 'Change password' : 'Create my account'}
             </button>
-            <button type="button" onClick={() => switchMode('signin')} className="w-full text-[11px] text-neutral-400 hover:text-white cursor-pointer">
-              Back to sign in
-            </button>
+            {mode !== 'forgot' && (
+              <button type="button" onClick={() => switchMode('signin')} className="w-full text-[11px] text-neutral-400 hover:text-white cursor-pointer">
+                Back to sign in
+              </button>
+            )}
           </form>
         ) : mode === 'qr' ? (
           <div className="mt-4 space-y-4">

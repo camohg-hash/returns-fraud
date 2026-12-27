@@ -2456,22 +2456,6 @@ async function emailResetLink(account: StoredAccount, token: string, byAdmin: bo
  * "Forgot password": always succeeds from the caller's point of view, so it cannot be used to
  * find out which emails or User IDs exist. The email is sent only when the account exists.
  */
-export async function requestPasswordReset(identifier: string): Promise<void> {
-  const account = findAccountByIdentifier(identifier);
-  if (!account || account.authSource !== 'server_password' || account.isAdmin || isSuperAdminEmail(account.email) || account.status !== 'active' || !account.email) {
-    return;
-  }
-  const token = issuePasswordResetToken(account.userId, 'forgot', RESET_TTL_MS);
-  recordRbacAudit({
-    actorUid: account.uid,
-    actorUserId: account.userId,
-    actorRole: account.role,
-    action: 'password_reset_requested',
-    targetId: account.userId,
-    summary: `Password reset link requested for ${account.userId}`,
-  });
-  await emailResetLink(account, token, false);
-}
 
 /** Platform Administrator starts a reset for someone else (they cannot see or choose the password). */
 export async function adminCreatePasswordReset(params: {
@@ -2504,8 +2488,10 @@ export async function adminCreatePasswordReset(params: {
     summary: `${actorLabel(params.actor)} started a password reset for ${target.userId}`,
   });
   const emailed = await emailResetLink(target, token, true);
-  // When no email could be sent, the administrator gets the link to pass on safely.
-  return { ok: true, emailed, link: emailed ? null : resetLink(token), expiresInMinutes: RESET_TTL_MS / 60_000 };
+  // The administrator or shop owner always gets the one-time link to send to the user themselves
+  // (it is also emailed when an email service is set up).
+  // Without APP_URL the link is site-relative; the page adds its own address before showing it.
+  return { ok: true, emailed, link: resetLink(token) ?? `/?reset=${encodeURIComponent(token)}`, expiresInMinutes: RESET_TTL_MS / 60_000 };
 }
 
 /** The administrator ends every session of one user (the user can sign in again). */

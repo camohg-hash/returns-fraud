@@ -1030,6 +1030,8 @@ function WorkspaceApp({
   );
 
   const handleLoadPromptSamplesOnly = useCallback(() => {
+    // Live data: never swap the real queue (and its saved copy) for demo samples.
+    if (!DEMO_DATA_ENABLED) return;
     if (!canRef.current('queue:remove')) {
       showFeedback('Read-only mode: your role does not have permission to change queue datasets.');
       return;
@@ -1041,6 +1043,8 @@ function WorkspaceApp({
   }, [isAdmin, showFeedback]);
 
   const handleResetExtendedSamples = useCallback(() => {
+    // Live data: never swap the real queue (and its saved copy) for demo samples.
+    if (!DEMO_DATA_ENABLED) return;
     if (!canRef.current('queue:remove')) {
       showFeedback('Read-only mode: your role does not have permission to reset queue datasets.');
       return;

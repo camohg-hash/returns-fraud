@@ -186,6 +186,16 @@ if(phase==='post'){
   r=await call('PATCH','/api/auth/users/qa.admin/role',{token:SM,body:{status:'suspended'}}); ok('team: cannot touch the administrator',r.s===403,String(r.s));
   r=await call('POST','/api/auth/invitations',{token:SM,body:{email:'team.new@example.com',userId:'team.new',role:'merchant_user',storeId:otherShop}}); ok('team: cannot invite to another shop',r.s===403,String(r.s));
   r=await call('POST','/api/auth/invitations',{token:SM,body:{email:'team.new@example.com',userId:'team.new',role:'merchant_user'}}); ok('team: invites to own shop',r.s===201&&r.j.invitation?.storeId===teamShop,JSON.stringify([r.s,r.j]).slice(0,200));
+  // ---- password reset: only the shop owner or the administrator, who get a one-time link to send
+  r=await call('POST','/api/auth/password/forgot',{body:{identifier:'team.member'}}); ok('reset: no self-service email reset',r.s===200&&r.j.self_service===false&&/shop owner|administrator/i.test(r.j.message||''),JSON.stringify([r.s,r.j]).slice(0,200));
+  r=await call('POST','/api/auth/users/other.member/password-reset',{token:SM}); ok('reset: shop owner cannot reset another shop member',r.s===403,String(r.s));
+  r=await call('POST','/api/auth/users/team.member/password-reset',{token:SM}); ok('reset: shop owner gets a link for own shop member',r.s===200&&typeof r.j.link==='string'&&r.j.link.includes('reset='),JSON.stringify([r.s,r.j?.link?'link':'no link']));
+  {const tok=decodeURIComponent(String(r.j?.link||'').split('reset=')[1]||'');const NEWPW='Fresh-Lantern-Quartz-58';
+   let q=await call('POST','/api/auth/password/reset',{body:{token:tok,password:NEWPW}}); ok('reset: the link sets a new password',q.s===200&&q.j.ok,JSON.stringify([q.s,q.j]).slice(0,160));
+   q=await call('POST','/api/auth/password/reset',{body:{token:tok,password:'Another-Lantern-Quartz-59'}}); ok('reset: the link works only once',q.s!==200||!q.j.ok,String(q.s));
+   q=await login('team.member',NEWPW); ok('reset: user signs in with the new password',q.s===200,JSON.stringify([q.s,q.j?.error]).slice(0,160));}
+  r=await call('POST','/api/auth/users/team.member/password-reset',{token:A}); ok('reset: administrator also gets a link',r.s===200&&typeof r.j.link==='string',String(r.s));
+  r=await call('POST','/api/auth/users/team.member/password-reset',{token:mint('team.member','merchant_user')}); ok('reset: a normal member cannot reset passwords',r.s===403,String(r.s));
   r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{status:'suspended'}}); ok('team: deactivates a member',r.s===200&&r.j.user?.status==='suspended',String(r.s));
   // Take "Manage team" away from Store Managers: the same actions are refused.
   const pm=await call('GET','/api/auth/permissions',{token:A}); const smPerms=(pm.j.matrix?.roles??pm.j.roles??{}).store_manager;

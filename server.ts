@@ -163,7 +163,6 @@ import {
   listShopUserEmails,
   listInvitations,
   previewInvitation,
-  requestPasswordReset,
   revokeInvitation,
   confirmMfaEnrollment,
   createMerchantOnboarding,
@@ -2155,27 +2154,14 @@ async function startServer() {
   });
 
   // ---- Forgot password / reset (one-time email link) ------------------------------------
-  app.post('/api/auth/password/forgot', async (req: Request, res: Response) => {
-    const clientIp = req.ip || 'unknown';
-    const rl = checkAuthRateLimit(`forgot:${clientIp}`);
-    if (!rl.allowed) {
-      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
-      res.status(429).json({ ok: false, error: `Too many requests. Retry in ${rl.retryAfterSeconds}s.` });
-      return;
-    }
-    const identifier =
-      typeof (req.body as { identifier?: unknown })?.identifier === 'string'
-        ? ((req.body as { identifier: string }).identifier as string).slice(0, 160)
-        : '';
-    if (identifier.trim()) {
-      // Per-identifier limit as well, so one inbox cannot be flooded with reset emails.
-      const perId = checkAuthRateLimit(`forgot_id:${identifier.trim().toLowerCase()}`);
-      if (perId.allowed) await requestPasswordReset(identifier);
-    }
-    // Same answer whether or not the account exists.
+  // Passwords are reset only by the platform administrator or the user's shop owner (Store Manager with
+  // "Manage team"), who send the user a one-time link. There is no self-service email reset.
+  app.post('/api/auth/password/forgot', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      message: 'If an account with that email or User ID exists, a reset link has been sent.',
+      self_service: false,
+      message:
+        "Passwords are reset by your shop owner or the platform administrator. Ask them to send you a one-time reset link.",
     });
   });
 

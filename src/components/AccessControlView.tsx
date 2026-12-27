@@ -721,12 +721,14 @@ export function AccessControlView({
       setError(data.error ?? 'Unable to start the password reset.');
       return;
     }
-    if (data.emailed) {
-      setFeedback(`Reset link emailed to ${u.userId}. It works once for 30 minutes.`);
-    } else {
-      setFeedback(`No email service is set up. Copy this one-time link (30 minutes) and send it to ${u.userId}.`);
-      setShownLink(data.link ?? null);
-    }
+    // The link is always shown so the administrator or shop owner can send it to the user themselves.
+    setFeedback(
+      data.emailed
+        ? `Reset link also emailed to ${u.userId}. Copy it below to send it another way. It works once, for 30 minutes.`
+        : `Copy this one-time link and send it to ${u.userId}. It works once, for 30 minutes.`
+    );
+    const link = data.link ?? null;
+    setShownLink(link && link.startsWith('/') ? `${window.location.origin}${link}` : link);
   };
 
   // FUNC-01: edit name and email (the user ID never changes), and delete test accounts.
@@ -1349,7 +1351,7 @@ export function AccessControlView({
 
         {shownLink && canManageUsers && (
           <div className="px-5 py-3 border-b border-neutral-800 bg-black/60 text-xs">
-            <p className="text-neutral-300 mb-1">One-time link (shown once, do not share publicly):</p>
+            <p className="text-neutral-300 mb-1">One-time link: send it only to that person (shown once, do not share publicly).</p>
             <div className="flex items-center gap-2">
               <input readOnly value={shownLink} onFocus={(e) => e.currentTarget.select()} className="flex-1 h-8 px-2 text-[11px] font-mono bg-black border border-neutral-800 rounded-md text-white" />
               <button type="button" onClick={() => { void copyText(shownLink); }} className="h-8 px-3 text-xs font-semibold text-black bg-white rounded-md cursor-pointer">Copy</button>
