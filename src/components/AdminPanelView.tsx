@@ -8,6 +8,7 @@ import {
   Mail,
   Plug,
   ShieldCheck,
+  Send,
   SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
@@ -27,6 +28,7 @@ import { EmailReportsView } from './EmailReportsView';
 import { IntegrationView } from './IntegrationView';
 import { MerchantsScaleView } from './MerchantsScaleView';
 import { BillingPanel } from './BillingPanel';
+import { ConnectionsPanel } from './ConnectionsPanel';
 import { RestApiView } from './RestApiView';
 import { RulesAndTestsView } from './RulesAndTestsView';
 
@@ -38,7 +40,7 @@ export type AdminPanelTab =
   | 'integrations'
   | 'reports';
 
-type IntegrationsSubTab = 'rest_api' | 'integration' | 'batch';
+type IntegrationsSubTab = 'rest_api' | 'integration' | 'batch' | 'connections';
 
 interface AdminPanelTabMeta {
   id: AdminPanelTab;
@@ -75,7 +77,7 @@ const ADMIN_TABS: readonly AdminPanelTabMeta[] = [
   {
     id: 'integrations',
     label: 'API, RMS & Batch',
-    description: 'REST API explorer, RMS webhooks & adapters, and Batch JSONL CLI ingestion',
+    description: 'REST API explorer, RMS webhooks & adapters, Batch JSONL CLI ingestion, and Connections (alerts, returns platform)',
     icon: Code2,
   },
   {
@@ -94,6 +96,7 @@ const INTEGRATIONS_SUBTABS: ReadonlyArray<{
   { id: 'rest_api', label: 'REST API Explorer', icon: Code2 },
   { id: 'integration', label: 'RMS Integration', icon: Plug },
   { id: 'batch', label: 'Batch CLI', icon: Terminal },
+  { id: 'connections', label: 'Connections', icon: Send },
 ];
 
 export interface AdminPanelViewProps {
@@ -354,6 +357,7 @@ export function AdminPanelView({
               onImportToQueue={onImportBatchToQueue}
             />
           )}
+          {integrationsSubTab === 'connections' && <ConnectionsPanel authToken={authToken} tenants={tenants} />}
         </div>
       )}
 

@@ -3,7 +3,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { resolveRoutingInstruction, isCanonicalReturnRequest, validateCanonicalRequest } from './src/server/routingChecks.ts';
 import { assertRequiredSecrets } from './src/server/startupChecks.ts';
 import { registerRecordRoutes } from './src/server/recordRoutes.ts';
-import { log, recordRequestMetric, getMetrics, setAlertSender, sendAlert } from './src/server/logger.ts';
+import { log, recordRequestMetric, getMetrics, setAlertSender, sendAlert, setAlertWebhookResolver } from './src/server/logger.ts';
+import {
+  alertWebhookUrl,
+  getOutboundSettings,
+  registerOutboundSettingsPersistence,
+  returnsCallbackUrlFor,
+  updateOutboundSettings,
+} from './src/server/outboundSettings.ts';
 import type { AuthenticatedUser, RbacPermission } from './src/engine/rbac.ts';
 import { assertEncryptionConfigured } from './src/server/dataCrypto.ts';
 import {
@@ -18,7 +25,7 @@ import {
 } from './src/server/db.ts';
 import { registerAuthPersistence } from './src/server/rbacAuth.ts';
 import { registerTenantPersistence } from './src/server/tenantManager.ts';
-import { registerDenyAlertPersistence } from './src/server/denyAlerts.ts';
+import { assertPublicHostResolution, registerDenyAlertPersistence, validateWebhookUrl } from './src/server/denyAlerts.ts';
 import { registerAbuseAlertPersistence } from './src/server/abuseAlerts.ts';
 import { registerSandboxPersistence } from './src/server/sandboxRules.ts';
 import { validateReturnData } from './src/engine/returnValidation.ts';
@@ -58,6 +65,16 @@ import { GoogleGenAI } from '@google/genai';
 import { registerLegalPages } from './src/server/legalPages.ts';
 import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
 import { IMAGE_MODEL, pickImageModel } from './src/server/imageModels.ts';
+import {
+  attachEvidenceImage,
+  deleteEvidenceImage,
+  getEvidenceImageFile,
+  getEvidenceImageMeta,
+  listEvidenceImages,
+  parseImageDataUrl,
+  saveEvidenceImage,
+  type EvidenceScope,
+} from './src/server/evidenceImages.ts';
 import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from './src/server/transcribe.ts';
 import {
   ReturnsFraudAgent,
@@ -1385,6 +1402,8 @@ async function startServer() {
   registerWarehousePersistence();
   registerPolicyHistoryPersistence();
   registerBillingPersistence();
+  registerOutboundSettingsPersistence();
+  setAlertWebhookResolver(alertWebhookUrl);
   registerRateLimitPersistence();
   registerServerPersistence();
   await initDatabase();
@@ -3190,16 +3209,98 @@ async function startServer() {
     updatedAt: w.updatedAt,
   });
 
-  // QUEUE-01: tell the returns platform about a changed decision (needs RETURNS_PLATFORM_CALLBACK_URL).
+  // ---- Customer replies: email a drafted reply to the customer of a return in the queue.
+  // The address always comes from the saved return (never from the browser), and only people who
+  // can act on that return (same shop, or the administrator) can send.
+  app.get('/api/customer-replies/config', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({ ok: true, mail_configured: isMailConfigured() });
+  });
+  app.post('/api/customer-replies/send', express.json({ limit: '32kb' }), async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const secFetchSite = req.header('sec-fetch-site');
+    if ((secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') || req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Cross-origin request is forbidden.' });
+      return;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (!authorizePermission(actor, 'queue:add_note')) {
+      res.status(403).json({ ok: false, error: 'Your role cannot contact customers.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { requestId?: unknown; subject?: unknown; message?: unknown };
+    const requestId = typeof body.requestId === 'string' ? body.requestId.trim().slice(0, 128) : '';
+    const subject = typeof body.subject === 'string' ? body.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
+    const message = typeof body.message === 'string' ? body.message.trim().slice(0, 8000) : '';
+    if (!requestId || !subject || !message) {
+      res.status(400).json({ ok: false, error: 'A return, a subject and a message are required.' });
+      return;
+    }
+    const queued = workspaceItems.get(`queue_return:${requestId}`)?.data as
+      | { request?: { merchant_id?: string; customer?: { email?: string } } }
+      | undefined;
+    if (!queued?.request) {
+      res.status(404).json({ ok: false, error: 'This return is not in the saved queue.' });
+      return;
+    }
+    const shop = (queued.request.merchant_id ?? '').trim().toLowerCase();
+    const myShop = (actor.storeId ?? '').trim().toLowerCase();
+    if (!isPlatformAdminActor(actor) && !isExemptOperationalRole(actor.role) && (!shop || shop !== myShop)) {
+      res.status(403).json({ ok: false, error: 'This return belongs to another shop.' });
+      return;
+    }
+    const to = (queued.request.customer?.email ?? '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      res.status(400).json({ ok: false, error: 'This return has no valid customer email address.' });
+      return;
+    }
+    if (!isMailConfigured()) {
+      res.status(503).json({ ok: false, error: 'Email is not set up on the server yet, so the reply cannot be sent. Copy it instead.' });
+      return;
+    }
+    const rl = checkAuthRateLimit(`customer_reply:${actor.uid}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ ok: false, error: `Too many replies sent. Try again in ${rl.retryAfterSeconds}s.` });
+      return;
+    }
+    const paragraphs = message.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+    const sent = await sendEmail({ to, subject, text: message, html: renderEmailHtml(subject, paragraphs) });
+    recordRbacAudit({
+      actorUid: actor.uid,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'customer_reply_sent',
+      targetId: requestId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128) || 'return',
+      summary: `${sent ? 'Emailed' : 'Could NOT email'} the customer of ${requestId}: "${subject}"`.slice(0, 240),
+    });
+    if (!sent) {
+      res.status(502).json({ ok: false, error: 'The email service did not accept the message. Try again later.' });
+      return;
+    }
+    res.json({ ok: true, sent_to: to });
+  });
+
+  // QUEUE-01: tell the returns platform about a changed decision (URL set in Admin Panel > Connections).
   const notifyReturnsPlatform = (item: WorkspaceItem, actor: AuthenticatedUser) => {
     if (item.kind !== 'queue_override') return;
     const data = item.data as { action?: string; at?: string; by?: { userId?: string; name?: string; role?: string } };
     if (data.at !== item.updatedAt) return; // nothing new was decided
-    const url = (process.env.RETURNS_PLATFORM_CALLBACK_URL || '').trim();
-    if (!url) return;
     const queued = workspaceItems.get(`queue_return:${item.id}`)?.data as
       | { request?: { merchant_id?: string } }
       | undefined;
+    // The shop's own returns platform URL, else the default (Admin Panel > Connections), else the server setting.
+    const url = returnsCallbackUrlFor(queued?.request?.merchant_id);
+    if (!url) return;
     const payload = JSON.stringify({
       event: 'return.decision_overridden',
       request_id: item.id,
@@ -3221,7 +3322,13 @@ async function startServer() {
         targetId: item.id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128) || 'override',
         summary: `Returns platform ${ok ? 'notified' : 'could NOT be notified'} of override: ${detail}`.slice(0, 240),
       });
-    void fetch(url, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(5000) })
+    const safe = validateWebhookUrl(url);
+    if (!safe.ok) {
+      record(false, safe.error);
+      return;
+    }
+    void assertPublicHostResolution(safe.url)
+      .then(() => fetch(safe.url, { method: 'POST', headers, body: payload, redirect: 'manual', signal: AbortSignal.timeout(5000) }))
       .then((r) => record(r.ok, `HTTP ${r.status}`))
       .catch((e: unknown) => record(false, e instanceof Error ? e.message : 'network error'));
   };
@@ -3966,6 +4073,93 @@ async function startServer() {
     }
     auditShop(actor, 'billing_prices_updated', 'plan_prices', `Plan prices: ${JSON.stringify(result.prices)}`);
     res.json({ ok: true, prices: result.prices });
+  });
+
+  // ---- Connections: where alerts and changed decisions are sent (Platform Administrator only)
+  app.use('/api/admin/connections', express.json({ limit: '256kb' }));
+  const connectionsView = () => {
+    const st = getOutboundSettings();
+    return {
+      ...st,
+      env_fallback: {
+        alert_webhook: Boolean((process.env.ALERT_WEBHOOK_URL ?? '').trim()),
+        returns_callback: Boolean((process.env.RETURNS_PLATFORM_CALLBACK_URL ?? '').trim()),
+      },
+      signed_with_webhook_secret: Boolean(getConfiguredSecret('RMS_WEBHOOK_SECRET')),
+    };
+  };
+  app.get('/api/admin/connections', (req: Request, res: Response) => {
+    if (!billingAdmin(req, res, false)) return;
+    res.json({ ok: true, connections: connectionsView() });
+  });
+  app.put('/api/admin/connections', (req: Request, res: Response) => {
+    const actor = billingAdmin(req, res, true);
+    if (!actor || !isPlatformAdminActor(actor)) {
+      if (actor) res.status(403).json({ ok: false, error: 'Only the Platform Administrator can change connections.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = updateOutboundSettings(
+      { alertWebhookUrl: body.alertWebhookUrl, returnsCallbackUrl: body.returnsCallbackUrl, shopCallbackUrls: body.shopCallbackUrls },
+      actor.userId
+    );
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    recordRbacAudit({
+      actorUid: actor.uid,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: 'connections_updated',
+      targetId: 'connections',
+      summary: `Connections updated: alert webhook ${result.settings.alertWebhookUrl ? 'set' : 'not set'}, default returns platform ${result.settings.returnsCallbackUrl ? 'set' : 'not set'}, ${Object.keys(result.settings.shopCallbackUrls).length} shop URL(s)`,
+    });
+    res.json({ ok: true, connections: connectionsView() });
+  });
+  // Sends one test message so the administrator can see the connection works.
+  app.post('/api/admin/connections/test', async (req: Request, res: Response) => {
+    const actor = billingAdmin(req, res, true);
+    if (!actor || !isPlatformAdminActor(actor)) {
+      if (actor) res.status(403).json({ ok: false, error: 'Only the Platform Administrator can test connections.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { target?: unknown; merchantId?: unknown };
+    const target = body.target === 'alert' ? 'alert' : body.target === 'returns_platform' ? 'returns_platform' : null;
+    if (!target) {
+      res.status(400).json({ ok: false, error: 'target must be "alert" or "returns_platform".' });
+      return;
+    }
+    const merchantId = typeof body.merchantId === 'string' ? body.merchantId.trim().toLowerCase().slice(0, 80) : '';
+    const url = target === 'alert' ? alertWebhookUrl() : returnsCallbackUrlFor(merchantId || null);
+    if (!url) {
+      res.status(400).json({ ok: false, error: 'No URL is set for this connection yet. Save one first.' });
+      return;
+    }
+    const check = validateWebhookUrl(url);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.error });
+      return;
+    }
+    try {
+      await assertPublicHostResolution(check.url);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'The URL does not point to a public address.' });
+      return;
+    }
+    const payload =
+      target === 'alert'
+        ? JSON.stringify({ text: `[Returns Fraud Agent] test: alert connection checked by ${actor.userId}` })
+        : JSON.stringify({ event: 'connection.test', merchant_id: merchantId || null, sent_by: actor.userId, sent_at: new Date().toISOString() });
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const secret = getConfiguredSecret('RMS_WEBHOOK_SECRET');
+    if (target === 'returns_platform' && secret) Object.assign(headers, signWebhook(secret, payload).headers);
+    try {
+      const r = await fetch(check.url, { method: 'POST', headers, body: payload, redirect: 'manual', signal: AbortSignal.timeout(8000) });
+      res.json({ ok: r.ok, status: r.status, message: r.ok ? `Delivered (HTTP ${r.status}).` : `The other side answered HTTP ${r.status}.` });
+    } catch (err) {
+      res.json({ ok: false, status: 0, message: `Could not reach it: ${err instanceof Error ? err.message : 'network error'}` });
+    }
   });
 
   // =========================================================================
@@ -6105,6 +6299,216 @@ async function startServer() {
       'ENDPOINT_NOT_FOUND',
       `No REST API route matches ${req.method} /api/v1${req.path}. Check GET /api/v1/openapi.json for available endpoints.`
     );
+  });
+
+  // ---- Evidence Studio images: saved, listed, attached to a return, deleted (see src/server/evidenceImages.ts)
+  const evidenceActor = (req: Request, res: Response, need: 'view' | 'edit') => {
+    res.setHeader('Cache-Control', 'no-store');
+    const secFetchSite = req.header('sec-fetch-site');
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({ ok: false, error: 'Cross-origin request is forbidden.' });
+      return null;
+    }
+    if (req.method !== 'GET' && req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Missing required console request header.' });
+      return null;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return null;
+    }
+    const allowed =
+      need === 'edit'
+        ? authorizePermission(actor, 'images:use')
+        : authorizePermission(actor, 'images:use') || authorizePermission(actor, 'queue:view');
+    if (!allowed) {
+      res.status(403).json({ ok: false, error: 'Your role cannot use evidence images.' });
+      return null;
+    }
+    const scope: EvidenceScope =
+      isPlatformAdminActor(actor) || isExemptOperationalRole(actor.role)
+        ? { allShops: true, shop: null }
+        : { allShops: false, shop: (actor.storeId ?? '').trim().toLowerCase() || null };
+    return { actor, scope };
+  };
+  // A return in the saved queue that this person may act on, and its shop.
+  const evidenceReturn = (scope: EvidenceScope, requestId: string): { ok: true; merchantId: string | null } | { ok: false; error: string } => {
+    const queued = workspaceItems.get(`queue_return:${requestId}`)?.data as { request?: { merchant_id?: string } } | undefined;
+    if (!queued?.request) return { ok: false, error: `Return ${requestId} is not in the saved queue.` };
+    const shop = (queued.request.merchant_id ?? '').trim().toLowerCase() || null;
+    if (!scope.allShops && shop !== scope.shop) return { ok: false, error: 'This return belongs to another shop.' };
+    return { ok: true, merchantId: shop };
+  };
+  const evidenceAudit = (actor: AuthenticatedUser, action: 'evidence_image_saved' | 'evidence_image_deleted', id: string, summary: string) =>
+    recordRbacAudit({ actorUid: actor.uid, actorUserId: actor.userId, actorRole: actor.role, action, targetId: id, summary: summary.slice(0, 240) });
+  const ID_OK = /^img_[a-f0-9]{20}$/;
+  const REQ_OK = /^[A-Za-z0-9_.:@-]{1,128}$/;
+
+  app.post('/api/evidence-images', express.json({ limit: '9mb' }), async (req: Request, res: Response) => {
+    const ctx = evidenceActor(req, res, 'edit');
+    if (!ctx) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const img = parseImageDataUrl(body.imageDataUrl);
+    if (!img.ok) {
+      res.status(400).json({ ok: false, error: img.error });
+      return;
+    }
+    let requestId: string | null = null;
+    let merchantId: string | null = ctx.scope.shop;
+    if (typeof body.requestId === 'string' && body.requestId.trim()) {
+      requestId = body.requestId.trim();
+      if (!REQ_OK.test(requestId)) {
+        res.status(400).json({ ok: false, error: 'Invalid return ID.' });
+        return;
+      }
+      const ret = evidenceReturn(ctx.scope, requestId);
+      if (!ret.ok) {
+        res.status(400).json({ ok: false, error: ret.error });
+        return;
+      }
+      merchantId = ret.merchantId;
+    }
+    try {
+      const saved = await saveEvidenceImage({
+        mime: img.mime,
+        bytes: img.bytes,
+        merchantId,
+        requestId,
+        createdBy: ctx.actor.userId,
+        prompt: body.prompt,
+        mode: body.mode,
+        aspectRatio: body.aspectRatio,
+        imageSize: body.imageSize,
+        model: body.model,
+      });
+      if (!saved.ok) {
+        res.status(saved.status).json({ ok: false, error: saved.error });
+        return;
+      }
+      evidenceAudit(ctx.actor, 'evidence_image_saved', saved.image.id, `Saved evidence image ${saved.image.id}${requestId ? ` on ${requestId}` : ''}`);
+      res.status(201).json({ ok: true, image: saved.image });
+    } catch (err) {
+      log.error('evidence_image_save_failed', { error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ ok: false, error: 'The image could not be saved.' });
+    }
+  });
+
+  app.get('/api/evidence-images', async (req: Request, res: Response) => {
+    const ctx = evidenceActor(req, res, 'view');
+    if (!ctx) return;
+    const requestId = typeof req.query.requestId === 'string' && REQ_OK.test(req.query.requestId) ? req.query.requestId : null;
+    // Without images:use a person sees only the images attached to a return.
+    if (!requestId && !authorizePermission(ctx.actor, 'images:use')) {
+      res.status(403).json({ ok: false, error: 'Choose a return to see its images.' });
+      return;
+    }
+    try {
+      const images = await listEvidenceImages(ctx.scope, { requestId, limit: Number(req.query.limit) || 100 });
+      res.json({ ok: true, images });
+    } catch (err) {
+      log.error('evidence_image_list_failed', { error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ ok: false, error: 'Could not load the images.' });
+    }
+  });
+
+  app.get('/api/evidence-images/:id/file', async (req: Request, res: Response) => {
+    const ctx = evidenceActor(req, res, 'view');
+    if (!ctx) return;
+    const id = String(req.params.id);
+    if (!ID_OK.test(id)) {
+      res.status(400).json({ ok: false, error: 'Invalid image ID.' });
+      return;
+    }
+    try {
+      const meta = await getEvidenceImageMeta(ctx.scope, id);
+      if (!meta || (!meta.requestId && !authorizePermission(ctx.actor, 'images:use'))) {
+        res.status(404).json({ ok: false, error: 'Image not found.' });
+        return;
+      }
+      const file = await getEvidenceImageFile(ctx.scope, id);
+      if (!file) {
+        res.status(404).json({ ok: false, error: 'Image not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', file.mime);
+      res.setHeader('Content-Length', String(file.bytes.length));
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `inline; filename="${id}.${file.mime.split('/')[1]}"`);
+      res.end(file.bytes);
+    } catch (err) {
+      log.error('evidence_image_file_failed', { error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ ok: false, error: 'Could not load the image.' });
+    }
+  });
+
+  app.patch('/api/evidence-images/:id', express.json({ limit: '4kb' }), async (req: Request, res: Response) => {
+    const ctx = evidenceActor(req, res, 'edit');
+    if (!ctx) return;
+    const id = String(req.params.id);
+    if (!ID_OK.test(id)) {
+      res.status(400).json({ ok: false, error: 'Invalid image ID.' });
+      return;
+    }
+    const raw = (req.body ?? {}) as { requestId?: unknown };
+    let requestId: string | null = null;
+    let merchantId: string | null = null;
+    if (typeof raw.requestId === 'string' && raw.requestId.trim()) {
+      requestId = raw.requestId.trim();
+      if (!REQ_OK.test(requestId)) {
+        res.status(400).json({ ok: false, error: 'Invalid return ID.' });
+        return;
+      }
+      const ret = evidenceReturn(ctx.scope, requestId);
+      if (!ret.ok) {
+        res.status(400).json({ ok: false, error: ret.error });
+        return;
+      }
+      merchantId = ret.merchantId;
+    } else if (raw.requestId !== null) {
+      res.status(400).json({ ok: false, error: 'Send requestId (a return ID) or null to detach.' });
+      return;
+    }
+    try {
+      const image = await attachEvidenceImage(ctx.scope, id, requestId, merchantId);
+      if (!image) {
+        res.status(404).json({ ok: false, error: 'Image not found.' });
+        return;
+      }
+      evidenceAudit(ctx.actor, 'evidence_image_saved', id, requestId ? `Attached evidence image ${id} to ${requestId}` : `Detached evidence image ${id}`);
+      res.json({ ok: true, image });
+    } catch (err) {
+      log.error('evidence_image_attach_failed', { error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ ok: false, error: 'Could not update the image.' });
+    }
+  });
+
+  app.delete('/api/evidence-images/:id', async (req: Request, res: Response) => {
+    const ctx = evidenceActor(req, res, 'edit');
+    if (!ctx) return;
+    const id = String(req.params.id);
+    if (!ID_OK.test(id)) {
+      res.status(400).json({ ok: false, error: 'Invalid image ID.' });
+      return;
+    }
+    try {
+      const meta = await getEvidenceImageMeta(ctx.scope, id);
+      if (!meta) {
+        res.status(404).json({ ok: false, error: 'Image not found.' });
+        return;
+      }
+      if (!isPlatformAdminActor(ctx.actor) && meta.createdBy !== ctx.actor.userId) {
+        res.status(403).json({ ok: false, error: 'Only the person who saved it or the administrator can delete this image.' });
+        return;
+      }
+      await deleteEvidenceImage(ctx.scope, id);
+      evidenceAudit(ctx.actor, 'evidence_image_deleted', id, `Deleted evidence image ${id}${meta.requestId ? ` (was on ${meta.requestId})` : ''}`);
+      res.json({ ok: true });
+    } catch (err) {
+      log.error('evidence_image_delete_failed', { error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ ok: false, error: 'Could not delete the image.' });
+    }
   });
 
   // Server-Side Image Creation & Editing Route (low-cost model for 1K, larger model for 2K/4K; see pickImageModel)

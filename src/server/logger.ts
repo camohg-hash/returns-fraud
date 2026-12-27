@@ -98,10 +98,17 @@ function maybeAlert(kind: string, stamps: number[], threshold: number, message: 
   sendAlert(kind, message);
 }
 
+let alertUrlResolver: (() => string) | null = null;
+
+/** server.ts gives the alert webhook set in the app (Admin Panel > Connections); else ALERT_WEBHOOK_URL. */
+export function setAlertWebhookResolver(fn: () => string): void {
+  alertUrlResolver = fn;
+}
+
 export function sendAlert(kind: string, message: string): void {
   incrementMetric('alerts_total');
   log.error('alert', { kind, message });
-  const url = process.env.ALERT_WEBHOOK_URL;
+  const url = alertUrlResolver?.() || process.env.ALERT_WEBHOOK_URL;
   if (url && /^https:\/\//.test(url)) {
     void fetch(url, {
       method: 'POST',

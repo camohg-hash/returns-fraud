@@ -291,4 +291,24 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX policy_changes_scope_idx ON policy_changes (scope, seq DESC);
     `,
   },
+  {
+    id: '007_evidence_images',
+    sql: `
+      -- Images made in Evidence Studio, saved so they survive a reload and can be attached to a return.
+      -- Kept in their own table (read only when shown), not in the in-memory stores.
+      CREATE TABLE evidence_images (
+        id          text PRIMARY KEY,
+        merchant_id text,
+        request_id  text,
+        created_by  text NOT NULL,
+        mime        text NOT NULL,
+        size_bytes  integer NOT NULL,
+        meta        jsonb NOT NULL,
+        image       bytea NOT NULL,
+        created_at  timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX evidence_images_request_idx ON evidence_images (request_id);
+      CREATE INDEX evidence_images_merchant_idx ON evidence_images (merchant_id, created_at DESC);
+    `,
+  },
 ];

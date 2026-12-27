@@ -1569,7 +1569,7 @@ function WorkspaceApp({
           )}
 
           {activeView === 'images' && (
-            <ImageStudioView authToken={authToken} readOnly={!canPerformMutation(authUser, 'images:use')} />
+            <ImageStudioView authToken={authToken} readOnly={!canPerformMutation(authUser, 'images:use')} queueRequestIds={requests.map((r) => r.request_id)} />
           )}
 
           {activeView === 'team' && !isAdmin && (

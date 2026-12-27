@@ -45,6 +45,7 @@ const VIEW_LABELS: Record<WorkspaceViewId, string> = {
   analytics_dashboard: 'Analytics Dashboard',
   access_control: 'Access Control',
   team: 'My Team',
+  connections: 'Connections',
   admin_panel: 'Admin Panel',
 };
 

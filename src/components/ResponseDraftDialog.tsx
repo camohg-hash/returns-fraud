@@ -7,6 +7,7 @@ import {
   Mail,
   MessageSquarePlus,
   RotateCcw,
+  Send,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -19,13 +20,15 @@ import {
   detectRecommendedFraudResponseCategory,
   generateTemplatedFraudResponse,
 } from '../engine/fraudResponseTemplates';
-import { useToast } from '../toast';
+import { toast, useToast } from '../toast';
 
 interface ResponseDraftDialogProps {
   open: boolean;
   request: ReturnRequest;
   decision: Decision;
   canAddNote: boolean;
+  /** Signed-in session, to email the reply to the customer. */
+  authToken?: string | null;
   onLogDraftInNotes?: (summaryText: string) => void;
   onClose: () => void;
 }
@@ -41,6 +44,7 @@ export function ResponseDraftDialog({
   request,
   decision,
   canAddNote,
+  authToken = null,
   onLogDraftInNotes,
   onClose,
 }: ResponseDraftDialogProps) {
@@ -163,6 +167,57 @@ export function ResponseDraftDialog({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  };
+
+  // Email the reply to the customer (the server uses the address saved with the return).
+  const [mailReady, setMailReady] = useState<boolean | null>(null);
+  const [sending, setSending] = useState(false);
+  useEffect(() => {
+    if (!open || !authToken) return;
+    let cancelled = false;
+    void fetch('/api/customer-replies/config', { headers: { Authorization: `Bearer ${authToken}` } })
+      .then((r) => r.json())
+      .then((j: { mail_configured?: boolean }) => {
+        if (!cancelled) setMailReady(Boolean(j?.mail_configured));
+      })
+      .catch(() => {
+        if (!cancelled) setMailReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, authToken]);
+
+  const handleSend = async () => {
+    if (!authToken || sending || !subject.trim() || !body.trim()) return;
+    if (!window.confirm(`Email this reply to ${request.customer.email} now? It cannot be unsent.`)) return;
+    setSending(true);
+    try {
+      const res = await fetch('/api/customer-replies/send', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ReturnsFraudConsole',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ requestId: request.request_id, subject: subject.trim(), message: body }),
+      });
+      const j = (await res.json().catch(() => ({}))) as { ok?: boolean; sent_to?: string; error?: string };
+      if (!res.ok || !j.ok) {
+        toast.error(j.error ?? 'The reply could not be sent.');
+        return;
+      }
+      toast.success(`Reply emailed to ${j.sent_to ?? request.customer.email}`);
+      if (canAddNote && onLogDraftInNotes) {
+        onLogDraftInNotes(
+          `Emailed customer response (${activeCategoryMeta.label} · ${RESPONSE_TONE_LABELS[tone]}) to ${request.customer.email}. Subject: "${subject.trim()}".`
+        );
+      } else {
+        onClose();
+      }
+    } finally {
+      setSending(false);
+    }
   };
 
   const handleLogInNotes = () => {
@@ -427,7 +482,27 @@ export function ResponseDraftDialog({
                 </>
               )}
             </button>
+
+            {authToken && (
+              <button
+                type="button"
+                onClick={() => void handleSend()}
+                disabled={sending || mailReady !== true || !subject.trim() || !body.trim()}
+                title={
+                  mailReady === false
+                    ? 'Email is not set up on the server yet. Copy the reply instead.'
+                    : `Email this reply to ${request.customer.email}`
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-pink-600 rounded-md hover:bg-pink-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Send size={12} aria-hidden="true" />
+                <span>{sending ? 'Sending...' : 'Send to customer'}</span>
+              </button>
+            )}
           </div>
+          {mailReady === false && authToken && (
+            <p className="w-full text-[11px] text-neutral-500">Send to customer needs email set up on the server. Until then, copy the reply.</p>
+          )}
         </div>
       </div>
     </div>

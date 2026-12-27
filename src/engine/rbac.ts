@@ -63,6 +63,7 @@ export type WorkspaceViewId =
   | 'batch'
   | 'rest_api'
   | 'integration'
+  | 'connections'
   | 'images'
   | 'rules'
   | 'analytics_dashboard'
@@ -178,6 +179,10 @@ export interface RbacAuditRecord {
     | 'payment_voided'
     | 'plan_changed'
     | 'billing_prices_updated'
+    | 'connections_updated'
+    | 'customer_reply_sent'
+    | 'evidence_image_saved'
+    | 'evidence_image_deleted'
     | 'api_key_rotated'
     | 'shop_counters_reset'
     | 'burst_test_run'
@@ -749,6 +754,7 @@ const VIEW_PERMISSION: Record<WorkspaceViewId, RbacPermission | null> = {
   batch: 'batch:execute',
   rest_api: 'rest_api:access',
   integration: 'integration:manage',
+  connections: 'admin:panel',
   images: 'images:use',
   rules: 'rules:view',
   analytics_dashboard: 'analytics:view',

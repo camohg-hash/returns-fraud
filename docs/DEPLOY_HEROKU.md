@@ -32,7 +32,8 @@ Set these **before the first deploy**: `VITE_GOOGLE_CLIENT_ID` is built into the
 | `ADMIN_EMAIL` | the Google email(s) of the Platform Administrators; for more than one, separate with commas (`a@x.com,b@y.com`) |
 | `BILLING_GRACE_DAYS` | optional: days after a shop's paid period ends before it is blocked (default 0) |
 | `GOOGLE_CLIENT_ID` / `VITE_GOOGLE_CLIENT_ID` | the same Google OAuth Client ID in both |
-| `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `MAIL_FROM` | optional: to send invitation and reset emails |
+| `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `MAIL_FROM` | optional: to send emails (invitations, reset links, customer replies, payment reminders, reports). Without them the admin screens show links to copy and "Send to customer" is turned off |
+| `ALERT_WEBHOOK_URL`, `RETURNS_PLATFORM_CALLBACK_URL` | optional fallbacks. Normally set in the app: Admin Panel > API, RMS & Batch > Connections (alert webhook, default and per-shop returns platform URL) |
 | `GEMINI_API_KEY` | optional: for the AI features (image studio and voice notes) |
 | `GOOGLE_CLOUD_PROJECT` | optional: the Google Cloud project ID to use Vertex AI, billed to that project's Cloud billing account. Leave unset to use the Gemini API (AI Studio prepaid credit) |
 | `GEMINI_IMAGE_MODEL`, `GEMINI_TRANSCRIBE_MODEL` | optional: default to the low-cost `gemini-3.1-flash-lite-image` (1K images only) and `gemini-3.5-flash-lite` |

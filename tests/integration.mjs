@@ -204,6 +204,54 @@ if(phase==='post'){
   r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{status:'active'}}); ok('team: without the permission it is refused',u.s===200&&r.s===403,JSON.stringify([u.s,r.s]));
   await call('POST','/api/auth/permissions/store_manager/reset',{token:A});
   r=await call('PATCH','/api/auth/users/team.member/role',{token:SM,body:{status:'active'}}); ok('team: permission back after reset',r.s===200,String(r.s));}
+  // ---- connections, customer replies and evidence images
+  {const mkShop=async(n)=>(await call('POST','/api/tenants',{token:A,body:{name:n,domain:n.toLowerCase().replace(/\s+/g,'-')+'.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}})).j.tenant.merchantId;
+  const shopA=await mkShop('CI Evidence A'), shopB=await mkShop('CI Evidence B');
+  await reg('ev.viewer','ev.viewer@example.com',shopB);
+  await call('POST','/api/auth/users/ev.viewer/verify',{token:A,body:{decision:'approve',storeId:shopB}});
+  const VB=mint('ev.viewer','merchant_user');
+  // connections
+  let c=await call('GET','/api/admin/connections',{token:A}); ok('connections: admin reads them',c.s===200&&c.j.connections&&'shopCallbackUrls' in c.j.connections,String(c.s));
+  c=await call('PUT','/api/admin/connections',{token:A,body:{alertWebhookUrl:'http://hooks.example.com/x'}}); ok('connections: plain http refused',c.s===400,String(c.s));
+  c=await call('PUT','/api/admin/connections',{token:A,body:{returnsCallbackUrl:'https://10.0.0.5/hook'}}); ok('connections: private address refused',c.s===400,String(c.s));
+  c=await call('PUT','/api/admin/connections',{token:A,body:{shopCallbackUrls:{'Bad Shop!':'https://x.example.com/'}}}); ok('connections: bad shop ID refused',c.s===400,String(c.s));
+  c=await call('PUT','/api/admin/connections',{token:A,body:{alertWebhookUrl:'https://hooks.example.com/alert',returnsCallbackUrl:'https://rms.example.com/tudu',shopCallbackUrls:{[shopA]:'https://shop-a.example.com/tudu'}}});
+  ok('connections: admin saves alert, default and per-shop URLs',c.s===200&&c.j.connections.alertWebhookUrl.startsWith('https://hooks.example.com')&&c.j.connections.shopCallbackUrls[shopA]?.startsWith('https://shop-a.example.com'),JSON.stringify([c.s,c.j?.error]));
+  c=await call('GET','/api/admin/connections',{token:A}); ok('connections: saved values come back',c.j.connections?.returnsCallbackUrl?.startsWith('https://rms.example.com'),'');
+  c=await call('PUT','/api/admin/connections',{token:VB,body:{alertWebhookUrl:''}}); ok('connections: a shop user cannot change them',c.s===403,String(c.s));
+  c=await call('PUT','/api/admin/connections',{token:A,body:{alertWebhookUrl:'',returnsCallbackUrl:'',shopCallbackUrls:{}}});
+  c=await call('POST','/api/admin/connections/test',{token:A,body:{target:'alert'}}); ok('connections: test with no URL explains it',c.s===400&&/No URL/i.test(c.j.error||''),JSON.stringify([c.s,c.j?.error]));
+  // a return of shop A in the saved queue
+  const RID='RET-EV-'+Date.now();
+  let w=await call('PUT','/api/workspace/queue_return/'+RID,{token:A,body:{data:{request:{request_id:RID,merchant_id:shopA,customer:{customer_id:'CEV',email:'ev.customer@example.com'}},addedAt:Date.now()}}});
+  ok('evidence: test return saved in the queue',w.s===200,JSON.stringify([w.s,w.j?.error]).slice(0,160));
+  // customer replies (no email service in tests)
+  let m=await call('GET','/api/customer-replies/config',{token:A}); ok('replies: config says email is not set up',m.s===200&&m.j.mail_configured===false,JSON.stringify([m.s,m.j]));
+  m=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:RID,subject:'About your return',message:'Hello'}}); ok('replies: without email service it says so',m.s===503&&/not set up/i.test(m.j.error||''),JSON.stringify([m.s,m.j?.error]));
+  m=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:'RET-NOPE-1',subject:'x',message:'y'}}); ok('replies: unknown return refused',m.s===404,String(m.s));
+  m=await call('POST','/api/customer-replies/send',{token:VB,body:{requestId:RID,subject:'x',message:'y'}}); ok('replies: a role without notes cannot send',m.s===403,String(m.s));
+  m=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:RID,subject:'',message:'y'}}); ok('replies: subject is required',m.s===400,String(m.s));
+  // evidence images
+  const PNG='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  let e=await call('POST','/api/evidence-images',{token:A,body:{imageDataUrl:'data:image/png;base64,/9j/4AAQSkZJRg==',prompt:'x'}}); ok('evidence: data that does not match its type refused',e.s===400,String(e.s));
+  e=await call('POST','/api/evidence-images',{token:A,body:{imageDataUrl:'data:text/html;base64,PGI+',prompt:'x'}}); ok('evidence: non-image refused',e.s===400,String(e.s));
+  e=await call('POST','/api/evidence-images',{token:VB,body:{imageDataUrl:PNG}}); ok('evidence: a role without images cannot save',e.s===403,String(e.s));
+  e=await call('POST','/api/evidence-images',{token:A,body:{imageDataUrl:PNG,prompt:'Torn box',mode:'create',aspectRatio:'1:1',imageSize:'1K',model:'gemini-3.1-flash-lite-image'}});
+  ok('evidence: image is saved',e.s===201&&/^img_/.test(e.j.image?.id||''),JSON.stringify([e.s,e.j?.error]));
+  const IMG=e.j.image?.id;
+  let l=await call('GET','/api/evidence-images',{token:A}); ok('evidence: saved image is listed',l.s===200&&l.j.images.some(i=>i.id===IMG),String(l.s));
+  {const f=await fetch(BASE+'/api/evidence-images/'+IMG+'/file',{headers:{authorization:'Bearer '+A}});const b=Buffer.from(await f.arrayBuffer());
+   ok('evidence: the file comes back as the same PNG',f.status===200&&f.headers.get('content-type')==='image/png'&&b.equals(Buffer.from(PNG.split(',')[1],'base64')),String(f.status));}
+  e=await call('PATCH','/api/evidence-images/'+IMG,{token:A,body:{requestId:'RET-NOPE-2'}}); ok('evidence: cannot attach to a return that is not in the queue',e.s===400,String(e.s));
+  e=await call('PATCH','/api/evidence-images/'+IMG,{token:A,body:{requestId:RID}}); ok('evidence: attached to the return',e.s===200&&e.j.image?.requestId===RID&&e.j.image?.merchantId===shopA,JSON.stringify([e.s,e.j?.error]));
+  l=await call('GET','/api/evidence-images?requestId='+encodeURIComponent(RID),{token:A}); ok('evidence: shown on the return',l.s===200&&l.j.images.length===1&&l.j.images[0].id===IMG,String(l.s));
+  l=await call('GET','/api/evidence-images?requestId='+encodeURIComponent(RID),{token:VB}); ok('evidence: another shop sees none of it',l.s===200&&l.j.images.length===0,JSON.stringify([l.s,l.j?.images?.length]));
+  {const f=await fetch(BASE+'/api/evidence-images/'+IMG+'/file',{headers:{authorization:'Bearer '+VB}}); ok('evidence: another shop cannot open the file',f.status===404,String(f.status));}
+  l=await call('GET','/api/evidence-images',{token:VB}); ok('evidence: a viewer must choose a return',l.s===403,String(l.s));
+  e=await call('PATCH','/api/evidence-images/'+IMG,{token:A,body:{requestId:null}}); ok('evidence: detached again',e.s===200&&e.j.image?.requestId===null,String(e.s));
+  e=await call('DELETE','/api/evidence-images/'+IMG,{token:A}); ok('evidence: deleted',e.s===200,String(e.s));
+  l=await call('GET','/api/evidence-images',{token:A}); ok('evidence: gone after delete',!l.j.images.some(i=>i.id===IMG),'');
+  await call('DELETE','/api/workspace/queue_return/'+RID,{token:A});}
   ok('console: each signed-in person has their own rate limit',ra2<=ra1&&rb1>ra2,[ra1,ra2,rb1].join(','));
   const q1=mk({merchant_id:ss.id}), q2=mk({merchant_id:ss.id});
   await call('POST','/api/v1/returns/batch',{key:ss.key,body:[q1,q2],hdr:hk()});

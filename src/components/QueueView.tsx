@@ -90,6 +90,7 @@ import {
 } from '../engine/customerRiskTrend';
 import { getSignalLearnMoreGuide } from '../engine/signalGlossary';
 import { AddNoteDialog } from './AddNoteDialog';
+import { EvidenceImagesStrip } from './EvidenceImagesStrip';
 import { ResponseDraftDialog } from './ResponseDraftDialog';
 import {
   getAdjacentQueueRowId,
@@ -3956,6 +3957,9 @@ export function QueueView({
                 </div>
               </div>
 
+              {/* Evidence Studio images attached to this return */}
+              <EvidenceImagesStrip requestId={activeRow.request.request_id} authToken={authToken} />
+
               {/* Analyst Notes & Decision Override Reasoning */}
               <div className="p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4639,6 +4643,7 @@ export function QueueView({
           request={activeRow.request}
           decision={activeRow.decision}
           canAddNote={Boolean(permissions.canAddNote)}
+          authToken={authToken}
           onLogDraftInNotes={(summaryText) => {
             setResponseDraftOpen(false);
             if (!permissions.canAddNote) return;
