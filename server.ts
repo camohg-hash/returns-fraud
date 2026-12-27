@@ -57,6 +57,7 @@ import { getAppBaseUrl, isMailConfigured, renderEmailHtml, sendEmail } from './s
 import { GoogleGenAI } from '@google/genai';
 import { registerLegalPages } from './src/server/legalPages.ts';
 import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
+import { IMAGE_MODEL, pickImageModel } from './src/server/imageModels.ts';
 import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from './src/server/transcribe.ts';
 import {
   ReturnsFraudAgent,
@@ -635,8 +636,7 @@ const USE_VERTEX = VERTEX_PROJECT.length > 0;
 // Vertex AI serves these models on v1; the Gemini API only on v1beta. GEMINI_API_VERSION overrides both.
 const GEMINI_API_VERSION =
   (process.env.GEMINI_API_VERSION ?? '').trim() || (USE_VERTEX ? 'v1' : GEMINI_API_VERSION_DEFAULT);
-// Low-cost models by default. Change them with GEMINI_IMAGE_MODEL / GEMINI_TRANSCRIBE_MODEL.
-const IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL ?? '').trim() || 'gemini-3.1-flash-lite-image';
+// Image models: see src/server/imageModels.ts (low-cost for 1K, larger model for 2K/4K).
 
 function createGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -6121,8 +6121,33 @@ async function startServer() {
     );
   });
 
-  // Server-Side Image Creation & Editing Route (IMAGE_MODEL, a low-cost Gemini image model by default)
+  // Server-Side Image Creation & Editing Route (low-cost model for 1K, larger model for 2K/4K; see pickImageModel)
   app.post('/api/images/generate', async (req: Request, res: Response) => {
+    let imageModel = IMAGE_MODEL;
+    // Big images (2K / 4K) take 25-60 s, longer than Heroku's 30 s wait for the first byte. While the model
+    // works, the answer is started early and a space is sent every 10 s to keep the connection open (spaces
+    // before JSON are allowed). Once started the HTTP status cannot change, so the result carries it instead
+    // and the page reads "error" from the body.
+    let keepAlive: ReturnType<typeof setInterval> | null = null;
+    const startKeepAlive = () => {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.write(' ');
+      keepAlive = setInterval(() => res.write(' '), 10_000);
+    };
+    const send = (status: number, payload: Record<string, unknown>) => {
+      if (keepAlive) clearInterval(keepAlive);
+      keepAlive = null;
+      if (res.headersSent) {
+        res.end(JSON.stringify(status >= 400 ? { ...payload, http_status: status } : payload));
+      } else {
+        res.status(status).json(payload);
+      }
+    };
+    res.on('close', () => {
+      if (keepAlive) clearInterval(keepAlive);
+    });
     try {
       const ai = createGeminiClient();
       if (!ai) {
@@ -6172,6 +6197,7 @@ async function startServer() {
         typeof body?.imageSize === 'string' && ALLOWED_IMAGE_SIZES.has(body.imageSize)
           ? body.imageSize
           : '1K';
+      imageModel = pickImageModel(imageSize, aspectRatio);
 
       const parts: Array<
         | { text: string }
@@ -6215,8 +6241,9 @@ async function startServer() {
 
       parts.push({ text: hardened.wrappedUserPrompt });
 
+      startKeepAlive();
       const response = await ai.models.generateContent({
-        model: IMAGE_MODEL,
+        model: imageModel,
         // Vertex AI needs the role on every message; the Gemini API accepts it too.
         contents: [{ role: 'user', parts }],
         config: {
@@ -6241,7 +6268,7 @@ async function startServer() {
             ALLOWED_IMAGE_MIMES
           );
           if (!safeImg.ok) {
-            res.status(502).json({ error: safeImg.error });
+            send(502, { error: safeImg.error });
             return;
           }
           outputMime = safeImg.mimeType;
@@ -6254,7 +6281,7 @@ async function startServer() {
       const safeTextResponse = sanitizeModelTextOutput(textParts.join('\n'));
 
       if (!imageDataUrl) {
-        res.status(502).json({
+        send(502, {
           error:
             safeTextResponse ||
             'The model did not return an image. Try adjusting your prompt and submitting again.',
@@ -6262,23 +6289,23 @@ async function startServer() {
         return;
       }
 
-      res.json({
+      send(200, {
         imageDataUrl,
         mimeType: outputMime,
         textResponse: safeTextResponse,
-        model: IMAGE_MODEL,
+        model: imageModel,
         aspectRatio,
         imageSize,
       });
     } catch (err: unknown) {
       const failure = describeGeminiError(err, {
         feature: 'image generation',
-        model: IMAGE_MODEL,
+        model: imageModel,
         apiVersion: GEMINI_API_VERSION,
         secrets: [process.env.GEMINI_API_KEY ?? ''],
       });
       log.error('ai_image_failed', { detail: failure.logLine });
-      res.status(failure.httpStatus).json({ error: failure.userMessage, error_code: failure.kind });
+      send(failure.httpStatus, { error: failure.userMessage, error_code: failure.kind });
     }
   });
 

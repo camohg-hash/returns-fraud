@@ -2,6 +2,7 @@
 // Run with:  npm run test:ai
 import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from '../src/server/transcribe.ts';
 import { validateAudioTranscriptionPayload } from '../src/engine/voiceDictation.ts';
+import { pickImageModel, IMAGE_MODEL, IMAGE_MODEL_HD } from '../src/server/imageModels.ts';
 
 // 0.1 second of silence as a real WAV file (8 kHz, 16-bit mono).
 function shortWav(): string {
@@ -48,6 +49,12 @@ ok('API key never appears in the log', logs.length === 1 && !logs[0].includes('S
 
 r = await run({ models: { generateContent: async () => { throw Object.assign(new Error('RESOURCE_EXHAUSTED'), { status: 429 }); } } });
 ok('quota reported as 429', !r.ok && !r.empty && r.failure.httpStatus === 429);
+
+// Image model choice: low-cost for 1K, the larger model for 2K / 4K and the extra shapes
+ok('image: 1K square uses the low-cost model', pickImageModel('1K', '1:1') === IMAGE_MODEL);
+ok('image: 2K and 4K use the larger model', pickImageModel('2K', '1:1') === IMAGE_MODEL_HD && pickImageModel('4K', '16:9') === IMAGE_MODEL_HD);
+ok('image: extra-wide 1K shape uses the larger model', pickImageModel('1K', '4:1') === IMAGE_MODEL_HD && pickImageModel('1K', '1:8') === IMAGE_MODEL_HD);
+ok('image: the two models differ', IMAGE_MODEL !== IMAGE_MODEL_HD);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

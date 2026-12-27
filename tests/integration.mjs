@@ -138,6 +138,10 @@ if(phase==='post'){
   ok('API-09: check fails with a short secret',run({FRAUD_AGENT_API_KEY:'short',RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===1);
   ok('API-09: check passes with all three',run({FRAUD_AGENT_API_KEY:'k'.repeat(30),RMS_WEBHOOK_SECRET:'x'.repeat(30),AUTH_SESSION_SECRET:'y'.repeat(40)})===0);
   // ---- start-up, console limits and queue decisions
+  // ---- images through Google (costs money): only with IMAGE_LIVE_TEST=1
+  if(process.env.IMAGE_LIVE_TEST==='1'){for(const size of ['1K','2K']){const t=Date.now();const rr=await call('POST','/api/images/generate',{token:A,body:{prompt:'A damaged cardboard return box on a warehouse shelf',aspectRatio:'1:1',imageSize:size}});
+    ok('images: '+size+' image is returned ('+Math.round((Date.now()-t)/1000)+'s)',rr.s===200&&typeof rr.j?.imageDataUrl==='string'&&!rr.j.error,JSON.stringify([rr.s,rr.j?.error,rr.j?.model]).slice(0,300));
+    if(rr.j?.model)console.log('      model used: '+rr.j.model);}}
   // ---- queue "Simulate Incoming": every built-in test return is accepted, as the button sends it
   if(process.env.SIM_SPECS){const specs=JSON.parse(readFileSync(process.env.SIM_SPECS,'utf8'));
     for(const sp of specs){const rr=await call('POST','/api/console/try',{token:A,body:{method:'POST',path:'/api/v1/events',sourceHeader:'queue-live-feed',body:{event_id:sp.event_id+'-t',source_system:sp.source_system,event_type:sp.event_type,payload:sp.payload}}});

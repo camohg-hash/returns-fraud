@@ -32,6 +32,16 @@ interface GeneratedAsset {
 const ASPECT_RATIOS: AspectRatioOption[] = ['1:1', '16:9', '4:3', '3:4', '9:16', '4:1', '1:4'];
 const IMAGE_SIZES: ImageSizeOption[] = ['1K', '2K', '4K'];
 
+// Mirrors src/server/imageModels.ts: 1K in a standard shape uses the low-cost model,
+// 2K / 4K and the extra-wide or extra-tall shapes use a larger model that costs more.
+const LOW_COST_RATIOS = new Set<AspectRatioOption>(['1:1', '16:9', '4:3', '3:4', '9:16']);
+function usesLowCostModel(size: ImageSizeOption, ratio: AspectRatioOption): boolean {
+  return size === '1K' && LOW_COST_RATIOS.has(ratio);
+}
+function modelLabel(size: ImageSizeOption, ratio: AspectRatioOption): string {
+  return usesLowCostModel(size, ratio) ? 'Gemini Flash Lite Image' : 'Gemini Flash Image';
+}
+
 const QUICK_PROMPTS: Array<{ label: string; mode: StudioMode; prompt: string }> = [
   {
     label: 'Serial Intake Guide',
@@ -170,8 +180,10 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
       });
 
       const data = await resp.json();
-      if (!resp.ok) {
-        setError(data?.error || `Image request failed with HTTP ${resp.status}.`);
+      // Large images keep the connection open, so a failure can arrive with HTTP 200 and an "error" field.
+      if (!resp.ok || typeof data?.error === 'string') {
+        const status = typeof data?.http_status === 'number' ? data.http_status : resp.status;
+        setError(data?.error || `Image request failed with HTTP ${status}.`);
         return;
       }
 
@@ -433,10 +445,15 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
               >
                 {IMAGE_SIZES.map((sz) => (
                   <option key={sz} value={sz}>
-                    {sz}
+                    {sz === '1K' ? '1K (low cost)' : `${sz} (costs more)`}
                   </option>
                 ))}
               </select>
+              {!usesLowCostModel(imageSize, aspectRatio) && (
+                <p className="mt-1 text-[11px] text-amber-300/90">
+                  {imageSize !== '1K' ? `${imageSize} images` : `The ${aspectRatio} shape`} use a larger model and cost more per image.
+                </p>
+              )}
             </div>
           </div>
 
@@ -468,7 +485,12 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
 
         <div className="px-5 py-3 bg-black/50 flex items-center justify-between text-xs text-neutral-400">
           <span>Model</span>
-          <span className="font-mono text-neutral-200">Gemini Flash Lite Image</span>
+          <span className="font-mono text-neutral-200">
+            {modelLabel(imageSize, aspectRatio)}
+            <span className="ml-2 text-neutral-500">
+              {usesLowCostModel(imageSize, aspectRatio) ? '(low cost)' : '(costs more)'}
+            </span>
+          </span>
         </div>
       </section>
 
@@ -530,7 +552,7 @@ export function ImageStudioView({ authToken, readOnly = false }: ImageStudioView
             <div className="text-center space-y-2">
               <Loader2 size={24} className="animate-spin text-neutral-400 mx-auto" aria-hidden="true" />
               <p className="text-sm font-medium text-neutral-100">
-                Rendering with Gemini Flash Lite Image...
+                Rendering with {modelLabel(imageSize, aspectRatio)}...
               </p>
               <p className="text-xs text-neutral-500 font-mono">
                 {aspectRatio} · {imageSize}
