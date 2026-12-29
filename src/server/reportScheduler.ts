@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sendEmail, isMailConfigured } from './mailer.ts';
+import { shopTeamEmails } from './rbacAuth.ts';
 import {
   generateEmailReport,
   isValidEmail,
@@ -68,14 +69,29 @@ export async function sendReportNow(
   };
   let entry: ReportDispatchLogEntry;
   try {
-    const recipients = (template.recipients ?? []).filter(isValidEmail);
+    let recipients = (template.recipients ?? []).filter(isValidEmail);
+    let cc = (template.cc ?? []).filter(isValidEmail);
+    // A shop's report holds that shop's data, so it goes only to people of that shop (or the administrators).
+    if (template.shopId) {
+      const team = shopTeamEmails(template.shopId);
+      const before = recipients.length + cc.length;
+      recipients = recipients.filter((e) => team.has(e.trim().toLowerCase()));
+      cc = cc.filter((e) => team.has(e.trim().toLowerCase()));
+      if (recipients.length === 0) {
+        throw new Error(
+          before > 0
+            ? "A shop's report can only be sent to that shop's team members. Add their account emails as recipients."
+            : 'The template has no valid recipient email address.'
+        );
+      }
+    }
     if (recipients.length === 0) throw new Error('The template has no valid recipient email address.');
     if (!isMailConfigured()) throw new Error('The email service is not set up (GMAIL_USER and GMAIL_APP_PASSWORD are missing).');
     const rows = await deps.loadRows(since, template.shopId);
     const report = generateEmailReport(rows, deps.getConfig(), template, weekly ? 'all' : today);
     const ok = await sendEmail({
       to: recipients.join(', '),
-      cc: (template.cc ?? []).filter(isValidEmail).join(', ') || undefined,
+      cc: cc.join(', ') || undefined,
       subject: report.subject,
       text: report.plainText,
       html: report.htmlBody,

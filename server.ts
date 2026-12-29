@@ -65,6 +65,7 @@ import { getAppBaseUrl, isMailConfigured, renderEmailHtml, sendEmail } from './s
 import { GoogleGenAI } from '@google/genai';
 import { registerLegalPages } from './src/server/legalPages.ts';
 import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
+import { imageUnits, registerImageUsagePersistence, releaseImageUnits, reserveImageUnits, type ImageReservation } from './src/server/imageUsage.ts';
 import { IMAGE_MODEL, pickImageModel } from './src/server/imageModels.ts';
 import {
   attachEvidenceImage,
@@ -170,6 +171,7 @@ import {
   adminCreatePasswordReset,
   adminSignOutUser,
   VERIFICATION_ADMIN_EMAIL,
+  ADMIN_EMAILS,
   ALL_ADMIN_EMAILS_TO,
   assertSessionSecretConfigured,
   checkPasswordResetToken,
@@ -190,6 +192,8 @@ import {
   initiateMfaEnrollment,
   isMfaVerifiedActor,
   isPlatformAdminActor,
+  shopContactEmail,
+  purgeStalePendingAccounts,
   issueVerificationChallenge,
   listMerchantOnboardings,
   listVisibleAccounts,
@@ -1426,6 +1430,7 @@ async function startServer() {
   registerPolicyHistoryPersistence();
   registerBillingPersistence();
   registerOutboundSettingsPersistence();
+  registerImageUsagePersistence();
   setAlertWebhookResolver(alertWebhookUrl);
   registerRateLimitPersistence();
   registerServerPersistence();
@@ -1947,7 +1952,8 @@ async function startServer() {
     const body = req.body as { action?: unknown; userId?: unknown };
     const userId = typeof body?.userId === 'string' ? body.userId : '';
     const clientIp = req.ip || 'unknown';
-    const rl = checkAuthRateLimit(`challenge:${clientIp}:${userId}`);
+    // Counted per address only: changing the User ID must not give a fresh allowance.
+    const rl = checkAuthRateLimit(`challenge:${clientIp}`);
     if (!rl.allowed) {
       res.setHeader('Retry-After', String(rl.retryAfterSeconds));
       res.status(429).json({
@@ -2083,6 +2089,41 @@ async function startServer() {
     res.json({ ok: true, session_id: result.sessionId });
   });
 
+  // New accounts per address per hour (self sign-up only).
+  const SIGNUP_WINDOW_MS = 60 * 60_000;
+  const signupsByIp = new Map<string, number[]>();
+  const signupLimit = () => {
+    const n = Number(process.env.SIGNUP_PER_HOUR_PER_IP);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 5;
+  };
+  const signupWaitSeconds = (ip: string): number => {
+    const now = Date.now();
+    const recent = (signupsByIp.get(ip) ?? []).filter((t) => now - t < SIGNUP_WINDOW_MS);
+    signupsByIp.set(ip, recent);
+    if (recent.length < signupLimit()) return 0;
+    return Math.max(1, Math.ceil((SIGNUP_WINDOW_MS - (now - recent[0])) / 1000));
+  };
+  const recordSignup = (ip: string) => {
+    const list = signupsByIp.get(ip) ?? [];
+    list.push(Date.now());
+    signupsByIp.set(ip, list);
+    if (signupsByIp.size > 5000) {
+      const oldest = signupsByIp.keys().next().value;
+      if (oldest) signupsByIp.delete(oldest);
+    }
+  };
+  // Sign-ups nobody approved within 7 days are removed (checked at start-up and every hour).
+  const purgePending = () => {
+    try {
+      const n = purgeStalePendingAccounts();
+      if (n > 0) log.info('pending_accounts_removed', { count: n });
+    } catch (err) {
+      log.warn('pending_accounts_purge_failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+  purgePending();
+  setInterval(purgePending, 60 * 60_000).unref();
+
   app.post('/api/auth/register', async (req: Request, res: Response) => {
     const body = req.body as {
       userId?: unknown;
@@ -2096,7 +2137,7 @@ async function startServer() {
     };
     const userId = typeof body?.userId === 'string' ? body.userId : '';
     const clientIp = req.ip || 'unknown';
-    const rl = checkAuthRateLimit(`register:${clientIp}:${userId}`);
+    const rl = checkAuthRateLimit(`register:${clientIp}`);
     if (!rl.allowed) {
       res.setHeader('Retry-After', String(rl.retryAfterSeconds));
       res.status(429).json({
@@ -2108,7 +2149,16 @@ async function startServer() {
 
     const actorToken = extractBearerToken(req.header('authorization'));
     const actor = authenticateBearerToken(actorToken);
-
+    // Self sign-ups: at most a few new accounts an hour from one address (accounts the administrator creates are not counted).
+    const selfSignup = !actor;
+    if (selfSignup) {
+      const wait = signupWaitSeconds(clientIp);
+      if (wait > 0) {
+        res.setHeader('Retry-After', String(wait));
+        res.status(429).json({ ok: false, error: `Too many new accounts from this address. Try again in ${Math.ceil(wait / 60)} minutes.` });
+        return;
+      }
+    }
     const password = typeof body?.password === 'string' ? body.password : '';
     const email = typeof body?.email === 'string' ? body.email : '';
     const passwordError = await checkNewPassword(password, { userId, email });
@@ -2136,6 +2186,7 @@ async function startServer() {
       });
       return;
     }
+    if (selfSignup) recordSignup(clientIp);
     res.status(201).json({
       ok: true,
       token: result.token,
@@ -2270,7 +2321,8 @@ async function startServer() {
   // The administrator's address comes from ADMIN_EMAIL only; the sign-in screen asks the server for it.
   app.get('/api/auth/public-config', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, adminEmail: VERIFICATION_ADMIN_EMAIL });
+    // adminEmails: everyone on the ADMIN_EMAIL list, so "Contact Administrator" reaches all of them.
+    res.json({ ok: true, adminEmail: VERIFICATION_ADMIN_EMAIL, adminEmails: ADMIN_EMAILS });
   });
 
   app.post('/api/auth/users/:userId/sign-out', (req: Request, res: Response) => {
@@ -3317,6 +3369,54 @@ async function startServer() {
     }
     res.json({ ok: true, mail_configured: isMailConfigured() });
   });
+  // Daily limits, so a misused account cannot send bulk mail from the shared Gmail (Google would block it).
+  const replyLimit = (name: string, fallback: number) => {
+    const n = Number(process.env[name]);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  };
+  const REPLY_DAY_MS = 24 * 60 * 60 * 1000;
+  const replySends: { at: number; uid: string }[] = [];
+  let replySendsSeeded = false;
+  const seedReplySends = async () => {
+    if (replySendsSeeded) return;
+    replySendsSeeded = true;
+    try {
+      const r = await getPool().query(
+        "SELECT data->>'actorUid' AS uid, created_at FROM rbac_audit WHERE action = 'customer_reply_sent' AND created_at > now() - interval '24 hours' AND data->>'summary' LIKE 'Emailed%'"
+      );
+      for (const row of r.rows as { uid: string | null; created_at: Date }[]) {
+        replySends.push({ at: new Date(row.created_at).getTime(), uid: row.uid ?? '' });
+      }
+    } catch {
+      // No database (tests or a short outage): start counting from now.
+    }
+  };
+  const replyQuota = (uid: string) => {
+    const cutoff = Date.now() - REPLY_DAY_MS;
+    while (replySends.length && replySends[0].at < cutoff) replySends.shift();
+    replySends.sort((a, b) => a.at - b.at);
+    const mine = replySends.filter((x) => x.uid === uid).length;
+    const perUser = replyLimit('CUSTOMER_REPLY_DAILY_PER_USER', 50);
+    const total = replyLimit('CUSTOMER_REPLY_DAILY_TOTAL', 200);
+    if (mine >= perUser) return `You have sent ${perUser} customer emails in the last 24 hours, the daily limit. Try again tomorrow.`;
+    if (replySends.length >= total) return `The app has sent ${total} customer emails in the last 24 hours, the daily limit. Try again tomorrow.`;
+    return null;
+  };
+  // Only a return the server itself received (API, webhook or platform) can be emailed, with the address
+  // it arrived with. A return typed into the app cannot, so nobody can email an address of their choice.
+  const receivedReturn = async (requestId: string): Promise<DecisionLedgerRecord | null> => {
+    const inMemory = decisionLedger.find((d) => d.request_id === requestId);
+    if (inMemory) return inMemory;
+    try {
+      const r = await getPool().query(
+        'SELECT data FROM decisions WHERE request_id = $1 ORDER BY scored_at DESC NULLS LAST, seq DESC LIMIT 1',
+        [requestId]
+      );
+      return (r.rows[0]?.data as DecisionLedgerRecord | undefined) ?? null;
+    } catch {
+      return null;
+    }
+  };
   app.post('/api/customer-replies/send', express.json({ limit: '32kb' }), async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const secFetchSite = req.header('sec-fetch-site');
@@ -3353,7 +3453,18 @@ async function startServer() {
       res.status(403).json({ ok: false, error: 'This return belongs to another shop.' });
       return;
     }
-    const to = (queued.request.customer?.email ?? '').trim();
+    const received = await receivedReturn(requestId);
+    const receivedShop = (received?.merchant_id ?? received?.request?.merchant_id ?? '').trim().toLowerCase();
+    if (!received || (receivedShop && receivedShop !== shop)) {
+      res.status(409).json({ ok: false, error: 'Only returns received from your returns platform can be emailed. Copy the reply for this one instead.' });
+      return;
+    }
+    // Test returns (from the console) can be emailed only by the administrator, to try the feature.
+    if (received.is_test && !isPlatformAdminActor(actor)) {
+      res.status(409).json({ ok: false, error: 'This is a test return, so it cannot be emailed. Copy the reply instead.' });
+      return;
+    }
+    const to = (received.request?.customer?.email ?? '').trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
       res.status(400).json({ ok: false, error: 'This return has no valid customer email address.' });
       return;
@@ -3368,8 +3479,28 @@ async function startServer() {
       res.status(429).json({ ok: false, error: `Too many replies sent. Try again in ${rl.retryAfterSeconds}s.` });
       return;
     }
+    await seedReplySends();
+    const overLimit = replyQuota(actor.uid);
+    if (overLimit) {
+      res.status(429).json({ ok: false, error: overLimit });
+      return;
+    }
+    // Count before sending, so parallel clicks cannot slip past the limit.
+    const slot = { at: Date.now(), uid: actor.uid };
+    replySends.push(slot);
+    // The customer's answer goes to the shop (its owner), and the shop's name is shown as the sender.
+    const tenant = shop ? getMerchantTenantById(shop) : null;
+    const replyTo = shopContactEmail(shop) ?? undefined;
     const paragraphs = message.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
-    const sent = await sendEmail({ to, subject, text: message, html: renderEmailHtml(subject, paragraphs) });
+    const sent = await sendEmail({
+      to,
+      subject,
+      text: message,
+      html: renderEmailHtml(subject, paragraphs),
+      replyTo,
+      fromName: tenant?.name,
+    });
+    if (!sent) replySends.splice(replySends.indexOf(slot), 1);
     recordRbacAudit({
       actorUid: actor.uid,
       actorUserId: actor.userId,
@@ -3382,7 +3513,7 @@ async function startServer() {
       res.status(502).json({ ok: false, error: 'The email service did not accept the message. Try again later.' });
       return;
     }
-    res.json({ ok: true, sent_to: to });
+    res.json({ ok: true, sent_to: to, reply_to: replyTo ?? null });
   });
 
   // QUEUE-01: tell the returns platform about a changed decision (URL set in Admin Panel > Connections).
@@ -6663,7 +6794,11 @@ async function startServer() {
       res.write(' ');
       keepAlive = setInterval(() => res.write(' '), 10_000);
     };
+    let reservation: ImageReservation | null = null;
     const send = (status: number, payload: Record<string, unknown>) => {
+      // No image was made, so the day's units are given back.
+      if (status >= 400) releaseImageUnits(reservation);
+      reservation = null;
       if (keepAlive) clearInterval(keepAlive);
       keepAlive = null;
       if (res.headersSent) {
@@ -6768,6 +6903,25 @@ async function startServer() {
 
       parts.push({ text: hardened.wrappedUserPrompt });
 
+      // Daily image limits (per person, per shop, whole app). Bigger sizes count more.
+      {
+        const imgActor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+        if (!imgActor) {
+          res.status(401).json({ error: 'Session expired. Please sign in again.' });
+          return;
+        }
+        const taken = reserveImageUnits({
+          userId: imgActor.userId,
+          shopId: imgActor.storeId ?? null,
+          isAdmin: isPlatformAdminActor(imgActor),
+          units: imageUnits(imageSize),
+        });
+        if (!taken.ok) {
+          res.status(429).json({ error: taken.error, error_code: 'IMAGE_DAILY_LIMIT' });
+          return;
+        }
+        reservation = taken.reservation;
+      }
       startKeepAlive();
       const response = await ai.models.generateContent({
         model: imageModel,

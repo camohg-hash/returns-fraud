@@ -74,7 +74,7 @@ interface StoredMerchantTenant {
   updatedAt: string;
 }
 
-const MAX_TENANTS = 500;
+const MAX_TENANTS = 1000;
 const MAX_KEYS_PER_TENANT = 10;
 const MAX_LATENCY_SAMPLES = 100;
 const VALID_REGIONS = new Set<ReturnRegion>([

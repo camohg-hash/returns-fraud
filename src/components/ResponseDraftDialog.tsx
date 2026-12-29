@@ -202,12 +202,15 @@ export function ResponseDraftDialog({
         },
         body: JSON.stringify({ requestId: request.request_id, subject: subject.trim(), message: body }),
       });
-      const j = (await res.json().catch(() => ({}))) as { ok?: boolean; sent_to?: string; error?: string };
+      const j = (await res.json().catch(() => ({}))) as { ok?: boolean; sent_to?: string; reply_to?: string | null; error?: string };
       if (!res.ok || !j.ok) {
         toast.error(j.error ?? 'The reply could not be sent.');
         return;
       }
-      toast.success(`Reply emailed to ${j.sent_to ?? request.customer.email}`);
+      toast.success(
+        `Reply emailed to ${j.sent_to ?? request.customer.email}` +
+          (j.reply_to ? `. Their answer will go to ${j.reply_to}.` : '. The shop has no owner email yet, so answers go to the sending Gmail.')
+      );
       if (canAddNote && onLogDraftInNotes) {
         onLogDraftInNotes(
           `Emailed customer response (${activeCategoryMeta.label} · ${RESPONSE_TONE_LABELS[tone]}) to ${request.customer.email}. Subject: "${subject.trim()}".`

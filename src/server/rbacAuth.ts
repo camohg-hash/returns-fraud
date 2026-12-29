@@ -176,12 +176,17 @@ const TOTP_PERIOD_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const TOTP_ISSUER = 'Tudu';
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-const MAX_ACCOUNTS = 500;
+const MAX_ACCOUNTS = 2000;
+/** Self sign-ups waiting for approval at one time; more are refused until the administrator catches up. */
+const MAX_PENDING_ACCOUNTS = Math.max(1, Number(process.env.MAX_PENDING_ACCOUNTS) || 50);
+/** A sign-up nobody approved is removed after this many days. */
+const PENDING_ACCOUNT_TTL_DAYS = 7;
 const MAX_MERCHANT_ONBOARDINGS = 200;
 const MAX_RBAC_AUDIT_EVENTS = 300;
 const MAX_CONSUMED_CHALLENGES = 2000;
 const SCRYPT_KEYLEN = 64;
-const MAX_FAILED_LOGINS = 5; // wrong passwords before one account locks
+const MAX_FAILED_LOGINS = 5; // wrong passwords from one address before the account locks for that address
+const MAX_FAILED_LOGINS_ACCOUNT = 25; // wrong passwords from all addresses together before the account locks for everyone
 const LOGIN_LOCK_MS = 15 * 60_000;
 const MAX_FAILED_LOGINS_PER_IP = 20; // wrong passwords from one address before it is blocked
 const IP_FAILURE_WINDOW_MS = 15 * 60_000;
@@ -189,7 +194,9 @@ const INVITATION_TTL_MS = 72 * 60 * 60_000; // 3 days
 const RESET_TTL_MS = 30 * 60_000;
 const CHANGE_REQUIRED_TTL_MS = 15 * 60_000;
 const MAX_INVITATION_ATTEMPTS = 5;
-const MAX_INVITATIONS = 500;
+const MAX_INVITATIONS = 2000;
+/** Pending invitations one shop may have at once, so one shop cannot use up everyone's allowance. */
+const MAX_INVITATIONS_PER_SHOP = Math.max(1, Number(process.env.MAX_INVITATIONS_PER_SHOP) || 50);
 const MAX_PASSWORD_RESETS = 500;
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_MAX_REQUESTS = 30;
@@ -263,6 +270,8 @@ let auditSeq = 0;
 const invitations = new Map<string, InvitationRecord>();
 const passwordResets = new Map<string, PasswordResetRecord>();
 const ipFailures = new Map<string, { count: number; firstAtMs: number; blockedUntilMs: number }>();
+/** Wrong passwords for one account from one address (key: userId|address). */
+const accountIpFailures = new Map<string, { count: number; lockedUntilMs: number }>();
 const adminEmailSentAt = new Map<string, number>();
 
 // Cached Google public X.509 certificates for Google ID token verification
@@ -461,6 +470,74 @@ export function isPlatformAdminActor(actor: AuthenticatedUser | null | undefined
       actor.isAdmin === true &&
       actor.mfaVerified === true
   );
+}
+
+/** Emails that may receive a shop's reports: that shop's active, approved people, and the administrators. */
+export function shopTeamEmails(shopId: string): Set<string> {
+  const shop = shopId.trim().toLowerCase();
+  const out = new Set<string>(ADMIN_EMAILS.map((e) => e.toLowerCase()));
+  for (const a of accountsByUserId.values()) {
+    if ((a.storeId ?? '').trim().toLowerCase() !== shop || a.status !== 'active') continue;
+    if (a.verificationStatus !== 'verified' || a.emailUnconfirmed) continue;
+    const e = (a.email ?? '').trim().toLowerCase();
+    if (e) out.add(e);
+  }
+  return out;
+}
+
+/** Accounts that signed up alone and are still waiting for the administrator's approval. */
+export function countPendingAccounts(): number {
+  let n = 0;
+  for (const a of accountsByUserId.values()) if (!a.isAdmin && a.verificationStatus === 'pending_verification') n += 1;
+  return n;
+}
+
+/**
+ * Removes sign-ups nobody approved within PENDING_ACCOUNT_TTL_DAYS, so junk sign-ups do not pile up.
+ * An account that was ever approved, or that has done anything, is never removed here.
+ */
+export function purgeStalePendingAccounts(nowMs = Date.now()): number {
+  const cutoff = nowMs - PENDING_ACCOUNT_TTL_DAYS * 86_400_000;
+  const setupOnly = new Set(['account_created', 'verification_challenge_issued']);
+  let removed = 0;
+  for (const a of Array.from(accountsByUserId.values())) {
+    if (a.isAdmin || a.verificationStatus !== 'pending_verification') continue;
+    const created = Date.parse(a.createdAt);
+    if (!Number.isFinite(created) || created > cutoff) continue;
+    if (rbacAuditLog.some((e) => e.actorUserId === a.userId && !setupOnly.has(e.action))) continue;
+    accountsByUserId.delete(a.userId);
+    removed += 1;
+    recordRbacAudit({
+      actorUid: 'system',
+      actorUserId: 'system',
+      actorRole: a.role,
+      action: 'account_deleted',
+      targetId: a.userId,
+      summary: `Removed sign-up ${a.userId}: not approved within ${PENDING_ACCOUNT_TTL_DAYS} days`,
+    });
+  }
+  return removed;
+}
+
+/**
+ * The email a shop's customers should answer to: the shop's oldest active, confirmed account that
+ * manages the team (the owner), else null. Never an administrator's address.
+ */
+export function shopContactEmail(shopId: string | null | undefined): string | null {
+  const shop = (shopId ?? '').trim().toLowerCase();
+  if (!shop) return null;
+  const owners = Array.from(accountsByUserId.values())
+    .filter(
+      (a) =>
+        (a.storeId ?? '').trim().toLowerCase() === shop &&
+        a.status === 'active' &&
+        !a.isAdmin &&
+        !a.emailUnconfirmed &&
+        hasPermission(a.role, 'team:manage') &&
+        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test((a.email ?? '').trim())
+    )
+    .sort((x, y) => x.createdAt.localeCompare(y.createdAt));
+  return owners[0]?.email?.trim() ?? null;
 }
 
 // ---- Team management by Store Managers ("Manage team" permission) -----------------------------
@@ -1034,6 +1111,13 @@ export function registerAccount(input: {
   //    (There is no shared "admin code" any more: staff join through invitations, see createInvitation.)
   const actorIsVerifiedAdmin = isPlatformAdminActor(input.actor);
   const backendVerifiedOnCreate = actorIsVerifiedAdmin;
+  if (!backendVerifiedOnCreate && countPendingAccounts() >= MAX_PENDING_ACCOUNTS) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'Many sign-ups are waiting for approval right now, so new sign-ups are paused. Please try again later or ask the administrator for an invitation.',
+    };
+  }
 
   // Reject self-registration of elevated operational/admin roles
   if (isExemptOperationalRole(validated.role) && !backendVerifiedOnCreate) {
@@ -1266,8 +1350,14 @@ export function loginAccount(input: {
 
   // Lock-out: after repeated wrong passwords the account refuses sign-in for a while,
   // even with the right password, so passwords cannot be guessed one after another.
-  if (account.lockedUntilMs && account.lockedUntilMs > nowMs) {
-    const minutes = Math.max(1, Math.ceil((account.lockedUntilMs - nowMs) / 60_000));
+  // Someone typing wrong passwords from their own connection locks the account only for that connection,
+  // so a stranger cannot lock the real person out. Many wrong passwords from many places lock it for everyone.
+  const pairKey = `${account.userId}|${clientIp}`;
+  const pair = accountIpFailures.get(pairKey);
+  const pairLockedUntil = pair && pair.lockedUntilMs > nowMs ? pair.lockedUntilMs : 0;
+  const lockedUntil = Math.max(account.lockedUntilMs && account.lockedUntilMs > nowMs ? account.lockedUntilMs : 0, pairLockedUntil);
+  if (lockedUntil > nowMs) {
+    const minutes = Math.max(1, Math.ceil((lockedUntil - nowMs) / 60_000));
     return {
       ok: false,
       status: 429,
@@ -1279,8 +1369,31 @@ export function loginAccount(input: {
     recordIpFailure(clientIp, nowMs);
     recordFailedSignIn(account.userId);
     log.warn('sign_in_failed', { user: account.userId, reason: 'wrong_password' });
+    const p = accountIpFailures.get(pairKey) ?? { count: 0, lockedUntilMs: 0 };
+    p.count += 1;
+    if (p.count >= MAX_FAILED_LOGINS) {
+      p.count = 0;
+      p.lockedUntilMs = nowMs + LOGIN_LOCK_MS;
+      recordRbacAudit({
+        actorUid: account.uid,
+        actorUserId: account.userId,
+        actorRole: account.role,
+        action: 'account_locked',
+        targetId: account.userId,
+        summary: `Sign-in to ${account.userId} blocked for 15 minutes from one address after ${MAX_FAILED_LOGINS} wrong passwords`,
+      });
+    }
+    accountIpFailures.set(pairKey, p);
+    if (accountIpFailures.size > 5000) {
+      for (const [k, v] of accountIpFailures) if (v.lockedUntilMs <= nowMs) accountIpFailures.delete(k);
+      while (accountIpFailures.size > 5000) {
+        const oldest = accountIpFailures.keys().next().value;
+        if (!oldest) break;
+        accountIpFailures.delete(oldest);
+      }
+    }
     account.failedLogins = (account.failedLogins ?? 0) + 1;
-    if (account.failedLogins >= MAX_FAILED_LOGINS) {
+    if (account.failedLogins >= MAX_FAILED_LOGINS_ACCOUNT) {
       account.failedLogins = 0;
       account.lockedUntilMs = nowMs + LOGIN_LOCK_MS;
       recordRbacAudit({
@@ -1289,15 +1402,16 @@ export function loginAccount(input: {
         actorRole: account.role,
         action: 'account_locked',
         targetId: account.userId,
-        summary: `Account locked for 15 minutes after ${MAX_FAILED_LOGINS} wrong passwords (${account.userId})`,
+        summary: `Account locked for 15 minutes after ${MAX_FAILED_LOGINS_ACCOUNT} wrong passwords from several places (${account.userId})`,
       });
       notifyAdmin(`account_locked:${account.userId}`, `Account locked: ${account.userId}`, [
-        `${account.userId} entered ${MAX_FAILED_LOGINS} wrong passwords and is locked for 15 minutes.`,
-        'If this was not the account owner, you can send them a password reset from Access Control.',
+        `${account.userId} got ${MAX_FAILED_LOGINS_ACCOUNT} wrong passwords from several places and is locked for 15 minutes.`,
+        'Someone may be guessing the password. You can send the owner a password reset from Access Control.',
       ]);
     }
     return { ok: false, status: 401, error: 'Invalid user ID or password.' };
   }
+  accountIpFailures.delete(pairKey);
   if (account.failedLogins || account.lockedUntilMs) {
     account.failedLogins = 0;
     account.lockedUntilMs = undefined;
@@ -1972,6 +2086,13 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     };
   }
 
+  if (!account && !isBootstrappedAdmin && countPendingAccounts() >= MAX_PENDING_ACCOUNTS) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'Many sign-ups are waiting for approval right now, so new sign-ups are paused. Please try again later or ask the administrator for an invitation.',
+    };
+  }
   if (!account) {
     const role: UserRole = isBootstrappedAdmin ? 'fraud_analyst' : 'merchant_user';
     account = {
@@ -2837,6 +2958,21 @@ export async function createInvitation(params: {
     if (existing.userId === userId) {
       return { ok: false, status: 409, error: `User ID "${userId}" is already in a pending invitation. Choose another.` };
     }
+  }
+  if (storeId) {
+    let shopPending = 0;
+    for (const i of invitations.values()) {
+      if ((i.storeId ?? '').trim().toLowerCase() === storeId.trim().toLowerCase() && !i.usedAt && !i.revokedAt && i.expiresAtMs > Date.now()) shopPending += 1;
+    }
+    if (shopPending >= MAX_INVITATIONS_PER_SHOP) {
+      return { ok: false, status: 429, error: `This shop already has ${MAX_INVITATIONS_PER_SHOP} invitations waiting. Cancel old ones first.` };
+    }
+  }
+  // Finished invitations (used, cancelled or expired) are kept 30 days for the record, then removed,
+  // so they never fill the store and block new invitations.
+  for (const [key, inv] of invitations) {
+    const endedAt = inv.usedAt ? Date.parse(inv.usedAt) : inv.revokedAt ? Date.parse(inv.revokedAt) : inv.expiresAtMs <= now ? inv.expiresAtMs : NaN;
+    if (Number.isFinite(endedAt) && now - endedAt > 30 * 86_400_000) invitations.delete(key);
   }
   if (invitations.size >= MAX_INVITATIONS) {
     return { ok: false, status: 429, error: 'Too many invitations stored. Cancel old ones first.' };

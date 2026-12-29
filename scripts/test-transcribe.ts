@@ -3,6 +3,7 @@
 import { transcribeAudio, TRANSCRIBE_MODEL, type GeminiLike } from '../src/server/transcribe.ts';
 import { validateAudioTranscriptionPayload } from '../src/engine/voiceDictation.ts';
 import { pickImageModel, IMAGE_MODEL, IMAGE_MODEL_HD } from '../src/server/imageModels.ts';
+import { imageUnits, reserveImageUnits, releaseImageUnits } from '../src/server/imageUsage.ts';
 
 // 0.1 second of silence as a real WAV file (8 kHz, 16-bit mono).
 function shortWav(): string {
@@ -56,5 +57,18 @@ ok('image: 2K and 4K use the larger model', pickImageModel('2K', '1:1') === IMAG
 ok('image: extra-wide 1K shape uses the larger model', pickImageModel('1K', '4:1') === IMAGE_MODEL_HD && pickImageModel('1K', '1:8') === IMAGE_MODEL_HD);
 ok('image: the two models differ', IMAGE_MODEL !== IMAGE_MODEL_HD);
 
+// Daily image limits (small numbers for the test)
+process.env.IMAGE_DAILY_PER_USER = '5';
+process.env.IMAGE_DAILY_PER_SHOP = '7';
+process.env.IMAGE_DAILY_TOTAL = '12';
+ok('image limit: 1K = 1, 2K = 2, 4K = 4 units', imageUnits('1K') === 1 && imageUnits('2K') === 2 && imageUnits('4K') === 4);
+const r1 = reserveImageUnits({ userId: 'a', shopId: 's1', isAdmin: false, units: 4 });
+ok('image limit: a 4K image fits in the daily allowance', r1.ok);
+ok('image limit: a person cannot go over their daily units', !reserveImageUnits({ userId: 'a', shopId: 's1', isAdmin: false, units: 2 }).ok);
+ok('image limit: a smaller image still fits', reserveImageUnits({ userId: 'a', shopId: 's1', isAdmin: false, units: 1 }).ok);
+ok('image limit: the shop limit stops a second person', reserveImageUnits({ userId: 'b', shopId: 's1', isAdmin: false, units: 2 }).ok && !reserveImageUnits({ userId: 'c', shopId: 's1', isAdmin: false, units: 1 }).ok);
+if (r1.ok) releaseImageUnits(r1.reservation);
+ok('image limit: a failed image gives its units back', reserveImageUnits({ userId: 'c', shopId: 's1', isAdmin: false, units: 1 }).ok);
+ok('image limit: the administrator is held only by the whole-app total', reserveImageUnits({ userId: 'admin', shopId: null, isAdmin: true, units: 4 }).ok && !reserveImageUnits({ userId: 'admin', shopId: null, isAdmin: true, units: 5 }).ok);
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

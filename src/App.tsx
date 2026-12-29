@@ -545,8 +545,9 @@ function WorkspaceApp({
     window.addEventListener('rbac-permissions-changed', refresh);
     return () => window.removeEventListener('rbac-permissions-changed', refresh);
   }, [authToken]);
-  // A merchant user sees only the returns of the shop linked to their account.
-  const isShopUser = !isAdmin && !isExemptOperationalRole(authUser.role);
+  // Everyone except the Platform Administrator sees only the returns of the shop linked to their account
+  // (the server sends only that shop's data too).
+  const isShopUser = !isAdmin;
   const myShopId = (authUser.storeId || '').trim().toLowerCase();
 
   // Admin alerts: accounts waiting for approval and recent security events (locks, blocked addresses, bad invitation codes).

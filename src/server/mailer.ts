@@ -19,6 +19,10 @@ let transport: ReturnType<typeof nodemailer.createTransport> | null = null;
 export interface OutgoingEmail {
   to: string;
   cc?: string;
+  /** Where the recipient's answer goes (for example the shop), instead of the sending Gmail. */
+  replyTo?: string;
+  /** Name shown as the sender, instead of MAIL_FROM (for example the shop's name). */
+  fromName?: string;
   subject: string;
   text: string;
   html?: string;
@@ -77,11 +81,13 @@ export async function sendEmail(message: OutgoingEmail): Promise<boolean> {
       });
     }
     const user = process.env.GMAIL_USER!.trim();
-    const name = (process.env.MAIL_FROM ?? '').replace(/[<>"\r\n]/g, '').trim();
+    const name = (message.fromName || process.env.MAIL_FROM || '').replace(/[<>"\r\n]/g, '').trim().slice(0, 80);
+    const replyTo = (message.replyTo ?? '').trim();
     await transport.sendMail({
       from: name ? `"${name}" <${user}>` : user,
       to: message.to,
       ...(message.cc ? { cc: message.cc } : {}),
+      ...(replyTo && /^[^\s@<>",]+@[^\s@<>",]+\.[^\s@<>",]+$/.test(replyTo) ? { replyTo } : {}),
       subject: message.subject.replace(/[\r\n]/g, ' '),
       text: message.text,
       html: message.html,

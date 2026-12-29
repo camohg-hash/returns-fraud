@@ -231,7 +231,14 @@ if(phase==='post'){
   ok('evidence: test return saved in the queue',w.s===200,JSON.stringify([w.s,w.j?.error]).slice(0,160));
   // customer replies (no email service in tests)
   let m=await call('GET','/api/customer-replies/config',{token:A}); ok('replies: config says email is not set up',m.s===200&&m.j.mail_configured===false,JSON.stringify([m.s,m.j]));
-  m=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:RID,subject:'About your return',message:'Hello'}}); ok('replies: without email service it says so',m.s===503&&/not set up/i.test(m.j.error||''),JSON.stringify([m.s,m.j?.error]));
+  m=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:RID,subject:'About your return',message:'Hello'}}); ok('replies: a return typed into the app cannot be emailed',m.s===409&&/received from your returns platform/i.test(m.j.error||''),JSON.stringify([m.s,m.j?.error]));
+  {const rr=mk(); const sc=await call('POST','/api/v1/returns/score',{key:PK,body:rr,hdr:{...hk(),'x-merchant-id':shopA}}); ok('replies: a return arrives through the API',sc.s===200,JSON.stringify([sc.s,sc.j?.error]).slice(0,160));
+   await call('PUT','/api/workspace/queue_return/'+rr.request_id,{token:A,body:{data:{request:{...rr,merchant_id:shopA,customer:{...rr.customer,email:'someone.else@example.com'}},addedAt:Date.now()}}});
+   const sm=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:rr.request_id,subject:'About your return',message:'Hello'}}); ok('replies: a received return passes the checks (no email service here, so it says so)',sm.s===503&&/not set up/i.test(sm.j.error||''),JSON.stringify([sm.s,sm.j?.error]));
+   const other=await mkShop('CI Evidence C'); await call('PUT','/api/workspace/queue_return/'+rr.request_id,{token:A,body:{data:{request:{...rr,merchant_id:other},addedAt:Date.now()}}});
+   const sx=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:rr.request_id,subject:'x',message:'y'}}); ok('replies: the saved copy cannot move a return to another shop',sx.s===409,JSON.stringify([sx.s,sx.j?.error]));
+   await call('DELETE','/api/workspace/queue_return/'+rr.request_id,{token:A});}
+  {const pc=await call('GET','/api/auth/public-config',{}); ok('contact: every administrator email is given to the Contact Administrator button',pc.s===200&&Array.isArray(pc.j.adminEmails),JSON.stringify([pc.s,pc.j]).slice(0,120));}
   m=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:'RET-NOPE-1',subject:'x',message:'y'}}); ok('replies: unknown return refused',m.s===404,String(m.s));
   m=await call('POST','/api/customer-replies/send',{token:VB,body:{requestId:RID,subject:'x',message:'y'}}); ok('replies: a role without notes cannot send',m.s===403,String(m.s));
   m=await call('POST','/api/customer-replies/send',{token:A,body:{requestId:RID,subject:'',message:'y'}}); ok('replies: subject is required',m.s===400,String(m.s));
@@ -266,6 +273,21 @@ if(phase==='post'){
   // ---- CODE-02
   r=await call('GET','/api/admin/metrics',{token:A}); ok('metrics: administrator reads metrics',r.s===200&&r.j.metrics.counters.http_requests_total>10&&r.j.metrics.latency_ms.samples>0,JSON.stringify(r.j).slice(0,200));
   ok('metrics: sign-in failure counted',r.j.metrics.counters.sign_in_failures_total>=1,JSON.stringify(r.j.metrics.counters));
+  // ---- reports of a shop go only to that shop's team
+  {const T0={id:'tpl-ci-shop',name:'CI shop report',description:'',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),cc:[],subjectTemplate:'Report',introNote:'',footerNote:'',topRiskLimit:5,minRiskScore:0,flaggedOnly:false,includeSections:{},schedule:{enabled:false,cadence:'daily',sendTime:'08:00'}};
+   let t=await call('PUT','/api/workspace/email_report_template/'+T0.id,{token:AN,body:{data:{...T0,recipients:['outsider@example.org']}}}); ok('reports: shop staff saves a template',t.s===200,JSON.stringify([t.s,t.j?.error]).slice(0,160));
+   let sr=await call('POST','/api/email-reports/send',{token:AN,body:{templateId:T0.id}}); ok('reports: a shop report to an outside address is refused',sr.s===502&&/team members/i.test(sr.j?.entry?.error||''),JSON.stringify([sr.s,sr.j?.entry?.error]).slice(0,200));
+   await call('PUT','/api/workspace/email_report_template/'+T0.id,{token:AN,body:{data:{...T0,recipients:['qa.analyst@example.com']}}});
+   sr=await call('POST','/api/email-reports/send',{token:AN,body:{templateId:T0.id}}); ok('reports: a team member is accepted (no email service here, so it says so)',sr.s===502&&/not set up/i.test(sr.j?.entry?.error||''),JSON.stringify([sr.s,sr.j?.entry?.error]).slice(0,200));
+   await call('DELETE','/api/workspace/email_report_template/'+T0.id,{token:AN});}
+  // ---- one shop cannot use up everyone's invitations (limit set to 3 for this test)
+  {const rs=await call('POST','/api/tenants',{token:A,body:{name:'CI Invite Shop',domain:'ci-invite-shop.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); const sid=rs.j?.tenant?.merchantId;
+   const codes=[]; for(let i=1;i<=4;i++){const q=await call('POST','/api/auth/invitations',{token:A,body:{role:'merchant_user',storeId:sid,email:'ci.inv'+i+'.'+Date.now()+'@example.com',userId:'ci.inv'+i+'x'+(Date.now()%100000),displayName:'CI Invite '+i}}); codes.push(q.s);}
+   ok('invitations: a shop is limited to its own number of open invitations',codes.slice(0,3).every(c=>c===200||c===201)&&codes[3]===429,codes.join(','));}
+  // ---- sign-ups: a few new accounts an hour from one address, whatever User ID is used
+  {const fs=await call('POST','/api/tenants',{token:A,body:{name:'CI Signup Shop',domain:'ci-signup-shop.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); const fsid=fs.j?.tenant?.merchantId; const codes=[];
+   let hit=null; for(let i=0;i<8&&!hit;i++){const id='ci.flood'+i+'x'+(Date.now()%100000); const rr=await reg(id,id+'@example.com',fsid); codes.push(rr.s); if(rr.s===429)hit=rr;}
+   ok('sign-up: changing the User ID does not get past the per-address limit',codes.some(c=>c===201)&&hit&&/Too many new accounts/i.test(hit.j?.error||''),codes.join(','));}
   const logs=readFileSync(process.env.SERVER_LOG,'utf8').split('\n').filter(Boolean);
   const parsed=logs.map(l=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean);
   ok('logging: output is structured JSON',parsed.length>20&&parsed.every(p=>p.ts&&p.level&&p.event));

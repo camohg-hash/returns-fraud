@@ -38,8 +38,13 @@ export const adminEmailReady: Promise<void> =
   typeof fetch === 'function' && typeof window !== 'undefined'
     ? fetch('/api/auth/public-config', { headers: { 'X-Requested-With': 'ReturnsFraudConsole' } })
         .then((r) => (r.ok ? r.json() : null))
-        .then((d: { adminEmail?: unknown } | null) => {
-          if (d && typeof d.adminEmail === 'string') MERCHANT_VERIFICATION_EMAIL = d.adminEmail.trim();
+        .then((d: { adminEmail?: unknown; adminEmails?: unknown } | null) => {
+          // Every administrator gets the message (addresses separated by commas in the mailto link).
+          const all = Array.isArray(d?.adminEmails)
+            ? d.adminEmails.filter((e): e is string => typeof e === 'string' && /^[^\s@,?&]+@[^\s@,?&]+$/.test(e.trim())).map((e) => e.trim())
+            : [];
+          if (all.length > 0) MERCHANT_VERIFICATION_EMAIL = all.join(',');
+          else if (d && typeof d.adminEmail === 'string') MERCHANT_VERIFICATION_EMAIL = d.adminEmail.trim();
         })
         .catch(() => undefined)
     : Promise.resolve();

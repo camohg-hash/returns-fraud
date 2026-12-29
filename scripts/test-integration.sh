@@ -10,7 +10,7 @@ LOG=$(mktemp)
 export SIM_SPECS=$(mktemp)
 node --import tsx -e "import('./src/engine/liveFeed.ts').then(m=>require('fs').writeFileSync(process.env.SIM_SPECS,JSON.stringify([0,1,2,3,4,5].map(i=>m.buildIncomingReturnEventPayload(i)))))" || exit 1
 psql postgres -qc "DROP DATABASE IF EXISTS $TEST_DB" -c "CREATE DATABASE $TEST_DB" || exit 1
-export AUTH_SESSION_SECRET=test-secret-for-ci-1234567890-abcdef DATABASE_URL="postgres://localhost/$TEST_DB" SEED_DEMO_MERCHANTS=false PASSWORD_BREACH_CHECK=off FRAUD_AGENT_API_KEY=platformkey-test-1234567890 RMS_WEBHOOK_SECRET=whsec-test-1234567890abcdef LOG_LEVEL=info SERVER_LOG=$LOG
+export AUTH_SESSION_SECRET=test-secret-for-ci-1234567890-abcdef DATABASE_URL="postgres://localhost/$TEST_DB" SEED_DEMO_MERCHANTS=false PASSWORD_BREACH_CHECK=off FRAUD_AGENT_API_KEY=platformkey-test-1234567890 RMS_WEBHOOK_SECRET=whsec-test-1234567890abcdef LOG_LEVEL=info SERVER_LOG=$LOG MAX_INVITATIONS_PER_SHOP=3
 PID=""
 # node runs the server directly (not through npx), so stopping PID really stops the server.
 start(){ node --import tsx server.ts > "$LOG" 2>&1 & PID=$!; for i in $(seq 1 60); do curl -s localhost:$PORT/api/v1/health >/dev/null && return 0; sleep 1; done; echo "server did not start"; cat "$LOG"; return 1; }
