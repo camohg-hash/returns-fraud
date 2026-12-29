@@ -12,7 +12,6 @@ import {
   LogOut,
   Mail,
   Menu,
-  QrCode,
   Radio,
   ShieldAlert,
   ShieldCheck,
@@ -202,7 +201,6 @@ interface WorkspaceAppProps {
   signingOut: boolean;
   onUserUpdated: (updated: AuthenticatedUser) => void;
   onSessionUpgraded: (updated: AuthenticatedUser, upgradedToken: string) => void;
-  onOpenQrCodeApproval: () => void;
   onSignOut: () => Promise<void>;
 }
 
@@ -212,7 +210,6 @@ function WorkspaceApp({
   signingOut,
   onUserUpdated,
   onSessionUpgraded,
-  onOpenQrCodeApproval,
   onSignOut,
 }: WorkspaceAppProps) {
   // Give the data layer the sign-in token during render, so child screens can load their saved data.
@@ -1375,15 +1372,6 @@ function WorkspaceApp({
             <LogOut size={13} aria-hidden="true" />
             <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
           </button>
-          <button
-            type="button"
-            onClick={onOpenQrCodeApproval}
-            title="Approve QR sign-in code"
-            aria-label="Approve QR sign-in code"
-            className="w-8 h-8 shrink-0 inline-flex items-center justify-center text-neutral-400 hover:text-white bg-black border border-neutral-800 rounded-md hover:border-neutral-600 cursor-pointer transition-colors"
-          >
-            <QrCode size={13} />
-          </button>
         </div>
       </div>
     </div>
@@ -1691,19 +1679,29 @@ function AuthGatedApp() {
     message: string;
   } | null>(null);
   useToast(qrDecisionStatus?.message, qrDecisionStatus?.type === 'error' ? 'error' : 'success');
-  const [manualQrModalOpen, setManualQrModalOpen] = useState(false);
-  const [manualQrCode, setManualQrCode] = useState('');
-  const [manualQrSubmitting, setManualQrSubmitting] = useState(false);
-  const [manualQrStatus, setManualQrStatus] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
-  useToast(manualQrStatus?.message, manualQrStatus?.type === 'error' ? 'error' : 'success');
-
   const [initialVerificationRedirect, setInitialVerificationRedirect] =
     useState<EmailVerificationRedirectState | null>(null);
 
   const qrSessionActiveRef = useRef(false);
+
+  // The link in the sign-up email: ?confirm_email=<token>.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const token = url.searchParams.get('confirm_email');
+    if (!token) return;
+    url.searchParams.delete('confirm_email');
+    window.history.replaceState({}, '', url.toString());
+    void fetch('/api/auth/email/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ReturnsFraudConsole' },
+      body: JSON.stringify({ token }),
+    })
+      .then(async (resp) => {
+        if (resp.ok) toast.success('Email confirmed. The administrator can now approve your account.');
+        else toast.error('This confirmation link is not valid.');
+      })
+      .catch(() => toast.error('Could not confirm your email. Open the link again.'));
+  }, []);
 
   // The sign-in is kept for this browser tab only (sessionStorage), so a reload keeps the person
   // signed in, with 2FA done. Closing the tab signs them out. The server checks the token again here.
@@ -1862,57 +1860,6 @@ function AuthGatedApp() {
     [authToken, pendingQrRequest, qrDecisionSubmitting]
   );
 
-  const handleManualQrApprove = useCallback(async () => {
-    if (!authToken || manualQrSubmitting) return;
-    const cleanCode = manualQrCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (!/^[A-Z0-9]{6}$/.test(cleanCode)) {
-      setManualQrStatus({
-        type: 'error',
-        message: 'Enter the 6-character code displayed below the QR code.',
-      });
-      return;
-    }
-    setManualQrSubmitting(true);
-    setManualQrStatus(null);
-    try {
-      const res = await fetch('/api/auth/qr/approve', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-          'X-Requested-With': 'ReturnsFraudConsole',
-        },
-        body: JSON.stringify({ confirmCode: cleanCode }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
-        setManualQrStatus({
-          type: 'error',
-          message: data.error ?? 'Unable to approve that QR code.',
-        });
-        return;
-      }
-      setManualQrStatus({
-        type: 'success',
-        message: 'Sign-in approved. The other browser will unlock automatically.',
-      });
-      setManualQrCode('');
-      window.setTimeout(() => {
-        setManualQrModalOpen(false);
-        setManualQrStatus(null);
-      }, 1800);
-    } catch {
-      setManualQrStatus({
-        type: 'error',
-        message: 'Network error while approving QR code.',
-      });
-    } finally {
-      setManualQrSubmitting(false);
-    }
-  }, [authToken, manualQrCode, manualQrSubmitting]);
 
   if (!authReady) {
     return <main className="min-h-screen bg-black" />;
@@ -1959,87 +1906,6 @@ function AuthGatedApp() {
     );
   }
 
-  const manualQrApprovalOverlay = manualQrModalOpen && (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="manual-qr-approve-title"
-    >
-      <div className="w-full max-w-sm bg-neutral-950 border border-neutral-800 rounded-lg p-6 space-y-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <QrCode size={16} className="text-pink-500 shrink-0" aria-hidden="true" />
-            <h2 id="manual-qr-approve-title" className="text-sm font-semibold text-white">
-              Approve QR Sign-In Code
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setManualQrModalOpen(false);
-              setManualQrStatus(null);
-            }}
-            aria-label="Close QR approval dialog"
-            className="p-1 text-neutral-400 hover:text-white cursor-pointer"
-          >
-            <X size={15} />
-          </button>
-        </div>
-
-        <p className="text-xs text-neutral-400 leading-relaxed">
-          Enter the 6-character Verification Code shown beneath the QR code on the browser you want
-          to unlock.
-        </p>
-
-        <input
-          type="text"
-          value={manualQrCode}
-          maxLength={6}
-          onChange={(e) =>
-            setManualQrCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))
-          }
-          placeholder="A1B2C3"
-          aria-label="6-character QR verification code"
-          className="w-full h-11 px-3 text-center font-mono text-lg tracking-[0.24em] uppercase bg-black border border-neutral-800 rounded-md text-white placeholder:text-neutral-600 focus:border-neutral-400 focus:outline-none tabular-nums"
-        />
-
-        {manualQrStatus && (
-          <p
-            role={manualQrStatus.type === 'error' ? 'alert' : 'status'}
-            className={`text-xs ${
-              manualQrStatus.type === 'error' ? 'text-red-400' : 'text-emerald-400'
-            }`}
-          >
-            {manualQrStatus.message}
-          </p>
-        )}
-
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            disabled={manualQrSubmitting}
-            onClick={() => {
-              setManualQrModalOpen(false);
-              setManualQrStatus(null);
-            }}
-            className="h-9 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 hover:text-white disabled:opacity-50 cursor-pointer transition-colors"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={manualQrSubmitting || manualQrCode.length !== 6}
-            onClick={() => void handleManualQrApprove()}
-            className="h-9 text-xs font-semibold text-black bg-white rounded-md hover:bg-neutral-200 disabled:opacity-50 cursor-pointer transition-colors"
-          >
-            {manualQrSubmitting ? 'Approving...' : 'Approve Sign-In'}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-
   const qrApprovalOverlay = pendingQrRequest && (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80"
@@ -2072,6 +1938,11 @@ function AuthGatedApp() {
             {authUser.isAdmin ? (authUser.displayName || authUser.userId) : (authUser.email ?? authUser.userId)}
           </span>
           .
+        </p>
+
+        <p role="alert" className="text-xs text-amber-300 leading-relaxed">
+          Approve only if you are signing in on your own screen right now. If someone sent you this link or
+          code, choose Deny: approving gives them your account.
         </p>
 
         <div className="py-3 px-4 bg-black border border-neutral-800 rounded-md text-center">
@@ -2131,15 +2002,9 @@ function AuthGatedApp() {
             setAuthUser(updatedUser);
             setAuthToken(upgradedToken);
           }}
-          onOpenQrCodeApproval={() => {
-            setManualQrStatus(null);
-            setManualQrCode('');
-            setManualQrModalOpen(true);
-          }}
           onSignOut={handleSignOut}
         />
         {qrApprovalOverlay}
-        {manualQrApprovalOverlay}
       </>
     );
   }

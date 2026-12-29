@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { resolveRoutingInstruction, isCanonicalReturnRequest, validateCanonicalRequest } from './src/server/routingChecks.ts';
 import { assertRequiredSecrets } from './src/server/startupChecks.ts';
 import { registerRecordRoutes } from './src/server/recordRoutes.ts';
+import { canSeeShop, normalizeShopId, shopLimitOf, type ShopLimit } from './src/server/shopScope.ts';
 import { log, recordRequestMetric, getMetrics, setAlertSender, sendAlert, setAlertWebhookResolver } from './src/server/logger.ts';
 import {
   alertWebhookUrl,
@@ -155,13 +156,14 @@ import {
   updateRateLimitConfig,
 } from './src/server/rateLimiter.ts';
 import {
-  approveQrAuthByConfirmCode,
   approveQrAuthSession,
   authenticateBearerToken,
   authorizePermission,
   checkAuthRateLimit,
   getPermissionMatrix,
   registerShopLookup,
+  accountShopLimit,
+  confirmAccountEmail,
   resetRolePermissions,
   updateRolePermissions,
   acceptInvitation,
@@ -353,6 +355,8 @@ const seenEventIds = new Map<string, ReturnEventEnvelope>();
 // Cross-system customer return history keyed by normalized email / customer_id
 const customerEventHistory = new Map<string, ReturnRequest[]>();
 const sseClients = new Set<Response>();
+/** Shop each live-stream listener is limited to (not set or null = all shops). */
+const sseShopLimits = new WeakMap<Response, ShopLimit>();
 const idempotencyCache = new Map<string, CachedIdempotencyResponse>();
 const MAX_NOTES = 5000;
 const collaborativeNotes: ReturnRequestNote[] = [];
@@ -366,6 +370,8 @@ interface WorkspaceItem {
   data: unknown;
   createdAt: string;
   updatedAt: string;
+  /** Shop that saved it; null = the Platform Administrator. Missing on older items. */
+  shopId?: ShopLimit;
 }
 const workspaceItems = new Map<string, WorkspaceItem>();
 
@@ -494,7 +500,12 @@ function registerServerPersistence(): void {
   });
 }
 
-function buildSystemStats(): SystemIngestionStats[] {
+/** Events the listener may see (null = all shops). */
+function eventsFor(limit: ShopLimit): ReturnEventEnvelope[] {
+  return limit === null ? eventStreamLog : eventStreamLog.filter((e) => canSeeShop(limit, e.normalized_request?.merchant_id));
+}
+
+function buildSystemStats(limit: ShopLimit = null): SystemIngestionStats[] {
   const counts = new Map<
     SourceSystemId,
     {
@@ -518,7 +529,7 @@ function buildSystemStats(): SystemIngestionStats[] {
     });
   }
 
-  for (const ev of eventStreamLog) {
+  for (const ev of eventsFor(limit)) {
     const stat = counts.get(ev.source_system);
     if (!stat) continue;
     stat.events_received += 1;
@@ -547,9 +558,20 @@ function buildSystemStats(): SystemIngestionStats[] {
 
 function broadcastSseEvent(eventName: string, data: unknown): void {
   const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+  const eventShop = (data as { event?: ReturnEventEnvelope })?.event?.normalized_request?.merchant_id;
   for (const client of sseClients) {
+    const limit = sseShopLimits.get(client) ?? null;
+    let out = frame;
+    if (limit !== null) {
+      if (eventName === 'return_event:scored') {
+        if (!canSeeShop(limit, eventShop)) continue;
+        out = `event: ${eventName}\ndata: ${JSON.stringify({ ...(data as object), systems: buildSystemStats(limit) })}\n\n`;
+      } else {
+        continue; // alerts and other broadcasts cover all shops: administrator only
+      }
+    }
     try {
-      client.write(frame);
+      client.write(out);
     } catch {
       sseClients.delete(client);
     }
@@ -557,11 +579,12 @@ function broadcastSseEvent(eventName: string, data: unknown): void {
 }
 
 function getCustomerCorrelationKey(reqObj: ReturnRequest): string {
+  const shop = normalizeShopId(reqObj.merchant_id);
   const email = reqObj.customer?.email?.trim().toLowerCase();
   if (email && email !== 'unknown@example.com') {
-    return `email:${email}`;
+    return `${shop}|email:${email}`;
   }
-  return `cid:${reqObj.customer?.customer_id ?? 'unknown'}`;
+  return `${shop}|cid:${reqObj.customer?.customer_id ?? 'unknown'}`;
 }
 
 function enrichWithCrossSystemHistory(reqObj: ReturnRequest): {
@@ -1721,6 +1744,14 @@ async function startServer() {
       req.operatorAdmin = Boolean(signedOperator && isPlatformAdminActor(signedOperator));
       req.operatorId = signedOperator?.userId;
       req.isTestData = Boolean(signedOperator) && req.header('x-test-data') === 'true';
+      const signedLimit = signedOperator ? shopLimitOf(signedOperator) : null;
+      if (signedLimit !== null) {
+        if (!getMerchantTenantById(signedLimit)) {
+          sendApiError(req, res, 403, 'NO_SHOP', 'No shop is assigned to your account.');
+          return;
+        }
+        req.merchantId = signedLimit;
+      }
       next();
       return;
     }
@@ -2024,9 +2055,8 @@ async function startServer() {
     const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
     const confirmCode = typeof body?.confirmCode === 'string' ? body.confirmCode.trim() : '';
 
-    const result = sessionId
-      ? approveQrAuthSession({ actor, sessionId, confirmCode })
-      : approveQrAuthByConfirmCode({ actor, confirmCode });
+    // The session ID from the scanned QR link is required; a typed 6-character code alone is not enough.
+    const result = approveQrAuthSession({ actor, sessionId, confirmCode });
     if (!result.ok) {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
@@ -2119,6 +2149,19 @@ async function startServer() {
       mfa_verified: false,
       account_status: result.user.verificationStatus ?? null,
     });
+  });
+
+  app.post('/api/auth/email/confirm', (req: Request, res: Response) => {
+    const rl = checkAuthRateLimit(`email_confirm:${req.ip || 'unknown'}`);
+    if (!rl.allowed) {
+      res.status(429).json({ ok: false, error: 'Too many attempts. Try again shortly.' });
+      return;
+    }
+    if (!confirmAccountEmail((req.body as { token?: unknown })?.token)) {
+      res.status(400).json({ ok: false, error: 'This confirmation link is not valid.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/login', (req: Request, res: Response) => {
@@ -2982,9 +3025,15 @@ async function startServer() {
     }
     const requestIdFilter =
       typeof req.query.requestId === 'string' ? req.query.requestId.trim() : '';
-    const notes = requestIdFilter
+    const limit = shopLimitOf(reader);
+    const notes = (requestIdFilter
       ? collaborativeNotes.filter((n) => n.requestId === requestIdFilter)
-      : collaborativeNotes;
+      : collaborativeNotes
+    ).filter((n) => {
+      if (limit === null) return true;
+      const shop = shopOfReturn(n.requestId);
+      return shop === null ? n.authorUid === reader.uid : canSeeShop(limit, shop);
+    });
     res.json({ ok: true, notes: notes.slice(0, 300) });
   });
 
@@ -3019,6 +3068,12 @@ async function startServer() {
       return;
     }
 
+    const noteShop = shopOfReturn(validated.requestId);
+    if (noteShop !== null && !canSeeShop(shopLimitOf(actor), noteShop)) {
+      res.status(403).json({ ok: false, error: 'This return belongs to another shop.' });
+      return;
+    }
+
     const note: ReturnRequestNote = {
       noteId: `note_${crypto.randomBytes(6).toString('hex')}`,
       requestId: validated.requestId,
@@ -3044,13 +3099,12 @@ async function startServer() {
   // Saved in PostgreSQL; the browser keeps nothing.
   // =========================================================================
   // read / write = the permissions that allow it (any one is enough). null = no extra check.
-  // shopScoped = a merchant user gets only the items that belong to their own shop; other kinds are hidden from them.
+  // Everyone except the administrator gets only the items of their own shop (see canSeeItem).
   const WORKSPACE_KINDS: Record<
     string,
     {
       read: RbacPermission[] | null;
       write: RbacPermission[] | null;
-      shopScoped?: boolean;
       maxItems: number;
       maxBytes: number;
       perOwner?: boolean;
@@ -3061,18 +3115,44 @@ async function startServer() {
     email_report_template: { read: ['email_reports:view'], write: ['email_reports:manage_templates'], maxItems: 200, maxBytes: 80_000 },
     email_dispatch_log: { read: ['email_reports:view'], write: ['email_reports:manage_templates'], maxItems: 500, maxBytes: 20_000 },
     case_review: { read: ['audit_logs:view', 'queue:view'], write: ['queue:add_note', 'queue:override_decision'], maxItems: 5000, maxBytes: 8_000 },
-    queue_override: { read: ['queue:view'], write: ['queue:override_decision'], shopScoped: true, maxItems: 10_000, maxBytes: 1_000, audit: 'queue_override' },
-    queue_flag: { read: ['queue:view'], write: ['queue:flag'], shopScoped: true, maxItems: 10_000, maxBytes: 1_000, audit: 'flag_updated' },
+    queue_override: { read: ['queue:view'], write: ['queue:override_decision'], maxItems: 10_000, maxBytes: 1_000, audit: 'queue_override' },
+    queue_flag: { read: ['queue:view'], write: ['queue:flag'], maxItems: 10_000, maxBytes: 1_000, audit: 'flag_updated' },
     queue_return: {
       read: ['queue:view'],
       write: ['queue:simulate_incoming', 'evaluator:add_to_queue', 'events_hub:ingest', 'queue:remove'],
-      shopScoped: true,
       maxItems: 5000,
       maxBytes: 60_000,
     },
     analytics_event: { read: null, write: null, maxItems: 2000, maxBytes: 4_000, perOwner: true },
   };
   const WORKSPACE_ID_REGEX = /^[A-Za-z0-9_.:@-]{1,128}$/;
+  /** Kinds whose items belong to the shop that saved them (the others belong to the return's shop). */
+  const SHOP_OWNED_KINDS = new Set(['policy_template', 'email_report_template', 'email_dispatch_log']);
+  /** Shop of a return, from the saved queue or the decision history. null = not known. */
+  function shopOfReturn(id: string): string | null {
+    const queued = workspaceItems.get(`queue_return:${id}`)?.data as { request?: { merchant_id?: unknown } } | undefined;
+    if (queued?.request) return normalizeShopId(queued.request.merchant_id);
+    const scored = decisionLedger.find((d) => d.request_id === id || d.decision_id === id);
+    return scored ? normalizeShopId(scored.merchant_id) : null;
+  }
+  /** Shop an item belongs to; null = the administrator (all shops). */
+  function itemShop(w: WorkspaceItem): ShopLimit {
+    if (w.kind === 'queue_return') {
+      return normalizeShopId((w.data as { request?: { merchant_id?: unknown } })?.request?.merchant_id);
+    }
+    if (!SHOP_OWNED_KINDS.has(w.kind)) {
+      const shop = shopOfReturn(w.id);
+      if (shop !== null) return shop;
+    }
+    return w.shopId !== undefined ? w.shopId : accountShopLimit(w.ownerUserId);
+  }
+  const canSeeItem = (limit: ShopLimit, w: WorkspaceItem): boolean => limit === null || canSeeShop(limit, itemShop(w));
+  /** Settings saved by a shop get their own key, so two shops can use the same item id. */
+  const workspaceKey = (kind: string, id: string, actor: AuthenticatedUser): string => {
+    if (WORKSPACE_KINDS[kind].perOwner) return `${kind}:${actor.userId}:${id}`;
+    const limit = shopLimitOf(actor);
+    return limit !== null && SHOP_OWNED_KINDS.has(kind) ? `${kind}:${limit}:${id}` : `${kind}:${id}`;
+  };
 
   app.use('/api/workspace', express.json({ limit: '512kb' }));
   app.use('/api/workspace', (req: Request, res: Response, next: NextFunction) => {
@@ -3153,9 +3233,24 @@ async function startServer() {
     if (JSON.stringify(data).length > spec.maxBytes) {
       return { ok: false, error: `Item is too large (limit ${spec.maxBytes} characters).` };
     }
-    const key = spec.perOwner ? `${kind}:${actor.userId}:${id}` : `${kind}:${id}`;
+    const key = workspaceKey(kind, id, actor);
+    const limit = shopLimitOf(actor);
     const now = new Date().toISOString();
     const existing = workspaceItems.get(key);
+    if (limit !== null && !spec.perOwner) {
+      const otherShop = { ok: false as const, error: 'This belongs to another shop.' };
+      if (limit === '') return { ok: false, error: 'No shop is assigned to your account.' };
+      if (existing && !canSeeItem(limit, existing)) return otherShop;
+      if (kind === 'queue_return') {
+        const request = (data as { request?: { merchant_id?: unknown } }).request;
+        if (!request || typeof request !== 'object') return { ok: false, error: 'data.request is required.' };
+        if (request.merchant_id && !canSeeShop(limit, request.merchant_id)) return otherShop;
+        request.merchant_id = limit;
+      } else if (!SHOP_OWNED_KINDS.has(kind)) {
+        const shop = shopOfReturn(id);
+        if (shop !== null && shop !== limit) return otherShop;
+      }
+    }
     // QUEUE-01: the server records who made a decision or flag change and when (the browser cannot set this).
     if (kind === 'queue_override' || kind === 'queue_flag') {
       const field = kind === 'queue_override' ? 'action' : 'flagged';
@@ -3183,6 +3278,7 @@ async function startServer() {
       data,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
+      shopId: existing ? existing.shopId : limit,
     };
     workspaceItems.set(key, item);
     return { ok: true, item };
@@ -3253,8 +3349,7 @@ async function startServer() {
       return;
     }
     const shop = (queued.request.merchant_id ?? '').trim().toLowerCase();
-    const myShop = (actor.storeId ?? '').trim().toLowerCase();
-    if (!isPlatformAdminActor(actor) && !isExemptOperationalRole(actor.role) && (!shop || shop !== myShop)) {
+    if (!canSeeShop(shopLimitOf(actor), shop)) {
       res.status(403).json({ ok: false, error: 'This return belongs to another shop.' });
       return;
     }
@@ -3337,22 +3432,10 @@ async function startServer() {
     const kind = String(req.params.kind);
     const ctx = workspaceActor(req, res, kind, false);
     if (!ctx) return;
-    const shopOnly = ctx.spec.shopScoped && !isExemptOperationalRole(ctx.actor.role) && !isPlatformAdminActor(ctx.actor);
-    const myShop = (ctx.actor.storeId || '').trim().toLowerCase();
-    // Returns of the merchant's own shop, so overrides and flags (keyed by return id) can be matched to them too.
-    const myReturnIds = new Set<string>();
-    if (shopOnly) {
-      for (const w of workspaceItems.values()) {
-        if (w.kind !== 'queue_return') continue;
-        const merchant = String(
-          (w.data as { request?: { merchant_id?: unknown } })?.request?.merchant_id ?? ''
-        ).trim().toLowerCase();
-        if (myShop && merchant === myShop) myReturnIds.add(w.id);
-      }
-    }
+    const limit = shopLimitOf(ctx.actor);
     const all = Array.from(workspaceItems.values())
       .filter((w) => w.kind === kind && (!ctx.spec.perOwner || w.ownerUserId === ctx.actor.userId))
-      .filter((w) => !shopOnly || myReturnIds.has(w.id))
+      .filter((w) => ctx.spec.perOwner || canSeeItem(limit, w))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, ctx.spec.maxItems);
     // Optional paging: ?limit=100&offset=0 (default: everything, up to the type's maximum).
@@ -3412,7 +3495,12 @@ async function startServer() {
     const ctx = workspaceActor(req, res, kind, true);
     if (!ctx) return;
     const id = String(req.params.id);
-    const key = ctx.spec.perOwner ? `${kind}:${ctx.actor.userId}:${id}` : `${kind}:${id}`;
+    const key = workspaceKey(kind, id, ctx.actor);
+    const found = workspaceItems.get(key);
+    if (found && !ctx.spec.perOwner && !canSeeItem(shopLimitOf(ctx.actor), found)) {
+      res.status(403).json({ ok: false, error: 'This belongs to another shop.' });
+      return;
+    }
     const removed = workspaceItems.delete(key);
     if (removed) workspaceAudit(kind, ctx.actor, [id], 'Removed');
     res.json({ ok: true, removed });
@@ -3426,10 +3514,16 @@ async function startServer() {
     const ids = (req.body as { ids?: unknown } | undefined)?.ids;
     const wanted = Array.isArray(ids) ? new Set(ids.map(String)) : null;
     const removedIds: string[] = [];
+    const removable: WorkspaceItem[] = [];
     for (const w of Array.from(workspaceItems.values())) {
       if (w.kind !== kind) continue;
       if (ctx.spec.perOwner && w.ownerUserId !== ctx.actor.userId) continue;
       if (wanted && !wanted.has(w.id)) continue;
+      if (!ctx.spec.perOwner && !canSeeItem(shopLimitOf(ctx.actor), w)) continue;
+      removable.push(w);
+    }
+    // Delete after checking all, so a return's shop is still known while its overrides are checked.
+    for (const w of removable) {
       workspaceItems.delete(w.key);
       removedIds.push(w.id);
     }
@@ -3495,6 +3589,11 @@ async function startServer() {
     next();
   });
 
+  const fleetFilter = (actor: AuthenticatedUser) => {
+    const limit = shopLimitOf(actor);
+    return limit === null ? undefined : { merchantIdFilter: limit || '__no_access__' };
+  };
+
   app.get('/api/tenants', (req: Request, res: Response) => {
     const token = extractBearerToken(req.header('authorization'));
     const actor = authenticateBearerToken(token);
@@ -3511,11 +3610,9 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
       return;
     }
-    // A merchant user sees only the shop linked to their account (matched by its exact ID). No shop = nothing.
-    let merchantIdFilter = requestedFilter;
-    if (!isExemptOperationalRole(actor.role) && !isPlatformAdminActor(actor)) {
-      merchantIdFilter = (actor.storeId || '').trim().toLowerCase() || '__no_access__';
-    }
+    // Everyone except the administrator sees only their own shop. No shop = nothing.
+    const limit = shopLimitOf(actor);
+    const merchantIdFilter = limit === null ? requestedFilter : limit || '__no_access__';
 
     const { tenants: allTenants, fleet } = listMerchantTenants({ merchantIdFilter });
     // API-11: only the administrator sees key prefixes.
@@ -3533,10 +3630,10 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required to provision merchant tenants.' });
       return;
     }
-    if (!authorizePermission(actor, 'tenants:manage')) {
+    if (!isPlatformAdminActor(actor) || !authorizePermission(actor, 'tenants:manage')) {
       res.status(403).json({
         ok: false,
-        error: 'Forbidden: Only Fraud Analysts and Store Managers can provision merchant tenants.',
+        error: 'Forbidden: Only the Platform Administrator can create shops.',
       });
       return;
     }
@@ -3594,6 +3691,10 @@ async function startServer() {
       res.status(401).json({ ok: false, error: 'Authentication required to modify merchant tenants.' });
       return;
     }
+    if (!canSeeShop(shopLimitOf(actor), req.params.merchantId)) {
+      res.status(403).json({ ok: false, error: 'You can only manage your own shop.' });
+      return;
+    }
     if (!authorizePermission(actor, 'tenants:manage')) {
       res.status(403).json({
         ok: false,
@@ -3614,6 +3715,10 @@ async function startServer() {
 
     // SHOP-06: only the Platform Administrator can change a shop's plan, and must say why.
     const before = getMerchantTenantById(merchantId.trim().toLowerCase());
+    if (body?.status !== undefined && before && body.status !== before.status && !isPlatformAdminActor(actor)) {
+      res.status(403).json({ ok: false, error: 'Only the Platform Administrator can turn a shop on or off.' });
+      return;
+    }
     const wantsPlanChange = body?.planTier !== undefined && before !== null && body.planTier !== before.planTier;
     const planReason = typeof body?.reason === 'string' ? body.reason.trim() : '';
     if (wantsPlanChange) {
@@ -3657,7 +3762,7 @@ async function startServer() {
       auditShop(actor, 'shop_status_changed', result.tenant.merchantId, `Shop status ${before.status} -> ${String(body.status)}`);
     }
 
-    const { fleet } = listMerchantTenants();
+    const { fleet } = listMerchantTenants(fleetFilter(actor));
     res.json({ ok: true, tenant: result.tenant, fleet });
   });
 
@@ -3666,6 +3771,10 @@ async function startServer() {
     const actor = authenticateBearerToken(token);
     if (!actor) {
       res.status(401).json({ ok: false, error: 'Authentication required to rotate merchant API keys.' });
+      return;
+    }
+    if (!canSeeShop(shopLimitOf(actor), req.params.merchantId)) {
+      res.status(403).json({ ok: false, error: 'You can only manage your own shop.' });
       return;
     }
     if (!authorizePermission(actor, 'tenants:manage')) {
@@ -3702,7 +3811,7 @@ async function startServer() {
       `New key ${result.key.keyId} for ${result.tenant.name}; old keys: ${result.oldKeys}${result.affectedKeyIds.length ? ` (${result.affectedKeyIds.join(', ')})` : ''}`
     );
 
-    const { fleet } = listMerchantTenants();
+    const { fleet } = listMerchantTenants(fleetFilter(actor));
     res.status(201).json({
       ok: true,
       tenant: result.tenant,
@@ -3717,6 +3826,10 @@ async function startServer() {
     const actor = authenticateBearerToken(token);
     if (!actor) {
       res.status(401).json({ ok: false, error: 'Authentication required to run tenant scale burst tests.' });
+      return;
+    }
+    if (!canSeeShop(shopLimitOf(actor), req.params.merchantId)) {
+      res.status(403).json({ ok: false, error: 'You can only manage your own shop.' });
       return;
     }
     if (!authorizePermission(actor, 'tenants:manage')) {
@@ -3740,7 +3853,7 @@ async function startServer() {
     }
     auditShop(actor, 'burst_test_run', merchantId, `Burst test of ${result.result.requestedCalls} calls on ${result.tenant.name} (simulated copy)`);
 
-    const { fleet } = listMerchantTenants();
+    const { fleet } = listMerchantTenants(fleetFilter(actor));
     res.json({
       ok: true,
       result: result.result,
@@ -3753,6 +3866,10 @@ async function startServer() {
     const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
     if (!actor) {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (!canSeeShop(shopLimitOf(actor), req.params.merchantId)) {
+      res.status(403).json({ ok: false, error: 'You can only manage your own shop.' });
       return;
     }
     if (!authorizePermission(actor, 'tenants:manage')) {
@@ -3770,7 +3887,7 @@ async function startServer() {
       return;
     }
     auditShop(actor, 'shop_counters_reset', result.tenant.merchantId, `Usage counters reset for ${result.tenant.name}`);
-    const { fleet } = listMerchantTenants();
+    const { fleet } = listMerchantTenants(fleetFilter(actor));
     res.json({ ok: true, tenant: result.tenant, fleet });
   });
 
@@ -3796,7 +3913,7 @@ async function startServer() {
       return null;
     }
     const raw = String((req.method === 'GET' ? req.query.scope : (req.body as Record<string, unknown> | undefined)?.scope ?? req.query.scope) ?? 'global').trim().toLowerCase() || 'global';
-    const unrestricted = isExemptOperationalRole(actor.role) || isPlatformAdminActor(actor);
+    const unrestricted = isPlatformAdminActor(actor);
     if (raw === 'global') {
       if (write && !unrestricted) {
         res.status(403).json({ ok: false, error: 'Only the platform team can change the default rules. Pick your shop.' });
@@ -4315,7 +4432,7 @@ async function startServer() {
   // The live stream is opened by the browser's EventSource, which cannot send an
   // Authorization header. So a signed-in person first asks for a one-time ticket (valid
   // 60 seconds, bound to one session), then opens the stream with that ticket.
-  const streamTickets = new Map<string, { expiresAtMs: number }>();
+  const streamTickets = new Map<string, { expiresAtMs: number; shopLimit: ShopLimit }>();
   app.post('/api/console/events/ticket', (req: Request, res: Response) => {
     if (req.header('x-requested-with') !== 'ReturnsFraudConsole') {
       res.status(403).json({ ok: false, error: 'Missing required X-Requested-With header.' });
@@ -4338,7 +4455,7 @@ async function startServer() {
       return;
     }
     const ticket = crypto.randomBytes(24).toString('base64url');
-    streamTickets.set(ticket, { expiresAtMs: now + 60_000 });
+    streamTickets.set(ticket, { expiresAtMs: now + 60_000, shopLimit: shopLimitOf(actor) });
     res.json({ ok: true, ticket, expiresInSec: 60 });
   });
 
@@ -4360,11 +4477,12 @@ async function startServer() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
+    sseShopLimits.set(res, found.shopLimit);
     sseClients.add(res);
     res.write(
       `event: init\ndata: ${JSON.stringify({
-        events: eventStreamLog.slice(0, 50),
-        systems: buildSystemStats(),
+        events: eventsFor(found.shopLimit).slice(0, 50),
+        systems: buildSystemStats(found.shopLimit),
       })}\n\n`
     );
 
@@ -4440,10 +4558,18 @@ async function startServer() {
         return;
       }
       const authenticatedOperatorToken: string | null = rbacToken;
-      // A merchant user is pinned to their own shop. With no shop assigned they see nothing.
+      // Everyone except the administrator is pinned to their own shop. With no shop they see nothing.
       let consoleMerchantId: string | null = null;
-      if (!isExemptOperationalRole(consoleUser.role) && !isPlatformAdminActor(consoleUser)) {
-        consoleMerchantId = (consoleUser.storeId || '').trim().toLowerCase() || null;
+      const consoleLimit = shopLimitOf(consoleUser);
+      if (consoleLimit !== null) {
+        const consolePath = targetPath.split('?')[0].replace(/^\/api\/v1/, '');
+        const reads = method === 'GET';
+        // Alerts, delivery logs and test controls hold data of every shop.
+        if (/^\/(alerts|webhooks\/logs|sandbox-rules|rate-limit)(\/|$)/.test(consolePath) && !(reads && /^\/(sandbox-rules|rate-limit)$/.test(consolePath))) {
+          res.status(403).json({ error: 'Alerts and delivery logs cover all shops, so only the administrator can open them.' });
+          return;
+        }
+        consoleMerchantId = consoleLimit || null;
         if (!consoleMerchantId || !getMerchantTenantById(consoleMerchantId)) {
           res.status(403).json({ error: 'No shop is assigned to your account yet. Ask the administrator.' });
           return;
@@ -5157,13 +5283,14 @@ async function startServer() {
   // Directory of all connected source systems & live ingestion statistics
   app.get('/api/v1/systems', (req: ApiRequest, res: Response) => {
     const baseUrl = resolveBaseUrl(req);
-    const stats = buildSystemStats();
+    const limit = req.merchantId ?? null;
+    const stats = buildSystemStats(limit);
     res.json({
       ingest_url: `${baseUrl}/api/v1/events`,
       batch_ingest_url: `${baseUrl}/api/v1/events/batch`,
       stream_url: `${baseUrl}/api/v1/events/stream`,
       total_systems: stats.length,
-      total_events: eventStreamLog.length,
+      total_events: eventsFor(limit).length,
       systems: stats,
     });
   });
@@ -5181,13 +5308,15 @@ async function startServer() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
+    const limit = req.merchantId ?? null;
+    sseShopLimits.set(res, limit);
     sseClients.add(res);
 
     // Send initial authoritative snapshot immediately on connect
     res.write(
       `event: init\ndata: ${JSON.stringify({
-        events: eventStreamLog.slice(0, 50),
-        systems: buildSystemStats(),
+        events: eventsFor(limit).slice(0, 50),
+        systems: buildSystemStats(limit),
       })}\n\n`
     );
 
@@ -5230,6 +5359,10 @@ async function startServer() {
       params.push(actionFilter);
       where.push(`data->'decision'->>'action' = $${params.length}`);
     }
+    if (req.merchantId) {
+      params.push(req.merchantId);
+      where.push(`lower(data->'normalized_request'->>'merchant_id') = $${params.length}`);
+    }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     try {
       await flushDatabase();
@@ -5249,7 +5382,7 @@ async function startServer() {
         next_offset: offset + events.length < total ? offset + events.length : null,
         retention_days: EVENT_RETENTION_DAYS,
         events,
-        systems: buildSystemStats(),
+        systems: buildSystemStats(req.merchantId ?? null),
       });
     } catch (err) {
       sendApiError(req, res, 500, 'EVENT_QUERY_FAILED', err instanceof Error ? err.message : 'Unable to read events.');
@@ -5269,7 +5402,7 @@ async function startServer() {
     }
 
     const idempotencyKey = getIdempotencyKey(req);
-    const cacheKey = idempotencyKey ? `POST:/events:${idempotencyKey}` : null;
+    const cacheKey = idempotencyKey ? `POST:/events:${req.merchantId ?? ''}:${idempotencyKey}` : null;
     if (cacheKey) {
       const cached = lookupIdempotentResponse(cacheKey);
       if (cached) {
@@ -5294,6 +5427,10 @@ async function startServer() {
       // Idempotent deduplication by event_id
       if (incomingEventId && seenEventIds.has(incomingEventId)) {
         const existing = seenEventIds.get(incomingEventId)!;
+        if (req.merchantId && normalizeShopId(existing.normalized_request?.merchant_id) !== req.merchantId) {
+          sendApiError(req, res, 409, 'EVENT_ID_TAKEN', 'This event_id is already in use. Send a different one.');
+          return;
+        }
         res.setHeader('X-Idempotency-Replayed', 'true');
         res.json({
           ok: true,
@@ -5529,7 +5666,7 @@ async function startServer() {
         rejected,
         summary,
         events: results,
-        systems: buildSystemStats(),
+        systems: buildSystemStats(req.merchantId ?? null),
         latency_ms: latencyMs,
       });
     } catch (err) {
@@ -5642,7 +5779,7 @@ async function startServer() {
   app.post('/api/v1/returns/score', async (req: ApiRequest, res: Response) => {
     const start = performance.now();
     const idempotencyKey = getIdempotencyKey(req);
-    const cacheKey = idempotencyKey ? `POST:/returns/score:${idempotencyKey}` : null;
+    const cacheKey = idempotencyKey ? `POST:/returns/score:${req.merchantId ?? ''}:${idempotencyKey}` : null;
     if (!requireIdempotencyKey(req, res)) return;
 
     if (cacheKey) {
@@ -5795,7 +5932,7 @@ async function startServer() {
   app.post('/api/v1/returns/batch', async (req: ApiRequest, res: Response) => {
     const start = performance.now();
     const idempotencyKey = getIdempotencyKey(req);
-    const cacheKey = idempotencyKey ? `POST:/returns/batch:${idempotencyKey}` : null;
+    const cacheKey = idempotencyKey ? `POST:/returns/batch:${req.merchantId ?? ''}:${idempotencyKey}` : null;
     if (!requireIdempotencyKey(req, res)) return;
 
     if (cacheKey) {
@@ -6327,9 +6464,9 @@ async function startServer() {
       return null;
     }
     const scope: EvidenceScope =
-      isPlatformAdminActor(actor) || isExemptOperationalRole(actor.role)
+      isPlatformAdminActor(actor)
         ? { allShops: true, shop: null }
-        : { allShops: false, shop: (actor.storeId ?? '').trim().toLowerCase() || null };
+        : { allShops: false, shop: normalizeShopId(actor.storeId) || null };
     return { actor, scope };
   };
   // A return in the saved queue that this person may act on, and its shop.
@@ -6740,15 +6877,17 @@ async function startServer() {
     listTemplates: () =>
       Array.from(workspaceItems.values())
         .filter((w) => w.kind === 'email_report_template')
-        .map((w) => w.data as EmailReportTemplate),
+        .map((w) => ({ ...(w.data as EmailReportTemplate), shopId: itemShop(w) })),
     listLog: () =>
       Array.from(workspaceItems.values())
         .filter((w) => w.kind === 'email_dispatch_log')
-        .map((w) => w.data as ReportDispatchLogEntry),
-    addLog: (entry) => {
+        .map((w) => ({ ...(w.data as ReportDispatchLogEntry), shopId: itemShop(w) })),
+    addLog: (entry, shopId) => {
+      const key = shopId === null ? `email_dispatch_log:${entry.id}` : `email_dispatch_log:${shopId}:${entry.id}`;
       const now = new Date().toISOString();
-      workspaceItems.set(`email_dispatch_log:${entry.id}`, {
-        key: `email_dispatch_log:${entry.id}`,
+      workspaceItems.set(key, {
+        key,
+        shopId,
         kind: 'email_dispatch_log',
         id: entry.id,
         ownerUserId: 'system',
@@ -6762,9 +6901,9 @@ async function startServer() {
         for (const old of logs.slice(0, logs.length - 400)) workspaceItems.delete(old.key);
       }
     },
-    loadRows: async (sinceIso) =>
+    loadRows: async (sinceIso, shopId) =>
       decisionLedger
-        .filter((d) => d.scored_at >= sinceIso && d.request && d.decision)
+        .filter((d) => d.scored_at >= sinceIso && d.request && d.decision && canSeeShop(shopId, d.request.merchant_id))
         .map((d) => ({ request: d.request, decision: d.decision })),
     getConfig: () => activePolicy,
   };
@@ -6787,7 +6926,8 @@ async function startServer() {
       return;
     }
     const id = String((req.body as Record<string, unknown> | undefined)?.templateId ?? '');
-    const template = reportDeps.listTemplates().find((t) => t.id === id);
+    const limit = shopLimitOf(actor);
+    const template = reportDeps.listTemplates().find((t) => t.id === id && (limit === null || (limit !== '' && t.shopId === limit)));
     if (!template) {
       res.status(404).json({ ok: false, error: 'Save the template first, then send it.' });
       return;

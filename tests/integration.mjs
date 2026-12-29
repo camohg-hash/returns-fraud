@@ -147,6 +147,10 @@ if(phase==='post'){
     for(const sp of specs){const rr=await call('POST','/api/console/try',{token:A,body:{method:'POST',path:'/api/v1/events',sourceHeader:'queue-live-feed',body:{event_id:sp.event_id+'-t',source_system:sp.source_system,event_type:sp.event_type,payload:sp.payload}}});
       ok('simulate incoming: '+sp.label,rr.s===200,JSON.stringify([rr.s,rr.j]).slice(0,300));}}
   const cget=(tok,pth)=>call('POST','/api/console/try',{token:tok,body:{method:'GET',path:pth}});
+  // Staff see their own shop only, so the second person needs a shop before using the console.
+  {const rs=await call('POST','/api/tenants',{token:A,body:{name:'CI Rate Shop',domain:'ci-rate-shop.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}});
+   const ru=await call('PATCH','/api/auth/users/qa.analyst',{token:A,body:{storeId:rs.j?.tenant?.merchantId}});
+   ok('console: analyst is given a shop',rs.s===201&&ru.s===200,JSON.stringify([rs.s,ru.s,ru.j?.error]).slice(0,160));}
   let a1=await cget(A,'/api/v1/signals'); let a2=await cget(A,'/api/v1/signals'); let b1=await cget(AN,'/api/v1/signals');
   const ra1=Number(a1.h.get('x-ratelimit-remaining')), ra2=Number(a2.h.get('x-ratelimit-remaining')), rb1=Number(b1.h.get('x-ratelimit-remaining'));
   // The bucket refills over time, so two quick calls may show the same count; the other person's bucket must still be fuller.

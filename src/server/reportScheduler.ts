@@ -14,11 +14,15 @@ import type { RuleConfig } from '../engine/models.ts';
  * a saved template with its schedule switched on is sent once a day at its send time (UTC).
  * Every attempt (sent or failed) is written to the send log, which is saved in PostgreSQL.
  */
+export type ShopTemplate = EmailReportTemplate & { shopId: string | null };
+export type ShopLogEntry = ReportDispatchLogEntry & { shopId: string | null };
+
 export interface SchedulerDeps {
-  listTemplates: () => EmailReportTemplate[];
-  listLog: () => ReportDispatchLogEntry[];
-  addLog: (entry: ReportDispatchLogEntry) => void;
-  loadRows: (sinceIso: string) => Promise<EvaluatedReturnRow[]>;
+  listTemplates: () => ShopTemplate[];
+  listLog: () => ShopLogEntry[];
+  addLog: (entry: ReportDispatchLogEntry, shopId: string | null) => void;
+  /** shopId null = all shops (the administrator's reports). */
+  loadRows: (sinceIso: string, shopId: string | null) => Promise<EvaluatedReturnRow[]>;
   getConfig: () => RuleConfig;
 }
 
@@ -39,7 +43,7 @@ function isDue(t: EmailReportTemplate, now: Date): boolean {
 /** Builds the report from the saved decisions and emails it. Always writes a log entry. */
 export async function sendReportNow(
   deps: SchedulerDeps,
-  template: EmailReportTemplate,
+  template: ShopTemplate,
   mode: 'manual' | 'scheduled',
   slot?: string,
   attempt = 1
@@ -67,7 +71,7 @@ export async function sendReportNow(
     const recipients = (template.recipients ?? []).filter(isValidEmail);
     if (recipients.length === 0) throw new Error('The template has no valid recipient email address.');
     if (!isMailConfigured()) throw new Error('The email service is not set up (GMAIL_USER and GMAIL_APP_PASSWORD are missing).');
-    const rows = await deps.loadRows(since);
+    const rows = await deps.loadRows(since, template.shopId);
     const report = generateEmailReport(rows, deps.getConfig(), template, weekly ? 'all' : today);
     const ok = await sendEmail({
       to: recipients.join(', '),
@@ -88,7 +92,7 @@ export async function sendReportNow(
   } catch (err) {
     entry = { ...base, status: 'failed', error: (err instanceof Error ? err.message : String(err)).slice(0, 300) };
   }
-  deps.addLog(entry);
+  deps.addLog(entry, template.shopId);
   return entry;
 }
 
@@ -104,7 +108,7 @@ export async function runSchedulerTick(deps: SchedulerDeps, now = new Date()): P
     const log = deps.listLog();
     for (const t of deps.listTemplates()) {
       if (!isDue(t, now)) continue;
-      const mine = log.filter((l) => l.templateId === t.id && l.slot === slot && l.mode === 'scheduled');
+      const mine = log.filter((l) => l.templateId === t.id && l.shopId === t.shopId && l.slot === slot && l.mode === 'scheduled');
       if (mine.some((l) => l.status === 'sent')) continue;
       if (mine.length >= MAX_ATTEMPTS_PER_DAY) continue;
       const last = mine.map((l) => Date.parse(l.dispatchedAt)).sort((a, b) => b - a)[0];

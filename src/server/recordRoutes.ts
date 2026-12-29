@@ -7,6 +7,7 @@ import { validateReturnNoteInput, type ReturnRequestNote } from '../engine/model
 import type { AuthenticatedUser } from '../engine/rbac.ts';
 import { adminEditAccount, adminDeleteAccount, countAccountsForShop, recordRbacAudit, isPlatformAdminActor } from './rbacAuth.ts';
 import { editMerchantDetails, deleteMerchantTenant, getMerchantTenantById, listMerchantTenants } from './tenantManager.ts';
+import { canSeeShop, shopLimitOf } from './shopScope.ts';
 
 interface Deps {
   authenticate: (req: Request) => AuthenticatedUser | null;
@@ -67,8 +68,8 @@ export function registerRecordRoutes(app: Express, deps: Deps): void {
   app.patch('/api/tenants/:merchantId/details', (req: Request, res: Response) => {
     const actor = need(req, res);
     if (!actor) return;
-    if (!deps.authorize(actor, 'tenants:manage')) {
-      res.status(403).json({ ok: false, error: 'Forbidden: your role cannot edit shops.' });
+    if (!deps.authorize(actor, 'tenants:manage') || !canSeeShop(shopLimitOf(actor), req.params.merchantId)) {
+      res.status(403).json({ ok: false, error: 'Forbidden: your role cannot edit this shop.' });
       return;
     }
     const b = (req.body ?? {}) as Record<string, unknown>;
@@ -80,7 +81,8 @@ export function registerRecordRoutes(app: Express, deps: Deps): void {
     if (result.changes.length > 0) {
       audit(actor, 'shop_edited', result.tenant.merchantId, `Shop ${result.tenant.merchantId} edited: ${result.changes.join('; ')}`);
     }
-    res.json({ ok: true, tenant: result.tenant, fleet: listMerchantTenants().fleet });
+    const limit = shopLimitOf(actor);
+    res.json({ ok: true, tenant: result.tenant, fleet: listMerchantTenants(limit === null ? undefined : { merchantIdFilter: limit }).fleet });
   });
 
   app.delete('/api/tenants/:merchantId', async (req: Request, res: Response) => {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { log, recordFailedSignIn } from './logger.ts';
 import { registerCollection, registerValue } from './db.ts';
-import { getAppBaseUrl, renderEmailHtml, sendEmail } from './mailer.ts';
+import { getAppBaseUrl, isMailConfigured, renderEmailHtml, sendEmail } from './mailer.ts';
 import { checkPasswordLocally } from './passwordPolicy.ts';
 import { decryptField, encryptField } from './dataCrypto.ts';
 import type {
@@ -56,6 +56,9 @@ interface StoredRecoveryHash {
 }
 
 interface StoredAccount {
+  /** Signed up alone and has not opened the emailed confirmation link yet. */
+  emailUnconfirmed?: boolean;
+  emailConfirmHash?: string;
   uid: string;
   userId: string;
   displayName: string;
@@ -911,6 +914,41 @@ function newToken(): string {
   return crypto.randomBytes(32).toString('base64url');
 }
 
+function sendEmailConfirmation(account: StoredAccount): void {
+  const token = newToken();
+  account.emailUnconfirmed = true;
+  account.emailConfirmHash = hashToken(token);
+  const link = `${getAppBaseUrl()}/?confirm_email=${encodeURIComponent(token)}`;
+  const text = `Confirm that this email address is yours by opening this link: ${link}\n\nIf you did not create an account, ignore this message.`;
+  void sendEmail({
+    to: account.email!,
+    subject: 'Confirm your email address',
+    text,
+    html: renderEmailHtml('Confirm your email address', text.split('\n\n')),
+  });
+}
+
+/** The person opened the link we emailed them. */
+export function confirmAccountEmail(token: unknown): boolean {
+  if (typeof token !== 'string' || !token) return false;
+  const hash = hashToken(token);
+  for (const account of accountsByUserId.values()) {
+    if (account.emailConfirmHash !== hash) continue;
+    account.emailUnconfirmed = false;
+    account.emailConfirmHash = undefined;
+    account.updatedAt = new Date().toISOString();
+    return true;
+  }
+  return false;
+}
+
+/** Shop an account is limited to: null = administrator, '' = unknown account or no shop. */
+export function accountShopLimit(userId: string): string | null {
+  const account = accountsByUserId.get(userId);
+  if (!account) return '';
+  return account.isAdmin ? null : (account.storeId || '').trim().toLowerCase();
+}
+
 export function registerAccount(input: {
   userId: string;
   displayName: string;
@@ -1059,6 +1097,8 @@ export function registerAccount(input: {
     mustChangePassword: actorIsVerifiedAdmin,
   });
   accountsByUserId.set(account.userId, account);
+  // Someone who signs up alone must prove the email is theirs (only possible when the server can send email).
+  if (!backendVerifiedOnCreate && isMailConfigured()) sendEmailConfirmation(account);
 
   const scopeNote = isExemptOperationalRole(account.role)
     ? 'exempt operational role'
@@ -1637,6 +1677,10 @@ export function verifyAccountByAdmin(params: {
   }
 
   const nowIso = new Date().toISOString();
+  if (params.decision === 'approve' && target.emailUnconfirmed) {
+    return { ok: false, status: 409, error: 'This person has not confirmed their email yet. They must open the link we emailed them.' };
+  }
+
   if (params.decision === 'approve') {
     // A merchant user must be linked to a real shop before being approved (ROLE-05).
     const approvedRole: UserRole = params.role !== undefined && isValidRole(params.role) ? params.role : target.role;
@@ -1956,6 +2000,13 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     };
     accountsByUserId.set(userId, account);
   } else {
+    // Google proves who owns the email. A password set by someone who never proved that is removed.
+    if (account.authSource === 'server_password' && (account.emailUnconfirmed || account.verificationStatus !== 'verified')) {
+      account.passwordSalt = '';
+      account.passwordHash = '';
+    }
+    account.emailUnconfirmed = false;
+    account.emailConfirmHash = undefined;
     account.uid = verifiedClaims.uid;
     account.authSource = 'google';
     account.email = verifiedClaims.email;
@@ -3290,59 +3341,6 @@ export function approveQrAuthSession(params: {
   return { ok: true, sessionId, approvedBy: account.userId };
 }
 
-export function approveQrAuthByConfirmCode(params: {
-  actor: AuthenticatedUser;
-  confirmCode: string;
-}):
-  | { ok: true; sessionId: string; approvedBy: string }
-  | { ok: false; status: number; error: string } {
-  if (!isMfaVerifiedActor(params.actor)) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'A verified, MFA-authenticated session is required to approve QR sign-in.',
-    };
-  }
-
-  const confirmCode = (params.confirmCode ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!QR_CONFIRM_CODE_REGEX.test(confirmCode)) {
-    return { ok: false, status: 400, error: 'Enter the 6-character verification code shown under the QR code.' };
-  }
-
-  const now = Date.now();
-  pruneExpiredQrSessions(now);
-
-  let matched: QrAuthSession | null = null;
-  for (const session of qrAuthSessions.values()) {
-    if (
-      session.status === 'pending' &&
-      now < session.expiresAtMs &&
-      timingSafeCompareStrings(confirmCode, session.confirmCode)
-    ) {
-      matched = session;
-      break;
-    }
-  }
-
-  if (!matched) {
-    return {
-      ok: false,
-      status: 404,
-      error: 'No active QR sign-in matches that 6-character code. Refresh the QR code and try again.',
-    };
-  }
-
-  const account = accountsByUserId.get(params.actor.userId);
-  if (!account || account.status !== 'active' || account.verificationStatus !== 'verified') {
-    return { ok: false, status: 403, error: 'Approving account is not active or verified.' };
-  }
-
-  matched.status = 'approved';
-  matched.approvedUserId = account.userId;
-  matched.approvedMfaVerified = Boolean(params.actor.mfaVerified);
-
-  return { ok: true, sessionId: matched.sessionId, approvedBy: account.userId };
-}
 
 export function rejectQrAuthSession(params: {
   actor: AuthenticatedUser;

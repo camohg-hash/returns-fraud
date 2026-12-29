@@ -101,13 +101,25 @@ export function registerValue<T>(def: PersistedValue<T>): void {
   values.push({ def, saved: null });
 }
 
+/**
+ * DATABASE_SSL=true encrypts the connection. The server certificate is checked when DATABASE_CA_CERT holds
+ * the provider's CA certificate (PEM) or DATABASE_SSL_VERIFY=true (provider uses a public CA). Some hosts
+ * (Heroku Postgres) use self-signed certificates, so checking cannot be switched on by default.
+ */
+function databaseSsl(): { rejectUnauthorized: boolean; ca?: string } | undefined {
+  if (process.env.DATABASE_SSL !== 'true') return undefined;
+  const ca = (process.env.DATABASE_CA_CERT ?? '').trim();
+  if (ca) return { rejectUnauthorized: true, ca };
+  return { rejectUnauthorized: process.env.DATABASE_SSL_VERIFY === 'true' };
+}
+
 /** Connect, run pending migrations, then load every registered store. */
 export async function initDatabase(): Promise<void> {
   const url = getDatabaseUrl();
   pool = new Pool({
     connectionString: url,
     max: Number(process.env.DATABASE_POOL_MAX ?? 10),
-    ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+    ssl: databaseSsl(),
   });
   pool.on('error', (err) => console.error('[db] idle client error:', err.message));
   try {
