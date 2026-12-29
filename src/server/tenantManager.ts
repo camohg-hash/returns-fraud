@@ -743,13 +743,20 @@ export function getTenantMaxBatchSize(merchantId: string): number {
  * Consumes 1 token from a specific merchant tenant's isolated quota bucket.
  * Guarantees noisy-neighbor isolation: throttling one merchant never touches any other tenant.
  */
-export function consumeTenantQuota(merchantId: string, cost = 1): {
+/**
+ * cost: tokens for the per-minute rate limit (at least 1 per call).
+ * monthlyReturns: returns this call sends, counted against the plan's monthly limit (0 for reads).
+ */
+export function consumeTenantQuota(merchantId: string, cost = 1, monthlyReturns = 0): {
   allowed: boolean;
   found: boolean;
   suspended: boolean;
   remaining: number;
   limit: number;
   retryAfterSeconds: number;
+  /** The plan's returns for this month are used up (allowed is false). */
+  monthlyLimitReached?: boolean;
+  monthlyLimit?: number;
 } {
   const cleanId = merchantId.trim().toLowerCase();
   const tenant = tenantsById.get(cleanId);
@@ -777,6 +784,24 @@ export function consumeTenantQuota(merchantId: string, cost = 1): {
   const nowMs = Date.now();
   refillTenantBucket(tenant, nowMs);
 
+  // The plan's monthly return limit. Only calls that send returns count; reads never do.
+  const monthly = Math.max(0, Math.floor(monthlyReturns) || 0);
+  const monthlyLimit = tenant.quota.maxMonthlyReturns;
+  if (monthly > 0 && monthlyLimit > 0 && currentMonthUsage(tenant, nowMs) + monthly > monthlyLimit) {
+    const d = new Date(nowMs);
+    const nextMonth = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+    return {
+      allowed: false,
+      found: true,
+      suspended: false,
+      remaining: 0,
+      limit: tenant.quota.burstCapacity,
+      retryAfterSeconds: Math.max(1, Math.ceil((nextMonth - nowMs) / 1000)),
+      monthlyLimitReached: true,
+      monthlyLimit,
+    };
+  }
+
   // SHOP-07: one token per return (a batch of 500 costs 500), not one per call.
   const tokensNeeded = Math.max(1, Math.min(Math.floor(cost) || 1, tenant.quota.burstCapacity));
   if (tenant.bucket.tokens >= tokensNeeded) {
@@ -785,7 +810,7 @@ export function consumeTenantQuota(merchantId: string, cost = 1): {
     tenant.bucket.totalRequests += tokensNeeded;
     const monthNow = monthKey(nowMs);
     if (!tenant.returnsUsage || tenant.returnsUsage.month !== monthNow) tenant.returnsUsage = { month: monthNow, count: 0 };
-    tenant.returnsUsage.count += tokensNeeded;
+    tenant.returnsUsage.count += monthly;
     return {
       allowed: true,
       found: true,
@@ -987,7 +1012,7 @@ export function resetTenantCounters(
   tenant.flaggedExposureUsd = 0;
   tenant.riskScoreSum = 0;
   tenant.latenciesMs = [];
-  tenant.returnsUsage = { month: monthKey(Date.now()), count: 0 };
+  // The month's usage is what the plan and billing count, so a counter reset never clears it.
   tenant.bucket.totalRequests = 0;
   tenant.bucket.throttledRequests = 0;
   tenant.bucket.requestsInWindow = 0;

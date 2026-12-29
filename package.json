@@ -18,9 +18,10 @@
     "restore:test": "bash scripts/restore-test.sh",
     "test:openapi": "tsx scripts/test-openapi.ts",
     "test:ai": "tsx scripts/test-transcribe.ts",
+    "test:limits": "tsx scripts/test-limits.ts",
     "test:unit": "node scripts/test-unit.mjs",
     "test:integration": "bash scripts/test-integration.sh",
-    "test": "npm run lint && npm run test:unit && npm run test:openapi && npm run test:ai && npm run test:integration",
+    "test": "npm run lint && npm run test:unit && npm run test:openapi && npm run test:ai && npm run test:limits && npm run test:integration",
     "check:env": "tsx scripts/check-env.ts"
   },
   "dependencies": {

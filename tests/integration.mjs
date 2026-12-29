@@ -288,6 +288,14 @@ if(phase==='post'){
   {const fs=await call('POST','/api/tenants',{token:A,body:{name:'CI Signup Shop',domain:'ci-signup-shop.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}}); const fsid=fs.j?.tenant?.merchantId; const codes=[];
    let hit=null; for(let i=0;i<8&&!hit;i++){const id='ci.flood'+i+'x'+(Date.now()%100000); const rr=await reg(id,id+'@example.com',fsid); codes.push(rr.s); if(rr.s===429)hit=rr;}
    ok('sign-up: changing the User ID does not get past the per-address limit',codes.some(c=>c===201)&&hit&&/Too many new accounts/i.test(hit.j?.error||''),codes.join(','));}
+  // ---- one shop filling its saved items never deletes another shop's (limit is 200 rule templates)
+  {let k=await call('PUT','/api/workspace/policy_template/tpl-admin-keep',{token:A,body:{data:{name:'Admin template'}}}); ok('saved items: administrator saves a template',k.s===200,JSON.stringify([k.s,k.j?.error]).slice(0,160));
+   const items=Array.from({length:205},(_,i)=>({id:'tpl-shop-'+i,data:{name:'Shop template '+i}}));
+   const b=await call('POST','/api/workspace/policy_template/bulk',{token:AN,body:{items}}); ok('saved items: a shop saves more than the limit',b.s===200,JSON.stringify([b.s,b.j?.error]).slice(0,160));
+   const ga=await call('GET','/api/workspace/policy_template?limit=1000',{token:A}); const all=(ga.j?.items??[]);
+   ok('saved items: the other shop\'s (administrator\'s) template is still there',all.some(i=>i.id==='tpl-admin-keep'),String(all.length));
+   ok('saved items: the shop keeps only its newest 200',all.filter(i=>String(i.id).startsWith('tpl-shop-')).length===200,String(all.filter(i=>String(i.id).startsWith('tpl-shop-')).length));
+   await call('DELETE','/api/workspace/policy_template/tpl-admin-keep',{token:A});}
   const logs=readFileSync(process.env.SERVER_LOG,'utf8').split('\n').filter(Boolean);
   const parsed=logs.map(l=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean);
   ok('logging: output is structured JSON',parsed.length>20&&parsed.every(p=>p.ts&&p.level&&p.event));

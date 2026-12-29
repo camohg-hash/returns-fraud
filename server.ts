@@ -4,7 +4,7 @@ import { resolveRoutingInstruction, isCanonicalReturnRequest, validateCanonicalR
 import { assertRequiredSecrets } from './src/server/startupChecks.ts';
 import { registerRecordRoutes } from './src/server/recordRoutes.ts';
 import { canSeeShop, normalizeShopId, shopLimitOf, type ShopLimit } from './src/server/shopScope.ts';
-import { log, recordRequestMetric, getMetrics, setAlertSender, sendAlert, setAlertWebhookResolver } from './src/server/logger.ts';
+import { log, recordRequestMetric, getMetrics, setAlertSender, sendAlert, setAlertWebhookResolver, setAlertWebhookGuard } from './src/server/logger.ts';
 import {
   alertWebhookUrl,
   getOutboundSettings,
@@ -1021,6 +1021,13 @@ function checkWebhook(req: ApiRequest): WebhookCheck {
 }
 
 /** How many returns a call carries (one token is taken per return, SHOP-07). */
+/** Returns this call sends, for the plan's monthly limit: only calls that carry returns count, never reads. */
+const RETURN_CARRYING_PATHS = new Set(['/returns/score', '/returns/batch', '/events', '/events/batch', '/webhooks/rms']);
+function monthlyReturnsInCall(req: Request): number {
+  if (req.method !== 'POST' || !RETURN_CARRYING_PATHS.has(req.path.replace(/\/+$/, ''))) return 0;
+  return returnsInCall(req);
+}
+
 function returnsInCall(req: Request): number {
   if (req.method !== 'POST') return 1;
   const body = req.body as unknown;
@@ -1432,6 +1439,11 @@ async function startServer() {
   registerOutboundSettingsPersistence();
   registerImageUsagePersistence();
   setAlertWebhookResolver(alertWebhookUrl);
+  setAlertWebhookGuard(async (url) => {
+    const check = validateWebhookUrl(url);
+    if (!check.ok) throw new Error(check.error);
+    await assertPublicHostResolution(check.url);
+  });
   registerRateLimitPersistence();
   registerServerPersistence();
   await initDatabase();
@@ -1696,7 +1708,7 @@ async function startServer() {
         );
         return;
       }
-      const quota = consumeTenantQuota(req.merchantId, callSize);
+      const quota = consumeTenantQuota(req.merchantId, callSize, monthlyReturnsInCall(req));
       res.setHeader('X-Merchant-Id', req.merchantId);
       res.setHeader('X-Tenant-Quota-Limit', String(quota.limit));
       res.setHeader('X-Tenant-Quota-Remaining', String(quota.remaining));
@@ -1717,6 +1729,17 @@ async function startServer() {
           sendApiError(req, res, 402, 'PAYMENT_OVERDUE', paymentBlockMessage(tenantMatch.tenant.name, bill.paidUntil));
           return;
         }
+      }
+      if (quota.monthlyLimitReached) {
+        res.setHeader('Retry-After', String(quota.retryAfterSeconds));
+        sendApiError(
+          req,
+          res,
+          429,
+          'MONTHLY_PLAN_LIMIT',
+          `This shop has used all ${quota.monthlyLimit} returns in its plan this month. Ask the administrator to upgrade the plan, or wait until next month.`
+        );
+        return;
       }
       if (!quota.allowed) {
         res.setHeader('Retry-After', String(quota.retryAfterSeconds));
@@ -1808,7 +1831,7 @@ async function startServer() {
         sendApiError(req, res, 413, 'BATCH_TOO_LARGE_FOR_PLAN', `This call has ${callSize} returns; the ${foundTenant.planTier} plan allows at most ${planMaxBatch} per call.`);
         return;
       }
-      const quota = consumeTenantQuota(req.merchantId, callSize);
+      const quota = consumeTenantQuota(req.merchantId, callSize, monthlyReturnsInCall(req));
       res.setHeader('X-Merchant-Id', req.merchantId);
       res.setHeader('X-Tenant-Quota-Limit', String(quota.limit));
       res.setHeader('X-Tenant-Quota-Remaining', String(quota.remaining));
@@ -1828,6 +1851,17 @@ async function startServer() {
           sendApiError(req, res, 402, 'PAYMENT_OVERDUE', paymentBlockMessage(foundTenant.name, bill.paidUntil));
           return;
         }
+      }
+      if (quota.monthlyLimitReached) {
+        res.setHeader('Retry-After', String(quota.retryAfterSeconds));
+        sendApiError(
+          req,
+          res,
+          429,
+          'MONTHLY_PLAN_LIMIT',
+          `This shop has used all ${quota.monthlyLimit} returns in its plan this month. Ask the administrator to upgrade the plan, or wait until next month.`
+        );
+        return;
       }
       if (!quota.allowed) {
         res.setHeader('Retry-After', String(quota.retryAfterSeconds));
@@ -3263,12 +3297,24 @@ async function startServer() {
     return { actor, spec };
   };
 
-  const workspaceTrim = (kind: string, ownerUserId: string) => {
+  // Over the limit, the oldest items are removed: only the saver's own (per-person kinds) or only
+  // the same shop's, so one shop's activity can never delete another shop's data.
+  const workspaceTrim = (kind: string, ownerUserId: string, savedItems: WorkspaceItem[]) => {
     const spec = WORKSPACE_KINDS[kind];
-    const mine = Array.from(workspaceItems.values())
-      .filter((w) => w.kind === kind && (!spec.perOwner || w.ownerUserId === ownerUserId))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    for (const extra of mine.slice(spec.maxItems)) workspaceItems.delete(extra.key);
+    if (spec.perOwner) {
+      const mine = Array.from(workspaceItems.values())
+        .filter((w) => w.kind === kind && w.ownerUserId === ownerUserId)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      for (const extra of mine.slice(spec.maxItems)) workspaceItems.delete(extra.key);
+      return;
+    }
+    const shops = new Set<ShopLimit>(savedItems.map((w) => itemShop(w) || null));
+    for (const shop of shops) {
+      const sameShop = Array.from(workspaceItems.values())
+        .filter((w) => w.kind === kind && (itemShop(w) || null) === shop)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      for (const extra of sameShop.slice(spec.maxItems)) workspaceItems.delete(extra.key);
+    }
   };
 
   const workspaceUpsert = (
@@ -3564,13 +3610,15 @@ async function startServer() {
     const ctx = workspaceActor(req, res, kind, false);
     if (!ctx) return;
     const limit = shopLimitOf(ctx.actor);
-    const all = Array.from(workspaceItems.values())
+    // Optional paging: ?limit=100&offset=0 (default: the newest items, up to the type's maximum).
+    // Each shop keeps up to the maximum, so the administrator (who sees every shop) can page past it.
+    const limitQ = Number.parseInt(String(req.query.limit ?? ''), 10);
+    const paging = Number.isFinite(limitQ) && limitQ > 0;
+    const sorted = Array.from(workspaceItems.values())
       .filter((w) => w.kind === kind && (!ctx.spec.perOwner || w.ownerUserId === ctx.actor.userId))
       .filter((w) => ctx.spec.perOwner || canSeeItem(limit, w))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .slice(0, ctx.spec.maxItems);
-    // Optional paging: ?limit=100&offset=0 (default: everything, up to the type's maximum).
-    const limitQ = Number.parseInt(String(req.query.limit ?? ''), 10);
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const all = paging ? sorted : sorted.slice(0, ctx.spec.maxItems);
     const offsetQ = Math.max(0, Number.parseInt(String(req.query.offset ?? '0'), 10) || 0);
     const page = Number.isFinite(limitQ) && limitQ > 0 ? all.slice(offsetQ, offsetQ + Math.min(limitQ, 1000)) : all;
     res.json({
@@ -3590,7 +3638,7 @@ async function startServer() {
       res.status(400).json(result);
       return;
     }
-    workspaceTrim(kind, ctx.actor.userId);
+    workspaceTrim(kind, ctx.actor.userId, [result.item]);
     workspaceAudit(kind, ctx.actor, [result.item.id], 'Saved');
     notifyReturnsPlatform(result.item, ctx.actor);
     res.json({ ok: true, item: publicWorkspaceItem(result.item) });
@@ -3615,7 +3663,7 @@ async function startServer() {
       }
       saved.push(result.item);
     }
-    workspaceTrim(kind, ctx.actor.userId);
+    workspaceTrim(kind, ctx.actor.userId, saved);
     workspaceAudit(kind, ctx.actor, saved.map((i) => i.id), 'Saved');
     saved.forEach((i) => notifyReturnsPlatform(i, ctx.actor));
     res.json({ ok: true, items: saved.map(publicWorkspaceItem) });
@@ -6598,6 +6646,11 @@ async function startServer() {
       isPlatformAdminActor(actor)
         ? { allShops: true, shop: null }
         : { allShops: false, shop: normalizeShopId(actor.storeId) || null };
+    // Someone without a shop sees nothing (not even returns that have no shop).
+    if (!scope.allShops && !scope.shop) {
+      res.status(403).json({ ok: false, error: 'No shop is assigned to your account yet. Ask the administrator.' });
+      return null;
+    }
     return { actor, scope };
   };
   // A return in the saved queue that this person may act on, and its shop.

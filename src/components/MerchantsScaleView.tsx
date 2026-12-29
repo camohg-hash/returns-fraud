@@ -643,7 +643,7 @@ export function MerchantsScaleView({
 
   const handleResetCounters = async (tenant: MerchantTenant) => {
     if (!canManageTenants || !authToken) return;
-    if (!window.confirm(`Set the usage numbers for ${tenant.name} back to zero (returns scored, counts, returns this month)? Its plan, keys and policy are not changed. This is logged under your name.`)) return;
+    if (!window.confirm(`Set the test numbers for ${tenant.name} back to zero (returns scored, decision counts, request counts)? Returns this month are not changed, because the plan and billing count them. Its plan, keys and policy are not changed either. This is logged under your name.`)) return;
     setBusyAction(`reset_${tenant.merchantId}`);
     try {
       const res = await fetch(`/api/tenants/${encodeURIComponent(tenant.merchantId)}/reset-counters`, {

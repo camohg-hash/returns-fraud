@@ -105,16 +105,32 @@ export function setAlertWebhookResolver(fn: () => string): void {
   alertUrlResolver = fn;
 }
 
+let alertUrlGuard: ((url: string) => Promise<void>) | null = null;
+
+/** server.ts gives the check that refuses private or internal addresses (throws when the address is not allowed). */
+export function setAlertWebhookGuard(fn: (url: string) => Promise<void>): void {
+  alertUrlGuard = fn;
+}
+
 export function sendAlert(kind: string, message: string): void {
   incrementMetric('alerts_total');
   log.error('alert', { kind, message });
   const url = alertUrlResolver?.() || process.env.ALERT_WEBHOOK_URL;
   if (url && /^https:\/\//.test(url)) {
-    void fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text: `[Returns Fraud Agent] ${kind}: ${message}` }),
-    }).catch((err) => log.warn('alert_webhook_failed', { error: err instanceof Error ? err.message : String(err) }));
+    // Same protection as the other webhooks: the address must be public (checked again right before
+    // sending, against DNS tricks), redirects are not followed, and a slow server cannot hold the call.
+    const send = async () => {
+      const guard = alertUrlGuard;
+      if (guard) await guard(url);
+      await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: `[Returns Fraud Agent] ${kind}: ${message}` }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+      });
+    };
+    void send().catch((err) => log.warn('alert_webhook_failed', { error: err instanceof Error ? err.message : String(err) }));
   }
   try {
     alertSender?.(`Alert: ${kind}`, message);
