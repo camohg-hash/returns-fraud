@@ -407,3 +407,8 @@ export function registerAbuseAlertPersistence(): void {
     },
   });
 }
+
+/** For erasing one customer's personal data: the stored alerts, changed in place by the caller. */
+export function routedAlertRecordsForErase(): object[] {
+  return routedAlerts as unknown as object[];
+}

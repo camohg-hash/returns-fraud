@@ -133,6 +133,10 @@ export function AccessControlView({
   const [users, setUsers] = useState<AuthenticatedUser[]>([currentUser]);
   const [onboardings, setOnboardings] = useState<MerchantOnboardingRecord[]>([]);
   const [auditEvents, setAuditEvents] = useState<RbacAuditRecord[]>([]);
+  // Administrator: search the full history and load older pages.
+  const [auditQuery, setAuditQuery] = useState('');
+  const [auditNextBefore, setAuditNextBefore] = useState<number | null>(null);
+  const [auditBusy, setAuditBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const formRoot = useRef<HTMLDivElement | null>(null);
@@ -201,6 +205,31 @@ export function AccessControlView({
   const [copiedPhoneField, setCopiedPhoneField] = useState<'secret' | 'recovery' | null>(null);
   useToast(copiedPhoneField ? 'Copied to clipboard' : null, 'success');
 
+  const searchAudit = useCallback(
+    async (more: boolean) => {
+      if (!authToken) return;
+      setAuditBusy(true);
+      try {
+        const params = new URLSearchParams({ limit: '50' });
+        if (auditQuery.trim()) params.set('q', auditQuery.trim());
+        if (more && auditNextBefore) params.set('before', String(auditNextBefore));
+        const res = await fetch(`/api/auth/audit?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${authToken}`, 'X-Requested-With': 'ReturnsFraudConsole' },
+        });
+        const data = (await res.json().catch(() => ({}))) as { events?: RbacAuditRecord[]; next_before?: number | null; error?: string };
+        if (!res.ok) throw new Error(data.error ?? 'Could not load the audit history.');
+        const page = Array.isArray(data.events) ? data.events : [];
+        setAuditEvents((prev) => (more ? [...prev, ...page.filter((e) => !prev.some((p) => p.eventId === e.eventId))] : page));
+        setAuditNextBefore(typeof data.next_before === 'number' ? data.next_before : null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not load the audit history.');
+      } finally {
+        setAuditBusy(false);
+      }
+    },
+    [authToken, auditQuery, auditNextBefore]
+  );
+
   const loadDirectory = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -217,7 +246,7 @@ export function AccessControlView({
         const [usersRes, onboardRes, auditRes, verifyStatusRes, invitesRes] = await Promise.all([
           fetch('/api/auth/users', { headers }),
           fetch('/api/onboarding/merchants', { headers }),
-          fetch('/api/auth/audit', { headers }),
+          fetch('/api/auth/audit?limit=50', { headers }),
           fetch('/api/auth/verification-status', { headers }),
           canManageUsers ? fetch('/api/auth/invitations', { headers }) : Promise.resolve(null),
         ]);
@@ -241,10 +270,11 @@ export function AccessControlView({
           }
         }
         if (auditRes.ok) {
-          const data = (await auditRes.json()) as { events?: RbacAuditRecord[] };
+          const data = (await auditRes.json()) as { events?: RbacAuditRecord[]; next_before?: number | null };
           if (Array.isArray(data.events)) {
             for (const a of data.events) mergedAudits.set(a.eventId, a);
           }
+          setAuditNextBefore(typeof data.next_before === 'number' ? data.next_before : null);
         }
         if (verifyStatusRes.ok) {
           const data = (await verifyStatusRes.json()) as {
@@ -1735,19 +1765,43 @@ export function AccessControlView({
         <section className="lg:col-span-7 bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-neutral-800 flex items-center justify-between">
             <h3 className="font-display text-sm font-semibold text-white">
-              Recent Access &amp; Onboarding Events
+              Access &amp; Security History
             </h3>
             <span className="text-xs font-mono text-neutral-500 tabular-nums">
-              {auditEvents.length} events
+              {auditEvents.length} shown
             </span>
           </div>
+          <form
+            className="px-5 py-2.5 border-b border-neutral-800 flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void searchAudit(false);
+            }}
+          >
+            <input
+              type="search"
+              value={auditQuery}
+              onChange={(e) => setAuditQuery(e.target.value)}
+              placeholder="Search by person, action or text (e.g. locked, sign_in, a User ID)"
+              aria-label="Search the access and security history"
+              maxLength={100}
+              className="flex-1 min-w-0 bg-black border border-neutral-800 rounded-md px-2.5 py-1.5 text-xs text-neutral-200 placeholder:text-neutral-600 focus:outline-none focus:border-neutral-600"
+            />
+            <button
+              type="submit"
+              disabled={auditBusy}
+              className="px-3 py-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 disabled:opacity-40 cursor-pointer"
+            >
+              {auditBusy ? 'Searching…' : 'Search'}
+            </button>
+          </form>
           {auditEvents.length === 0 ? (
             <div className="p-6 text-xs text-neutral-500">
-              No access events recorded in this session yet.
+              {auditQuery.trim() ? "No events match this search." : "No access events recorded yet."}
             </div>
           ) : (
-            <div className="divide-y divide-neutral-800/70 max-h-64 overflow-y-auto">
-              {auditEvents.slice(0, 15).map((evt) => (
+            <div className="divide-y divide-neutral-800/70 max-h-96 overflow-y-auto">
+              {auditEvents.map((evt) => (
                 <div
                   key={evt.eventId}
                   className="px-5 py-3 flex items-start justify-between gap-3 text-xs"
@@ -1759,7 +1813,10 @@ export function AccessControlView({
                     </p>
                   </div>
                   <span className="font-mono text-[11px] text-neutral-500 whitespace-nowrap shrink-0 tabular-nums">
-                    {new Date(evt.createdAt).toLocaleTimeString([], {
+                    {new Date(evt.createdAt).toLocaleString([], {
+                      year: 'numeric',
+                      month: 'short',
+                      day: '2-digit',
                       hour: '2-digit',
                       minute: '2-digit',
                       second: '2-digit',
@@ -1768,6 +1825,18 @@ export function AccessControlView({
                   </span>
                 </div>
               ))}
+              {auditNextBefore !== null && (
+                <div className="px-5 py-3 text-center">
+                  <button
+                    type="button"
+                    disabled={auditBusy}
+                    onClick={() => void searchAudit(true)}
+                    className="px-3 py-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 rounded-md hover:border-neutral-600 disabled:opacity-40 cursor-pointer"
+                  >
+                    {auditBusy ? 'Loading…' : 'Show older events'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>

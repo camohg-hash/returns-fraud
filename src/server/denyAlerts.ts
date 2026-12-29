@@ -539,3 +539,8 @@ export function registerDenyAlertPersistence(): void {
     loadLimit: MAX_ALERT_DELIVERIES,
   });
 }
+
+/** For erasing one customer's personal data: the stored deliveries, changed in place by the caller. */
+export function alertDeliveryRecordsForErase(): object[] {
+  return alertDeliveries as unknown as object[];
+}

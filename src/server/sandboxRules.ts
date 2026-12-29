@@ -381,3 +381,8 @@ export function registerSandboxPersistence(): void {
     loadLimit: 100,
   });
 }
+
+/** For erasing one customer's personal data: the stored blocked requests, changed in place by the caller. */
+export function violationRecordsForErase(): object[] {
+  return violationLog as unknown as object[];
+}

@@ -1,5 +1,6 @@
-// Plan limits: the monthly return limit is enforced, reads never count, and a counter reset never clears it.
+// Plan limits (monthly return limit, reads never count, counter reset keeps the month) and the customer data erase.
 // Run with:  npm run test:limits
+import { eraseInRecord, recordMatches } from '../src/server/customerErase.ts';
 import { provisionMerchantTenant, consumeTenantQuota, resetTenantCounters, getMerchantTenantById } from '../src/server/tenantManager.ts';
 
 let pass = 0;
@@ -25,6 +26,32 @@ if (made.ok) {
   ok('limits: reads still work when the month is used up', consumeTenantQuota(id, 1, 0).allowed);
   resetTenantCounters(id);
   ok('limits: resetting counters does not clear the month', getMerchantTenantById(id)?.metrics.returnsThisMonth === limit && consumeTenantQuota(id, 1, 1).monthlyLimitReached === true, String(getMerchantTenantById(id)?.metrics.returnsThisMonth));
+}
+
+// Erasing one customer's personal data
+{
+  const target = { email: 'jane.doe@example.com', shop: 'shop-a' };
+  const rec = {
+    merchant_id: 'shop-a',
+    request: {
+      request_id: 'R-1', merchant_id: 'shop-a', device_id: 'dev-123', reason: 'wardrobing',
+      customer: { customer_id: 'C-77', email: 'Jane.Doe@example.com', name: 'Jane Doe', phone: '555-0100', lifetime_orders: 9, lifetime_returns: 4 },
+      items: [{ sku: 'A', name: 'Party dress', unit_price: 180, quantity: 1 }],
+    },
+    decision: { risk_score: 71, action: 'DENY', reasons: ['Customer jane.doe@example.com returned 4 of 9 orders'] },
+  };
+  const other = { merchant_id: 'shop-b', request: { customer: { email: 'jane.doe@example.com' } } };
+  ok('erase: a record of the customer in that shop matches', recordMatches(rec, target));
+  ok('erase: the same email in another shop is left alone', !recordMatches(other, target));
+  ok('erase: an unrelated record does not match', !recordMatches({ merchant_id: 'shop-a', note: 'nothing here' }, target));
+  eraseInRecord(rec, target);
+  const text = JSON.stringify(rec).toLowerCase();
+  ok('erase: the email is gone everywhere, also inside text', !text.includes('jane.doe@example.com') && rec.decision.reasons[0].includes('@erased.invalid'));
+  ok('erase: name, phone, customer ID and device are replaced', rec.request.customer.name === '[erased]' && rec.request.customer.phone === '[erased]' && rec.request.customer.customer_id.startsWith('erased-') && rec.request.device_id === '[erased]');
+  ok('erase: numbers, reasons, decision and product names stay', rec.decision.risk_score === 71 && rec.decision.action === 'DENY' && rec.request.customer.lifetime_orders === 9 && rec.request.items[0].name === 'Party dress' && rec.request.reason === 'wardrobing');
+  const rec2 = { merchant_id: 'shop-a', request: { customer: { email: 'jane.doe@example.com', customer_id: 'C-77' } } };
+  eraseInRecord(rec2, target);
+  ok('erase: the same customer gets the same stand-in, so their returns still group', rec2.request.customer.customer_id === rec.request.customer.customer_id);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

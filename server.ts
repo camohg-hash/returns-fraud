@@ -21,19 +21,20 @@ import {
   purgeExpired,
   purgeOlderThan,
   getPool,
+  isDatabaseEnabled,
   registerCollection,
   registerValue,
 } from './src/server/db.ts';
 import { registerAuthPersistence } from './src/server/rbacAuth.ts';
 import { registerTenantPersistence } from './src/server/tenantManager.ts';
-import { assertPublicHostResolution, registerDenyAlertPersistence, validateWebhookUrl } from './src/server/denyAlerts.ts';
-import { registerAbuseAlertPersistence } from './src/server/abuseAlerts.ts';
-import { registerSandboxPersistence } from './src/server/sandboxRules.ts';
+import { alertDeliveryRecordsForErase, assertPublicHostResolution, registerDenyAlertPersistence, validateWebhookUrl } from './src/server/denyAlerts.ts';
+import { registerAbuseAlertPersistence, routedAlertRecordsForErase } from './src/server/abuseAlerts.ts';
+import { registerSandboxPersistence, violationRecordsForErase } from './src/server/sandboxRules.ts';
 import { validateReturnData } from './src/engine/returnValidation.ts';
 import { runSchedulerTick, sendReportNow, startReportScheduler, type SchedulerDeps } from './src/server/reportScheduler.ts';
 import type { EmailReportTemplate, ReportDispatchLogEntry } from './src/engine/emailReportGenerator.ts';
 import { listPolicyChanges, getPolicyChange, recordPolicyChange, registerPolicyHistoryPersistence } from './src/server/policyHistory.ts';
-import { ingestWarehouseUpdates, listWarehouseUpdates, registerWarehousePersistence } from './src/server/warehouse.ts';
+import { ingestWarehouseUpdates, listWarehouseUpdates, registerWarehousePersistence, warehouseRecordsForErase } from './src/server/warehouse.ts';
 import {
   CURRENCIES,
   PAYMENT_METHODS,
@@ -65,6 +66,7 @@ import { getAppBaseUrl, isMailConfigured, renderEmailHtml, sendEmail } from './s
 import { GoogleGenAI } from '@google/genai';
 import { registerLegalPages } from './src/server/legalPages.ts';
 import { describeGeminiError, GEMINI_API_VERSION_DEFAULT } from './src/engine/geminiErrors.ts';
+import { ERASE_EMAIL_REGEX, eraseInRecord, pseudonymFor, recordMatches, recordMentions, type EraseTarget } from './src/server/customerErase.ts';
 import { imageUnits, registerImageUsagePersistence, releaseImageUnits, reserveImageUnits, type ImageReservation } from './src/server/imageUsage.ts';
 import { IMAGE_MODEL, pickImageModel } from './src/server/imageModels.ts';
 import {
@@ -263,7 +265,9 @@ const DECISION_RETENTION_DAYS = Math.max(1, Number(process.env.DECISION_RETENTIO
 const EVENT_RETENTION_DAYS = Math.max(1, Number(process.env.EVENT_RETENTION_DAYS) || 90);
 const MAX_PAGE_SIZE = 200;
 const MAX_WEBHOOK_LOGS = 50;
-const MAX_IDEMPOTENCY_ENTRIES = 200;
+// Retries within IDEMPOTENCY_TTL_MS get the first answer back. Shared by every shop, so it must be big
+// enough that a busy shop cannot push out another shop's keys (which would score a retried return twice).
+const MAX_IDEMPOTENCY_ENTRIES = 5000;
 const IDEMPOTENCY_TTL_MS = 15 * 60_000;
 const MAX_SSE_CLIENTS = 100;
 
@@ -363,6 +367,8 @@ const sseClients = new Set<Response>();
 const sseShopLimits = new WeakMap<Response, ShopLimit>();
 const idempotencyCache = new Map<string, CachedIdempotencyResponse>();
 const MAX_NOTES = 5000;
+/** Customers whose recent returns are remembered for repeat-return checks (all shops together). */
+const MAX_CUSTOMER_HISTORY = 2000;
 const collaborativeNotes: ReturnRequestNote[] = [];
 
 // Screen data that used to live in the browser (see /api/workspace/*).
@@ -612,8 +618,10 @@ function appendCustomerHistory(reqObj: ReturnRequest): void {
   // Store lightweight snapshot (without nested history) to prevent recursive growth
   const snapshot: ReturnRequest = { ...reqObj, history: undefined };
   const next = [snapshot, ...existing].slice(0, 20);
+  // Moved to the end, so the customers seen least recently are the ones dropped when it is full.
+  customerEventHistory.delete(key);
   customerEventHistory.set(key, next);
-  if (customerEventHistory.size > 500) {
+  if (customerEventHistory.size > MAX_CUSTOMER_HISTORY) {
     const oldest = customerEventHistory.keys().next().value;
     if (oldest) customerEventHistory.delete(oldest);
   }
@@ -1001,7 +1009,8 @@ function getConfiguredSecret(name: string): string | null {
 function verifyApiKey(req: Request): boolean {
   const configuredKey = getConfiguredSecret('FRAUD_AGENT_API_KEY');
   if (!configuredKey) {
-    return true;
+    // Without the platform key the API is open only on a developer's computer; in production it is closed.
+    return process.env.NODE_ENV !== 'production';
   }
   const provided = extractApiKey(req);
   if (!provided) {
@@ -1122,9 +1131,12 @@ function storeIdempotentResponse(
   body: Record<string, unknown>
 ): void {
   if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
-    const oldestKey = idempotencyCache.keys().next().value;
-    if (oldestKey) {
-      idempotencyCache.delete(oldestKey);
+    // Expired answers go first; only if it is still full is the oldest live one dropped.
+    const now = Date.now();
+    for (const [k, v] of idempotencyCache) if (v.expiresAt < now) idempotencyCache.delete(k);
+    if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+      const oldestKey = idempotencyCache.keys().next().value;
+      if (oldestKey) idempotencyCache.delete(oldestKey);
     }
   }
   idempotencyCache.set(cacheKey, {
@@ -1438,6 +1450,9 @@ async function startServer() {
   registerBillingPersistence();
   registerOutboundSettingsPersistence();
   registerImageUsagePersistence();
+  if (process.env.NODE_ENV === 'production' && !getConfiguredSecret('FRAUD_AGENT_API_KEY')) {
+    console.error('[security] FRAUD_AGENT_API_KEY is not set: every platform API call will be refused until it is.');
+  }
   setAlertWebhookResolver(alertWebhookUrl);
   setAlertWebhookGuard(async (url) => {
     const check = validateWebhookUrl(url);
@@ -2865,16 +2880,47 @@ async function startServer() {
     res.json({ ok: true, ...result.matrix });
   });
 
-  app.get('/api/auth/audit', (req: Request, res: Response) => {
+  app.get('/api/auth/audit', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const token = extractBearerToken(req.header('authorization'));
     const user = authenticateBearerToken(token);
     if (!user) {
       res.status(401).json({ ok: false, error: 'Authentication required.' });
       return;
     }
+    // The administrator searches the whole history in the database (for investigations), page by page.
+    // ?q= text in the person, action or summary; ?before= the next_before of the last page; ?limit= up to 200.
+    if (isPlatformAdminActor(user) && isDatabaseEnabled()) {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
+      const before = Number.parseInt(String(req.query.before ?? ''), 10);
+      const limitN = Math.min(200, Math.max(1, Number.parseInt(String(req.query.limit ?? '50'), 10) || 50));
+      try {
+        await flushDatabase();
+        const pattern = q ? `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : '';
+        const r = await getPool().query(
+          `SELECT seq, data FROM rbac_audit
+            WHERE ($1 = '' OR actor_user_id ILIKE $1 OR action ILIKE $1 OR data->>'summary' ILIKE $1 OR data->>'targetId' ILIKE $1)
+              AND ($2::bigint IS NULL OR seq < $2)
+            ORDER BY seq DESC LIMIT $3`,
+          [pattern, Number.isFinite(before) && before > 0 ? before : null, limitN + 1]
+        );
+        const rows = r.rows as { seq: string; data: unknown }[];
+        const page = rows.slice(0, limitN);
+        res.json({
+          ok: true,
+          events: page.map((row) => row.data),
+          next_before: rows.length > limitN ? Number(page[page.length - 1].seq) : null,
+        });
+        return;
+      } catch (err) {
+        log.warn('audit_search_failed', { error: err instanceof Error ? err.message : String(err) });
+        // fall back to the recent events in memory
+      }
+    }
     res.json({
       ok: true,
       events: listVisibleRbacAudit(user),
+      next_before: null,
     });
   });
 
@@ -4464,6 +4510,161 @@ async function startServer() {
   // while letting the built-in Event Hub, REST Explorer, and Webhook Tester
   // exercise the real /api/v1/* endpoints.
   // =========================================================================
+  // ---- PRIVACY-01: erase one customer's personal data (GDPR / CCPA requests). Platform Administrator only.
+  // POST { email, shopId?, dryRun } first shows what would change; then { email, shopId?, confirm: <email again> }.
+  // Names, emails, phone, address, device and customer IDs are replaced; numbers, reasons and decisions stay.
+  app.post('/api/admin/customer-erase', express.json({ limit: '8kb' }), async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const secFetchSite = req.header('sec-fetch-site');
+    if ((secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') || req.header('x-requested-with') !== 'ReturnsFraudConsole') {
+      res.status(403).json({ ok: false, error: 'Cross-origin request is forbidden.' });
+      return;
+    }
+    const actor = authenticateBearerToken(extractBearerToken(req.header('authorization')));
+    if (!actor) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (!isPlatformAdminActor(actor) || !authorizePermission(actor, 'admin:panel')) {
+      res.status(403).json({ ok: false, error: 'Only the Platform Administrator can erase customer data.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { email?: unknown; shopId?: unknown; dryRun?: unknown; confirm?: unknown };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!email || email.length > 254 || !ERASE_EMAIL_REGEX.test(email) || email.endsWith('@erased.invalid')) {
+      res.status(400).json({ ok: false, error: "Enter the customer's email address." });
+      return;
+    }
+    const shopRaw = typeof body.shopId === 'string' ? body.shopId.trim().toLowerCase() : '';
+    if (shopRaw && !MERCHANT_ID_REGEX.test(shopRaw)) {
+      res.status(400).json({ ok: false, error: 'That is not a valid shop ID.' });
+      return;
+    }
+    const dryRun = body.dryRun === true;
+    if (!dryRun && (typeof body.confirm !== 'string' || body.confirm.trim().toLowerCase() !== email)) {
+      res.status(400).json({ ok: false, error: 'Type the email address again to confirm. Erasing cannot be undone.' });
+      return;
+    }
+    const rl = checkAuthRateLimit(`customer_erase:${actor.uid}`);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ ok: false, error: `Too many requests. Try again in ${rl.retryAfterSeconds}s.` });
+      return;
+    }
+    const target: EraseTarget = { email, shop: shopRaw || null };
+    const reference = pseudonymFor(target, target.shop);
+    const found: Record<string, number> = {};
+    const add = (name: string, n = 1) => {
+      found[name] = (found[name] ?? 0) + n;
+    };
+    try {
+      // 1. What the app holds in memory (changed first, so nothing old is written back to the database).
+      const lists: Array<[string, Iterable<object>]> = [
+        ['decisions', decisionLedger],
+        ['events', new Set<object>([...eventStreamLog, ...seenEventIds.values()])],
+        ['webhook_logs', webhookLogs],
+        ['notes', collaborativeNotes],
+        ['alerts', routedAlertRecordsForErase()],
+        ['alert_deliveries', alertDeliveryRecordsForErase()],
+        ['blocked_requests', violationRecordsForErase()],
+        ['warehouse_updates', warehouseRecordsForErase()],
+      ];
+      const memory: Record<string, number> = {};
+      for (const [name, list] of lists) {
+        for (const rec of list) {
+          if (!recordMatches(rec, target)) continue;
+          memory[name] = (memory[name] ?? 0) + 1;
+          if (!dryRun) eraseInRecord(rec, target);
+        }
+      }
+      for (const w of workspaceItems.values()) {
+        if (!recordMatches(w.data, target)) continue;
+        memory.saved_items = (memory.saved_items ?? 0) + 1;
+        if (!dryRun) eraseInRecord(w.data, target);
+      }
+      for (const [key, requests] of Array.from(customerEventHistory)) {
+        const keyShop = key.split('|')[0] || null;
+        if (target.shop && keyShop !== target.shop) continue;
+        if (!key.toLowerCase().includes(email) && !recordMentions(requests, email)) continue;
+        memory.customer_history = (memory.customer_history ?? 0) + 1;
+        if (dryRun) continue;
+        for (const r of requests) eraseInRecord(r, target);
+        const pseudoEmail = `${pseudonymFor(target, keyShop)}@erased.invalid`;
+        customerEventHistory.delete(key);
+        customerEventHistory.set(key.toLowerCase().split(email).join(pseudoEmail), requests);
+      }
+      for (const [k, v] of Array.from(idempotencyCache)) {
+        if (!recordMentions(v, email)) continue;
+        memory.retry_answers = (memory.retry_answers ?? 0) + 1;
+        if (!dryRun) idempotencyCache.delete(k);
+      }
+
+      // 2. The database (all saved history, including records no longer in memory).
+      if (isDatabaseEnabled()) {
+        if (!dryRun) await flushDatabase();
+        const pool = getPool();
+        const pattern = `%${email.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+        const tables: Array<[string, string]> = [
+          ['decisions', 'data'],
+          ['return_events', 'data'],
+          ['webhook_logs', 'data'],
+          ['return_notes', 'data'],
+          ['workspace_items', 'data'],
+          ['customer_history', 'data'],
+          ['routed_alerts', 'data'],
+          ['alert_deliveries', 'data'],
+          ['sandbox_violations', 'data'],
+          ['warehouse_updates', 'data'],
+          ['evidence_images', 'meta'],
+        ];
+        for (const [table, col] of tables) {
+          const r = await pool.query(`SELECT id, ${col} AS v FROM ${table} WHERE id ILIKE $1 OR ${col}::text ILIKE $1`, [pattern]);
+          for (const row of r.rows as { id: string; v: unknown }[]) {
+            const v = row.v;
+            const idHit = row.id.toLowerCase().includes(email);
+            if (!recordMatches(v, target) && !(idHit && (!target.shop || row.id.toLowerCase().startsWith(`${target.shop}|`)))) continue;
+            add(table);
+            if (dryRun) continue;
+            eraseInRecord(v, target);
+            const newId = idHit
+              ? row.id.toLowerCase().split(email).join(`${pseudonymFor(target, row.id.split('|')[0] || null)}@erased.invalid`)
+              : row.id;
+            if (newId !== row.id) {
+              await pool.query(`DELETE FROM ${table} WHERE id = $1`, [newId]);
+              await pool.query(`UPDATE ${table} SET id = $3, ${col} = $2::jsonb WHERE id = $1`, [row.id, JSON.stringify(v), newId]);
+            } else {
+              await pool.query(`UPDATE ${table} SET ${col} = $2::jsonb WHERE id = $1`, [row.id, JSON.stringify(v)]);
+            }
+          }
+        }
+        const idem = await pool.query(
+          dryRun ? 'SELECT count(*)::int AS n FROM idempotency_keys WHERE data::text ILIKE $1' : 'DELETE FROM idempotency_keys WHERE data::text ILIKE $1',
+          [pattern]
+        );
+        const idemCount = dryRun ? Number((idem.rows[0] as { n: number } | undefined)?.n ?? 0) : idem.rowCount ?? 0;
+        if (idemCount > 0) add('retry_answers', idemCount);
+      } else {
+        Object.assign(found, memory);
+      }
+      const total = Object.values(found).reduce((a, b) => a + b, 0);
+      if (!dryRun) {
+        recordRbacAudit({
+          actorUid: actor.uid,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: 'customer_data_erased',
+          targetId: reference,
+          // The audit keeps only the stand-in reference, never the email that was erased.
+          summary: `Erased the personal data of customer ${reference} (${target.shop ?? 'all shops'}): ${total} stored records changed`,
+        });
+      }
+      res.json({ ok: true, dry_run: dryRun, reference, shop: target.shop, found, total });
+    } catch (err) {
+      log.error('customer_erase_failed', { error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ ok: false, error: 'The erase did not finish. Nothing was reported as erased; try again.' });
+    }
+  });
+
   app.use('/api/console', express.json({ limit: '2mb' }));
 
   app.use('/api/console', (req: Request, res: Response, next: NextFunction) => {

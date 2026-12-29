@@ -29,6 +29,7 @@ import { IntegrationView } from './IntegrationView';
 import { MerchantsScaleView } from './MerchantsScaleView';
 import { BillingPanel } from './BillingPanel';
 import { ConnectionsPanel } from './ConnectionsPanel';
+import { CustomerErasePanel } from './CustomerErasePanel';
 import { RestApiView } from './RestApiView';
 import { RulesAndTestsView } from './RulesAndTestsView';
 
@@ -53,7 +54,7 @@ const ADMIN_TABS: readonly AdminPanelTabMeta[] = [
   {
     id: 'access',
     label: 'Access & Security',
-    description: 'User roles, pending approvals, merchant onboarding, Google Authenticator MFA, and Sandbox Rules',
+    description: 'User roles, pending approvals, merchant onboarding, Google Authenticator MFA, Sandbox Rules, and erasing customer data',
     icon: ShieldCheck,
   },
   {
@@ -261,13 +262,16 @@ export function AdminPanelView({
 
       {/* Active Admin Section */}
       {activeTab === 'access' && (
-        <AccessControlView
-          currentUser={currentUser}
-          authToken={authToken}
-          onUserUpdated={onUserUpdated}
-          onSessionUpgraded={onSessionUpgraded}
-          onSignOut={onSignOut}
-        />
+        <>
+          <AccessControlView
+            currentUser={currentUser}
+            authToken={authToken}
+            onUserUpdated={onUserUpdated}
+            onSessionUpgraded={onSessionUpgraded}
+            onSignOut={onSignOut}
+          />
+          <CustomerErasePanel authToken={authToken} tenants={tenants} />
+        </>
       )}
 
       {activeTab === 'rules' && (

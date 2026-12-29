@@ -296,6 +296,42 @@ if(phase==='post'){
    ok('saved items: the other shop\'s (administrator\'s) template is still there',all.some(i=>i.id==='tpl-admin-keep'),String(all.length));
    ok('saved items: the shop keeps only its newest 200',all.filter(i=>String(i.id).startsWith('tpl-shop-')).length===200,String(all.filter(i=>String(i.id).startsWith('tpl-shop-')).length));
    await call('DELETE','/api/workspace/policy_template/tpl-admin-keep',{token:A});}
+  // ---- 6-digit codes: 5 wrong codes lock code entry for the account (someone with the password cannot keep guessing)
+  {const mintPending=(who,role)=>{const uid=psql(`SELECT uid FROM accounts WHERE id='${who}'`);const k=crypto.createHash('sha256').update('test-secret-for-ci-1234567890-abcdef').digest();const now=Date.now();const pl=Buffer.from(JSON.stringify({sub:who,uid,role,bv:true,mfa:false,jti:crypto.randomBytes(12).toString('hex'),iat:now,exp:now+3600000})).toString('base64url');return pl+'.'+crypto.createHmac('sha256',k).update(pl).digest('base64url');};
+   const mfaShop=(await call('POST','/api/tenants',{token:A,body:{name:'CI Code Shop',domain:'ci-code-shop.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}})).j?.tenant?.merchantId;
+   const mk2=await call('POST','/api/auth/register',{token:A,body:{userId:'qa.codes',displayName:'Code Test',email:'qa.codes@example.com',role:'store_manager',storeId:mfaShop,password:PW,requestedScopes:['only_request'],verificationChallenge:await ch('register','qa.codes')}});
+   ok('codes: administrator creates a test account',mk2.s===201,JSON.stringify([mk2.s,mk2.j?.error]).slice(0,160));
+   const TP=mintPending('qa.codes','store_manager');
+   const en=await call('POST','/api/auth/mfa/enroll',{token:TP,body:{}}); const sec=en.j?.secret;
+   const cf=sec?await call('POST','/api/auth/mfa/confirm',{token:TP,body:{code:totp(sec)}}):{s:0};
+   ok('codes: test account sets up 2-step sign-in',en.s===200&&cf.s===200,JSON.stringify([en.s,en.j?.error,cf.s,cf.j?.error]).slice(0,200));
+   const TP2=mintPending('qa.codes','store_manager'); const codes=[];
+   for(let i=0;i<5;i++){const v=await call('POST','/api/auth/mfa/verify',{token:TP2,body:{code:'000000'}}); codes.push(v.s);}
+   const after=await call('POST','/api/auth/mfa/verify',{token:TP2,body:{code:sec?totp(sec):'1'}});
+   ok('codes: the 5th wrong code locks code entry',codes.slice(0,4).every(c=>c===401)&&codes[4]===429,codes.join(','));
+   ok('codes: while locked even the right code is refused',after.s===429&&/Too many wrong codes/i.test(after.j?.error||''),JSON.stringify([after.s,after.j?.error]));}
+  // ---- full access history: the administrator can search it
+  {const au=await call('GET','/api/auth/audit?q=locked&limit=5',{token:A}); ok('audit: the administrator searches the full history',au.s===200&&Array.isArray(au.j?.events)&&au.j.events.some(e=>/locked/i.test(e.summary||'')),JSON.stringify([au.s,au.j?.events?.length]).slice(0,120));
+   const au2=await call('GET','/api/auth/audit?limit=1',{token:A}); ok('audit: history comes in pages',au2.s===200&&au2.j.events.length===1&&typeof au2.j.next_before==='number',JSON.stringify([au2.s,au2.j?.next_before]));}
+  // ---- privacy: erase one customer's personal data
+  {const es=(await call('POST','/api/tenants',{token:A,body:{name:'CI Erase Shop',domain:'ci-erase-shop.example.com',platform:'shopify',region:'Northeast',planTier:'growth'}})).j?.tenant?.merchantId;
+   const EM='erase.me.'+Date.now()+'@example.com';
+   const rr=mk({customer:{...cust2,customer_id:'C-ERASE-1',email:EM}});
+   const sc=await call('POST','/api/v1/returns/score',{key:PK,body:rr,hdr:{...hk(),'x-merchant-id':es}}); const score=sc.j?.decision?.risk_score;
+   await call('PUT','/api/workspace/queue_return/'+rr.request_id,{token:A,body:{data:{request:{...rr,merchant_id:es},addedAt:Date.now()}}});
+   ok('erase: a return of the customer is stored',sc.s===200,JSON.stringify([sc.s,sc.j?.error]).slice(0,160));
+   const EH={'x-requested-with':'ReturnsFraudConsole'};
+   let e=await call('POST','/api/admin/customer-erase',{token:AN,hdr:EH,body:{email:EM,dryRun:true}}); ok('erase: only the administrator can erase',e.s===403,String(e.s));
+   e=await call('POST','/api/admin/customer-erase',{token:A,hdr:EH,body:{email:EM,shopId:es,dryRun:true}}); ok('erase: the check finds the stored records',e.s===200&&e.j.total>=2&&e.j.found.decisions>=1,JSON.stringify([e.s,e.j]).slice(0,200));
+   e=await call('POST','/api/admin/customer-erase',{token:A,hdr:EH,body:{email:EM,shopId:es}}); ok('erase: erasing needs the email typed again',e.s===400,String(e.s));
+   e=await call('POST','/api/admin/customer-erase',{token:A,hdr:EH,body:{email:EM,shopId:es,confirm:EM.toUpperCase()}}); ok('erase: the customer data is erased',e.s===200&&e.j.total>=2&&/^erased-/.test(e.j.reference||''),JSON.stringify([e.s,e.j]).slice(0,200));
+   const left=psql(`SELECT count(*) FROM decisions WHERE data::text ILIKE '%${EM}%'`)+'|'+psql(`SELECT count(*) FROM workspace_items WHERE data::text ILIKE '%${EM}%'`);
+   ok('erase: the email is gone from the database',left==='0|0',left);
+   const kept=psql(`SELECT risk_score FROM decisions WHERE request_id='${rr.request_id}'`);
+   ok('erase: the score and decision are kept',Number(kept)===Number(score),kept+' vs '+score);
+   e=await call('POST','/api/admin/customer-erase',{token:A,hdr:EH,body:{email:EM,shopId:es,dryRun:true}}); ok('erase: a second check finds nothing',e.s===200&&e.j.total===0,JSON.stringify([e.s,e.j?.total]));
+   const au=await call('GET','/api/auth/audit?q=customer_data_erased&limit=5',{token:A}); ok('erase: the access history records it without the email',au.s===200&&au.j.events.length>0&&!JSON.stringify(au.j.events).toLowerCase().includes(EM),String(au.j?.events?.length));
+   await call('DELETE','/api/workspace/queue_return/'+rr.request_id,{token:A});}
   const logs=readFileSync(process.env.SERVER_LOG,'utf8').split('\n').filter(Boolean);
   const parsed=logs.map(l=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean);
   ok('logging: output is structured JSON',parsed.length>20&&parsed.every(p=>p.ts&&p.level&&p.event));

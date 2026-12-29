@@ -183,6 +183,7 @@ export interface RbacAuditRecord {
     | 'customer_reply_sent'
     | 'evidence_image_saved'
     | 'evidence_image_deleted'
+    | 'customer_data_erased'
     | 'api_key_rotated'
     | 'shop_counters_reset'
     | 'burst_test_run'

@@ -87,6 +87,9 @@ interface StoredAccount {
   passwordChangedAtMs?: number;
   /** The administrator ended all sessions of this user at this time; older sessions are refused. */
   sessionsRevokedAtMs?: number;
+  /** Wrong 6-digit codes in a row (from anywhere); after MAX_MFA_FAILURES code entry locks for a while. */
+  mfaFailures?: number;
+  mfaLockedUntilMs?: number;
   /** Wrong passwords in a row; after MAX_FAILED_LOGINS the account is locked for a while. */
   failedLogins?: number;
   lockedUntilMs?: number;
@@ -186,6 +189,7 @@ const MAX_RBAC_AUDIT_EVENTS = 300;
 const MAX_CONSUMED_CHALLENGES = 2000;
 const SCRYPT_KEYLEN = 64;
 const MAX_FAILED_LOGINS = 5; // wrong passwords from one address before the account locks for that address
+const MAX_MFA_FAILURES = 5; // wrong 6-digit codes before code entry locks for the account
 const MAX_FAILED_LOGINS_ACCOUNT = 25; // wrong passwords from all addresses together before the account locks for everyone
 const LOGIN_LOCK_MS = 15 * 60_000;
 const MAX_FAILED_LOGINS_PER_IP = 20; // wrong passwords from one address before it is blocked
@@ -1673,6 +1677,12 @@ export function verifyMfaChallenge(params: {
     };
   }
 
+  // Someone who has the password cannot keep guessing codes: the lock is per account, from every address.
+  const nowMs = Date.now();
+  if (account.mfaLockedUntilMs && account.mfaLockedUntilMs > nowMs) {
+    const minutes = Math.max(1, Math.ceil((account.mfaLockedUntilMs - nowMs) / 60_000));
+    return { ok: false, status: 429, error: `Too many wrong codes. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.` };
+  }
   const rawCode = (params.code ?? '').trim();
   const totpResult = verifyTotpAgainstSecret(
     account.mfaSecret,
@@ -1682,6 +1692,8 @@ export function verifyMfaChallenge(params: {
 
   if (totpResult.valid) {
     account.mfaLastUsedStep = totpResult.matchedStep;
+    account.mfaFailures = 0;
+    account.mfaLockedUntilMs = undefined;
     account.updatedAt = new Date().toISOString();
     recordRbacAudit({
       actorUid: account.uid,
@@ -1709,6 +1721,8 @@ export function verifyMfaChallenge(params: {
     );
     if (matchIndex !== -1) {
       account.mfaRecoveryHashes.splice(matchIndex, 1);
+      account.mfaFailures = 0;
+      account.mfaLockedUntilMs = undefined;
       account.updatedAt = new Date().toISOString();
       recordRbacAudit({
         actorUid: account.uid,
@@ -1737,6 +1751,24 @@ export function verifyMfaChallenge(params: {
     targetId: account.userId,
     summary: `Rejected invalid MFA code for (${account.userId})`,
   });
+  account.mfaFailures = (account.mfaFailures ?? 0) + 1;
+  if (account.mfaFailures >= MAX_MFA_FAILURES) {
+    account.mfaFailures = 0;
+    account.mfaLockedUntilMs = nowMs + LOGIN_LOCK_MS;
+    recordRbacAudit({
+      actorUid: account.uid,
+      actorUserId: account.userId,
+      actorRole: account.role,
+      action: 'account_locked',
+      targetId: account.userId,
+      summary: `6-digit code entry locked for 15 minutes after ${MAX_MFA_FAILURES} wrong codes (${account.userId})`,
+    });
+    notifyAdmin(`mfa_locked:${account.userId}`, `Wrong 6-digit codes: ${account.userId}`, [
+      `${account.userId} entered ${MAX_MFA_FAILURES} wrong 6-digit codes, so code entry is locked for 15 minutes.`,
+      'The password was right, so if this was not the owner, the password may be known to someone else. Consider sending them a password reset from Access Control.',
+    ]);
+    return { ok: false, status: 429, error: 'Too many wrong codes. Code entry is locked for 15 minutes.' };
+  }
   return {
     ok: false,
     status: 401,
@@ -2125,6 +2157,17 @@ export async function verifyGoogleIdTokenAndIssueSession(params: {
     if (account.authSource === 'server_password' && (account.emailUnconfirmed || account.verificationStatus !== 'verified')) {
       account.passwordSalt = '';
       account.passwordHash = '';
+      // Whoever made the account may not be the email's owner: end their sessions and remove the
+      // 2-step setup they chose, so the real owner starts clean (pre-made account takeover).
+      account.sessionsRevokedAtMs = Date.now() - 1; // the new Google session (created next) stays valid
+      account.mfaEnabled = false;
+      account.mfaSecret = null;
+      account.mfaPendingSecret = null;
+      account.mfaRecoveryHashes = [];
+      account.mfaLastUsedStep = null;
+    } else if (account.authSource === 'server_password') {
+      // Moving a confirmed password account to Google: sessions opened with the password end.
+      account.sessionsRevokedAtMs = Date.now() - 1;
     }
     account.emailUnconfirmed = false;
     account.emailConfirmHash = undefined;

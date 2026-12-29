@@ -124,3 +124,8 @@ export function registerWarehousePersistence(): void {
     loadLimit: MAX_MEMORY,
   });
 }
+
+/** For erasing one customer's personal data: the stored stock updates, changed in place by the caller. */
+export function warehouseRecordsForErase(): object[] {
+  return store as unknown as object[];
+}
